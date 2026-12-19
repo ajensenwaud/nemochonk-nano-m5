@@ -78,7 +78,7 @@ Decode, plain, by context depth, and how fast a prompt is read:
 | Context | Decode | Reading the prompt |
 |---|---|---|
 | short | 79 tok/s | about 2,300 tok/s (a 20K prompt) |
-| 128K | 64 tok/s | about 1,500 tok/s |
+| 128K | 67 tok/s | about 2,200 tok/s |
 | 512K | 56 tok/s | |
 | 1M | 51 tok/s | about 1,100 tok/s |
 
