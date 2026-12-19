@@ -5,6 +5,13 @@ one Apple M5 Max from our own TFQ pack, on TensorFold `main`. The recipe uses MT
 
 Key settings: 53 GiB pack (4-bit dense, 6-bit head, Mistral's own MXFP4 experts), 1M context window, drafter on.
 
+| 128K context, one M5 Max | Before | After | Gain |
+|---|---|---|---|
+| Reading the prompt | 88 tok/s (24 min 48 s) | 2,245 tok/s (58 s) | 25x |
+| Decode | 29 tok/s | 67 tok/s | 2.3x |
+
+Same 131,072-token prompt and pack, greedy, one stream. Before: the first working build. After: this recipe's build.
+
 ## Running it
 
 What you need:
