@@ -75,10 +75,7 @@ Decode, plain, by context depth, and how fast a prompt is read:
 | 512K | 56 tok/s | |
 | 1M | 51 tok/s | about 1,100 tok/s |
 
-Notes:
-- A cold 1M-token prompt takes about 16 minutes to read.
-- Streams take turns on the GPU: four at once share about the speed of one.
-- Measured on one M5 Max 128 GB with the pinned engine and pack.
+A cold 1M-token prompt takes about 16 minutes to read. Streams take turns on the GPU: four at once share about the speed of one.
 
 ## Credits and licence
 
@@ -92,4 +89,3 @@ Evaluation data: GSM8K (MIT), MMLU-Pro (MIT), WikiText-2 (CC BY-SA). Full list i
 Recipe code: BSD 3-Clause. `patches-zig/` keep TensorFold's Apache-2.0. The model and the pack are under the Mistral 5
 Ecosystem Open-Weight License (a modified MIT licence with a commercial clause for model-as-a-service businesses and
 companies above USD 1 billion revenue).
-Attribution notice: 2026 - Mistral.
