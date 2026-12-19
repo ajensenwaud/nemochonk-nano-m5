@@ -1,0 +1,72 @@
+From 35d48dccbef7852561e65f055ff3e6c5f293ddc7 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:43:36 +1100
+Subject: [PATCH 52/54] mistral5: price verification on contiguous Python
+ tokens
+
+---
+ zig/src/families/mistral5/metal_lane.zig | 31 +++++++++++++++---------
+ 1 file changed, 19 insertions(+), 12 deletions(-)
+
+diff --git a/zig/src/families/mistral5/metal_lane.zig b/zig/src/families/mistral5/metal_lane.zig
+index c658be923..d8348cb9e 100644
+--- a/zig/src/families/mistral5/metal_lane.zig
++++ b/zig/src/families/mistral5/metal_lane.zig
+@@ -405,35 +405,42 @@ pub const Lanes = struct {
+             slot.st.clear();
+             h.pos = 0;
+         }
+-        var prompt: [64]u32 = undefined;
+-        for (&prompt, 0..) |*t, i| t.* = @intCast(1000 + 7 * i);
++        // Contiguous Python tokens exercise different routed experts within each verification window.
++        const code = [_]u32{
++            1,      2884,  36984, 86721, 1115,  175646, 1115,  1058,   3381,  40651, 15884, 50618,  1044,  2105,
++            109401, 5130,  3381,  40651, 15884, 50618,  1044,  2105,   16614, 1708,  1284,  19475,  87152, 115124,
++            24142,  58291, 1413,  1919,  4360,  33493,  1834,  4106,   56731, 1284,  1784,  1913,   58291, 1708,
++            1358,   1919,  13760, 1284,  58291, 1354,   33493, 175646, 1115,  1044,  4173,  102273, 45505, 1058,
++            45505,  1091,  1048,  9506,  1284,  69295,  1354,  1638,   31681, 1115,  1091,  1048,   37385, 1284,
++            1476,   4106,  1044,  3208,  1320,  58291,  1091,  1049,   1058,  33237, 1358,  5950,   17680, 1044,
++        };
+         slot.st.clear();
+         h.pos = 0;
+         var at: usize = 0;
+-        while (at < prompt.len) : (at += fwd.max_rows) {
+-            _ = try slot.f.step(prompt[at..][0..fwd.max_rows]);
+-            const known: usize = if (at + fwd.max_rows == prompt.len) fwd.max_rows - 1 else fwd.max_rows;
+-            try h.draft(slot.f.ref(.head_y), prompt[at + 1 ..][0..known], &.{}, null);
++        while (at < 64) : (at += fwd.max_rows) {
++            _ = try slot.f.step(code[at..][0..fwd.max_rows]);
++            try h.draft(slot.f.ref(.head_y), code[at + 1 ..][0..fwd.max_rows], &.{}, null);
+         }
+         var out: [mtp.max_depth]u32 = undefined;
+-        var toks: [state.max_window]u32 = @splat(prompt[0]);
+         for (&l.costs, 1..) |*c, w| {
+             var best: f64 = std.math.inf(f64);
+             for (0..3) |_| {
++                const toks = code[at..][0..w];
+                 const t0 = std.Io.Timestamp.now(io, .awake);
+-                _ = if (w == 1) try slot.f.step(toks[0..1]) else try slot.f.window(toks[0..w]);
++                _ = if (w == 1) try slot.f.step(toks) else try slot.f.window(toks);
+                 best = @min(best, ms(io, t0));
+                 if (w > 1) try slot.st.keep(1);
+-                // the head absorbs the kept row and drafts as the round's draft call would
+-                try h.draft(slot.f.ref(.head_y), toks[0..1], out[0..1], null);
+-                h.pos -= 1;
++                at += 1;
++                try h.draft(slot.f.ref(.head_y), code[at..][0..1], out[0..1], null);
+             }
+             c.* = .{ .width = @intCast(w), .ms = best };
+         }
+         var one: f64 = std.math.inf(f64);
+         var deep: f64 = std.math.inf(f64);
+         for (0..3) |_| {
+-            _ = try slot.f.step(toks[0..1]);
++            _ = try slot.f.step(code[at..][0..1]);
++            at += 1;
++            const toks = code[at..][0..1];
+             var t0 = std.Io.Timestamp.now(io, .awake);
+             try h.draft(slot.f.ref(.head_y), toks[0..1], out[0..1], null);
+             one = @min(one, ms(io, t0));
+-- 
+2.54.0 (Apple Git-157)
+

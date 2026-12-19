@@ -1,0 +1,147 @@
+From 20c1bb19225d612d0972bbd189c828a2c8a83271 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:43:36 +1100
+Subject: [PATCH 48/54] mistral5: vary the sample offset in each prompt index
+ stratum
+
+---
+ zig/kernels/metal/mistral5/prompt_index.metal | 19 ++++++---
+ .../metal/mistral5/prompt_select.metal        |  4 +-
+ .../families/mistral5/metal_prompt_test.zig   | 41 +++++++++++++++----
+ 3 files changed, 50 insertions(+), 14 deletions(-)
+
+diff --git a/zig/kernels/metal/mistral5/prompt_index.metal b/zig/kernels/metal/mistral5/prompt_index.metal
+index 417a8e4d5..bd73a70af 100644
+--- a/zig/kernels/metal/mistral5/prompt_index.metal
++++ b/zig/kernels/metal/mistral5/prompt_index.metal
+@@ -14,9 +14,18 @@ constant constexpr uint IXM = 8192;
+ // Threads of the threshold and select kernels.
+ constant constexpr uint XTG = 256;
+ 
+-// pos: the first row's position; stride: the sample stride (keys j * stride); samples: keys sampled (gathered).
++// pos: the first row's position; stride: keys per stratum; samples: keys sampled (gathered).
+ struct m5p_ix_args { uint pos, rows, w_ld, stride, samples, score_ld; };
+ 
++// Vary the offset per stratum so repeated text cannot lock the sample to one phase of the stride.
++inline uint m5p_ix_sample_pos(constant m5p_ix_args& a, uint j) {
++  const uint base = j * a.stride;
++  const uint width = min(a.stride, a.pos + a.rows - base);
++  uint x = (j + 1u) * 0x9e3779b9u;
++  x = (x ^ (x >> 16)) * 0x85ebca6bu;
++  return base + mulhi(x, width);
++}
++
+ // An unsigned key that orders as the float does; -0 and +0 share a key, as mqa.metal's m5_order_key.
+ inline uint m5p_order_key(float f) {
+   const uint u = as_type<uint>(f == 0.0f ? 0.0f : f);
+@@ -72,13 +81,13 @@ inline void m5p_ix_tile(const device bfloat* qi, const device bfloat* w, uint w_
+   }
+ }
+ 
+-// kg[j] = ki[j * stride] for j < samples: the sampled keys, contiguous. Grid (ID, samples).
++// One key per stratum, contiguous. Grid (ID, samples).
+ [[kernel]] void m5p_ix_gather(const device bfloat* kic [[buffer(0)]], device bfloat* kg [[buffer(1)]],
+                               constant m5p_ix_args& a [[buffer(2)]], uint2 at [[thread_position_in_grid]]) {
+-  kg[ulong(at.y) * ID + at.x] = kic[ulong(at.y) * a.stride * ID + at.x];
++  kg[ulong(at.y) * ID + at.x] = kic[ulong(m5p_ix_sample_pos(a, at.y)) * ID + at.x];
+ }
+ 
+-// samp[r, j]: row r's rank key of sampled key j (valid while j * stride <= pos + r).
++// samp[r, j]: rank the sampled key by its original position, not its slot in the gather.
+ [[kernel, max_total_threads_per_threadgroup(128)]] void m5p_ix_samples(
+     const device bfloat* qi [[buffer(0)]], const device bfloat* w [[buffer(1)]], const device bfloat* kg [[buffer(2)]],
+     device ulong* samp [[buffer(3)]], constant m5p_ix_args& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+@@ -89,7 +98,7 @@ inline void m5p_ix_tile(const device bfloat* qi, const device bfloat* w, uint w_
+   m5p_ix_tile(qi, w, a.w_ld, kg, a.samples, a.rows, r0, s0, rel, dots, t);
+   for (uint e = t; e < SR * SK; e += 128) {
+     const uint r = r0 + e / SK, j = s0 + e % SK;
+-    if (r < a.rows && j < a.samples) samp[ulong(r) * IXM + j] = m5p_rank(dots[e], j * a.stride);
++    if (r < a.rows && j < a.samples) samp[ulong(r) * IXM + j] = m5p_rank(dots[e], m5p_ix_sample_pos(a, j));
+   }
+ }
+ 
+diff --git a/zig/kernels/metal/mistral5/prompt_select.metal b/zig/kernels/metal/mistral5/prompt_select.metal
+index 019b3d2dc..478630f90 100644
+--- a/zig/kernels/metal/mistral5/prompt_select.metal
++++ b/zig/kernels/metal/mistral5/prompt_select.metal
+@@ -56,7 +56,9 @@ inline ulong m5p_radix(F key_at, uint n, uint want, threadgroup atomic_uint* his
+   threadgroup atomic_uint hist[256];
+   threadgroup uint pick[2];
+   const uint n = a.pos + r + 1;
+-  const uint m = min(IXM, (n - 1) / a.stride + 1);
++  uint m = min(IXM, (n - 1) / a.stride + 1);
++  // Only the last stratum can sample past this row's causal edge. Decode still samples each first key.
++  if (mode == 0 && m5p_ix_sample_pos(a, m - 1) >= n) --m;
+   const uint k = (3 * IXK * m + 2 * n - 1) / (2 * n) + 8;
+   if (t == 0) cnt[r] = 0;
+   if (n <= IXK || k >= m) {
+diff --git a/zig/src/families/mistral5/metal_prompt_test.zig b/zig/src/families/mistral5/metal_prompt_test.zig
+index 3534b19c0..6b896cac5 100644
+--- a/zig/src/families/mistral5/metal_prompt_test.zig
++++ b/zig/src/families/mistral5/metal_prompt_test.zig
+@@ -524,22 +524,31 @@ test "prompt top-k past a sampled threshold equals the decode top-k on the same
+     defer r.deinit();
+     var mp = try mqa.Pipelines.load(r.device);
+     defer mp.deinit();
+-    // A sampled threshold (stride 4), every key a candidate (n near 2 * 2048), and every score tied.
+-    const cases = [_]struct { pos: u32, rows: u32, zero_w: bool }{ .{ .pos = 30000, .rows = 40, .zero_w = false }, .{ .pos = 2500, .rows = 20, .zero_w = false }, .{ .pos = 20000, .rows = 3, .zero_w = true } };
++    const cases = [_]struct { pos: u32, rows: u32, zero_w: bool = false, stride: u32 = 0 }{
++        .{ .pos = 30000, .rows = 40 },                       .{ .pos = 2500, .rows = 20 },
++        .{ .pos = 20000, .rows = 3, .zero_w = true },        .{ .pos = 40950, .rows = 7, .stride = 5 },
++        .{ .pos = 712 * 1024 - 3, .rows = 3, .stride = 89 }, .{ .pos = 736 * 1024 - 3, .rows = 3, .stride = 92 },
++    };
+     for (cases) |cs| {
+         const n = cs.pos + cs.rows;
+         const rows = cs.rows;
+-        var bufs: [5]mtl.Buffer = undefined;
++        var bufs: [4]mtl.Buffer = undefined;
+         bufs[0] = try r.buffer(u16, rows * 512);
+         bufs[1] = try r.buffer(u16, rows * 132);
+         bufs[2] = try r.buffer(u16, (n + 64) * 128);
+         bufs[3] = try r.buffer(f32, rows * n);
+-        bufs[4] = try r.buffer(u8, 16);
+         defer for (bufs) |b| b.deinit();
+-        fill(41, bufs[0].slice(u16, rows * 512));
+-        fill(42, bufs[1].slice(u16, rows * 132));
+-        if (cs.zero_w) @memset(bufs[1].slice(u16, rows * 132), 0);
+-        fill(43, bufs[2].slice(u16, (n + 64) * 128));
++        if (cs.stride != 0) {
++            // A fixed stride samples only zeros, so all other phases overflow the candidate buffer.
++            @memset(bufs[0].slice(u16, rows * 512), bf16(1));
++            @memset(bufs[1].slice(u16, rows * 132), bf16(1));
++            const keys = bufs[2].slice(u16, n * 128);
++            for (0..n) |j| keys[j * 128] = if (j % cs.stride == 0) 0 else bf16(@floatFromInt(j / 256 + 1));
++        } else {
++            fill(41, bufs[0].slice(u16, rows * 512));
++            if (!cs.zero_w) fill(42, bufs[1].slice(u16, rows * 132));
++            fill(43, bufs[2].slice(u16, (n + 64) * 128));
++        }
+         var idx: [3]mtl.Buffer = undefined;
+         var count: [3]mtl.Buffer = undefined;
+         for (&idx, &count) |*x, *y| {
+@@ -561,6 +570,22 @@ test "prompt top-k past a sampled threshold equals the decode top-k on the same
+         const cnt = pb[3].slice(u32, rows);
+         std.debug.print("top-k pos {d}, {d} rows: {d:.2} ms (all three), candidates {d}..{d}\n", .{ cs.pos, rows, s * 1e3, std.mem.min(u32, cnt), std.mem.max(u32, cnt) });
+         try testing.expect(std.mem.max(u32, cnt) <= pk.index_candidates and std.mem.min(u32, cnt) >= 2048);
++        if (cs.stride != 0) for (0..rows) |i| {
++            const end = cs.pos + i + 1;
++            const sample = pb[0].slice(u64, rows * pk.index_samples)[i * pk.index_samples ..][0 .. (end + cs.stride - 1) / cs.stride];
++            var m: usize = 0;
++            for (sample, 0..) |rank, j| {
++                const at: u32 = @truncate(~rank);
++                try testing.expect(at / cs.stride == j and at < n);
++                if (at >= end) continue;
++                const bits: u32 = @bitCast(bufs[3].slice(f32, rows * n)[i * n + at]);
++                try testing.expectEqual(bits | 0x80000000, @as(u32, @truncate(rank >> 32)));
++                m += 1;
++            }
++            std.mem.sortUnstable(u64, sample[0..m], {}, std.sort.desc(u64));
++            const k = (3072 * m + end - 1) / end + 8;
++            try testing.expectEqual(sample[k - 1], pb[2].slice(u64, rows)[i]);
++        };
+         for (1..3) |k| {
+             try testing.expectEqualSlices(u32, count[0].slice(u32, rows), count[k].slice(u32, rows));
+             for (0..rows) |i| {
+-- 
+2.54.0 (Apple Git-157)
+

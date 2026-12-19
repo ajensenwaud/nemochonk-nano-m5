@@ -1,0 +1,243 @@
+From f17d478f2ac3bb5304c0329491068aca00d3aa55 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:43:36 +1100
+Subject: [PATCH 50/54] mistral5: overlap independent router and mixer
+ projections
+
+---
+ zig/src/families/mistral5/metal_forward.zig   | 49 +++++++----
+ .../families/mistral5/metal_forward_moe.zig   | 81 +++++++++++++++----
+ 2 files changed, 98 insertions(+), 32 deletions(-)
+
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+index 015cca7db..efa201c85 100644
+--- a/zig/src/families/mistral5/metal_forward.zig
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -349,20 +349,30 @@ pub const Forward = struct {
+             .attention => ai += 1,
+             else => {},
+         };
++        var route_ready = false;
+         for (subs[from..to], from..) |*s, i| switch (s.part) {
+             .gdp, .attention => {
+                 // B1, then B2 from the same S when an MoE follows (shortcut MoE).
+                 try f.read(f.enc, s.link.read, s.norm, .x, rows);
+-                if (i + 1 < subs.len and subs[i + 1].part == .moe) {
++                const shortcut = i + 1 < subs.len and subs[i + 1].part == .moe;
++                if (shortcut) {
+                     const e = &subs[i + 1].part.moe;
+                     try f.read(f.enc, e.shortcut.?, e.pre_norm, .xs, rows);
+                 }
+                 f.enc.barrier();
+                 _ = try f.stage("read");
+-                switch (s.part) {
+-                    .gdp => |*g| try f.gdpMixer(g, gi, rows),
+-                    .attention => |*a| try f.mqaMixer(a, f.st.caches(ai), f.st.pos, .u, rows),
++                const out = switch (s.part) {
++                    .gdp => |*g| try f.gdpCore(g, gi, rows),
++                    .attention => |*a| try f.mqaCore(a, f.st.caches(ai), f.st.pos, .u, rows),
+                     else => unreachable,
++                };
++                // The shortcut depends on xs, not the mixer update. Never route past the requested range.
++                route_ready = shortcut and i + 1 < to and f.prof == null;
++                if (route_ready) {
++                    try moe_block.route(f, &subs[i + 1].part.moe, rows, out);
++                } else {
++                    try f.project(f.enc, &.{out}, rows);
++                    _ = try f.stage(if (s.part == .gdp) "gdp.out" else "mqa.out");
+                 }
+                 gi += @intFromBool(s.part == .gdp);
+                 ai += @intFromBool(s.part == .attention);
+@@ -372,9 +382,14 @@ pub const Forward = struct {
+             },
+             .moe => |*e| {
+                 try f.read(f.enc, s.link.read, s.norm, .xf, rows);
+-                f.enc.barrier();
+-                _ = try f.stage("read");
+-                try moe_block.block(f, e, f.m.tables[i], rows);
++                if (route_ready) {
++                    try moe_block.afterRoute(f, e, f.m.tables[i], rows);
++                    route_ready = false;
++                } else {
++                    f.enc.barrier();
++                    _ = try f.stage("read");
++                    try moe_block.block(f, e, f.m.tables[i], rows);
++                }
+                 try f.write(f.enc, s.link, true, rows);
+                 f.enc.barrier();
+                 _ = try f.stage("write");
+@@ -451,8 +466,8 @@ pub const Forward = struct {
+         }
+     }
+ 
+-    /// Section 4: G1, G2 into one projection row, G3-G8 by the GDP kernels, G9 into u.
+-    fn gdpMixer(f: *Forward, g: *const weights.Gdp, gi: usize, rows: u32) !void {
++    /// Section 4: encode G1-G8 and return the G9 projection into u.
++    fn gdpCore(f: *Forward, g: *const weights.Gdp, gi: usize, rows: u32) !Proj {
+         const m = f.m;
+         var enc = f.enc;
+         const p = &m.p.gdp;
+@@ -485,9 +500,8 @@ pub const Forward = struct {
+         const o_norm = as(gdp.At, try m.ref(g.out_norm));
+         gdp.encodeGatedNorm(p, enc, as(gdp.At, f.ref(.o)), at(proj, gdp_gate), gdp_ld, o_norm, as(gdp.At, f.ref(.y)), rows);
+         enc.barrier();
+-        enc = try f.stage("gdp.core");
+-        try f.linear(enc, .y, g.out, .u, 0, D, rows, gdp.out_width);
+-        _ = try f.stage("gdp.out");
++        _ = try f.stage("gdp.core");
++        return .{ .x = .y, .w = g.out, .y = .u, .ld = D, .k = gdp.out_width };
+     }
+ 
+     fn frames(f: *const Forward, which: enum { conv, rec }, gi: usize) ?gdp.Frames {
+@@ -497,6 +511,12 @@ pub const Forward = struct {
+ 
+     /// Section 5 from x into `out`, the rows written into caches `c` at `pos`; projections by matvec.
+     pub fn mqaMixer(f: *Forward, a: *const weights.Attention, c: state.Caches, pos: u32, out: Buf, rows: u32) !void {
++        const proj = try f.mqaCore(a, c, pos, out, rows);
++        try f.project(f.enc, &.{proj}, rows);
++        _ = try f.stage("mqa.out");
++    }
++
++    fn mqaCore(f: *Forward, a: *const weights.Attention, c: state.Caches, pos: u32, out: Buf, rows: u32) !Proj {
+         const m = f.m;
+         var enc = f.enc;
+         const p = &m.p.mqa;
+@@ -540,9 +560,8 @@ pub const Forward = struct {
+             pk.encodeAttendSplit(l.p, enc, as(P, qkv), mqa_ld, as(P, c.k), as(P, c.v), as(P, f.ref(.idx)), as(P, f.ref(.count)), as(P, f.ref(.o)), l.po, l.pml, rows);
+         } else mqa.encodeAttend(p, enc, as(R5, qkv), mqa_ld, kc, vc, sel[0], sel[1], as(R5, f.ref(.o)), rows);
+         enc.barrier();
+-        enc = try f.stage("mqa.attend");
+-        try f.linear(enc, .o, a.out, out, 0, D, rows, mqa_q);
+-        _ = try f.stage("mqa.out");
++        _ = try f.stage("mqa.attend");
++        return .{ .x = .o, .w = a.out, .y = out, .ld = D, .k = mqa_q };
+     }
+ 
+     /// Section 8, E1-E8, from xs into u; the shared expert (E9) is the caller's. `table`: the MXFP4 experts' pointers.
+diff --git a/zig/src/families/mistral5/metal_forward_moe.zig b/zig/src/families/mistral5/metal_forward_moe.zig
+index b9c894b62..b36cac600 100644
+--- a/zig/src/families/mistral5/metal_forward_moe.zig
++++ b/zig/src/families/mistral5/metal_forward_moe.zig
+@@ -23,21 +23,12 @@ pub fn block(f: *Forward, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32)
+     const m = f.m;
+     const enc = f.enc;
+     const hidden = m.config.moe.hidden;
+-    var pend: fwd.Pending = .{};
+-    try encodeRouter(f, e, rows);
+-    try f.projectMain(enc, &.{
+-        .{ .x = .xs, .w = e.down, .y = .r, .ld = moe.latent, .k = D },
+-        .{ .x = .xf, .w = e.shared_up, .y = .h, .ld = hidden, .k = D },
+-    }, rows, &pend);
+-    enc.barrier();
+-    try encodeSelect(f, e, rows);
+-    f.projectFinish(enc, &pend, rows);
+-    enc.barrier();
++    try route(f, e, rows, .{ .x = .xf, .w = e.shared_up, .y = .h, .ld = hidden, .k = D });
+     try expertPhase(f, enc, .up, e, table, rows);
+     glue.encodeRelu2(&m.p.glue, enc, f.ref(.h), f.ref(.a), rows, hidden);
+     enc.barrier();
+     try expertPhase(f, enc, .down, e, table, rows);
+-    pend = .{};
++    var pend: fwd.Pending = .{};
+     try f.projectMain(enc, &.{.{ .x = .a, .w = e.shared_down, .y = .u_shared, .ld = D, .k = hidden }}, rows, &pend);
+     enc.barrier();
+     try expertPhase(f, enc, .combine, e, table, rows);
+@@ -46,17 +37,45 @@ pub fn block(f: *Forward, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32)
+     try latentUp(f, e, rows);
+ }
+ 
+-/// E1-E8 from xs into u, a stage at a time when profiled.
+-pub fn routed(f: *Forward, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32) !void {
+-    var enc = f.enc;
++/// E1-E4 from xs, sharing both barriers and disjoint partials with an independent projection.
++pub fn route(f: *Forward, e: *const weights.Moe, rows: u32, beside: ?fwd.Proj) !void {
++    const enc = f.enc;
+     try encodeRouter(f, e, rows);
+     var pend: fwd.Pending = .{};
+     try f.projectMain(enc, &.{.{ .x = .xs, .w = e.down, .y = .r, .ld = moe.latent, .k = D }}, rows, &pend);
++    if (beside) |pr| try f.projectMain(enc, &.{pr}, rows, &pend);
+     enc.barrier();
+     try encodeSelect(f, e, rows);
+     f.projectFinish(enc, &pend, rows);
+     enc.barrier();
+-    enc = try f.stage("moe.route");
++}
++
++/// The mixer has written S and the read into xf is in flight. Only the shared expert needs xf.
++pub fn afterRoute(f: *Forward, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32) !void {
++    const enc = f.enc;
++    const hidden = f.m.config.moe.hidden;
++    try expertPhase(f, enc, .up, e, table, rows);
++    enc.barrier();
++    // Expert down and combine use epart or ey, never the shared projection's part.
++    var pend: fwd.Pending = .{};
++    try expertPhase(f, enc, .down, e, table, rows);
++    try f.projectMain(enc, &.{.{ .x = .xf, .w = e.shared_up, .y = .h, .ld = hidden, .k = D }}, rows, &pend);
++    enc.barrier();
++    try expertPhase(f, enc, .combine, e, table, rows);
++    f.projectFinish(enc, &pend, rows);
++    enc.barrier();
++    glue.encodeRelu2(&f.m.p.glue, enc, f.ref(.h), f.ref(.a), rows, hidden);
++    try latentNorm(f, e, rows);
++    try f.project(enc, &.{
++        .{ .x = .rn, .w = e.up, .y = .u, .ld = D, .k = moe.latent },
++        .{ .x = .a, .w = e.shared_down, .y = .u_shared, .ld = D, .k = hidden },
++    }, rows);
++}
++
++/// E1-E8 from xs into u, a stage at a time when profiled.
++pub fn routed(f: *Forward, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32) !void {
++    try route(f, e, rows, null);
++    const enc = try f.stage("moe.route");
+     try experts(f, enc, e, table, rows);
+     enc.barrier();
+     _ = try f.stage("moe.experts");
+@@ -77,11 +96,15 @@ fn encodeSelect(f: *Forward, e: *const weights.Moe, rows: u32) !void {
+     moe.encodeSelect(&m.p.moe, f.enc, as(M, f.ref(.router)), as(M, try m.ref(e.bias)), ids, w, rows, m.config.moe.routed_scale);
+ }
+ 
+-/// E7, E8: u = RMSNorm(routed) W_up^T.
+-fn latentUp(f: *Forward, e: *const weights.Moe, rows: u32) !void {
++fn latentNorm(f: *Forward, e: *const weights.Moe, rows: u32) !void {
+     const m = f.m;
+     glue.encodeRmsNorm(&m.p.glue, f.enc, f.ref(.routed), try m.ref(e.latent_norm), f.ref(.rn), rows, moe.latent, m.config.norm_eps);
+     f.enc.barrier();
++}
++
++/// E7, E8: u = RMSNorm(routed) W_up^T.
++fn latentUp(f: *Forward, e: *const weights.Moe, rows: u32) !void {
++    try latentNorm(f, e, rows);
+     try f.linear(f.enc, .rn, e.up, .u, 0, D, rows, moe.latent);
+ }
+ 
+@@ -123,3 +146,27 @@ pub fn expertPhase(f: *Forward, enc: mtl.ComputeEncoder, ph: moe.Phase, e: *cons
+         .out = as(M, f.ref(.routed)),
+     }, rows, m.config.clamp);
+ }
++
++test "mistral5 metal: shortcut overlap matches staged logits and greedy ids bit for bit" {
++    const t = std.testing;
++    const dir = t.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    const r = try @import("metal_window_test.zig").Rig.init(dir);
++    defer r.deinit();
++    const tokens = [_]u32{ 1, 2599, 9056, 1398, 10188, 1460, 17, 530, 81, 42, 100, 333, 880, 124, 11, 93 };
++    for ([_]usize{ 1, 4, 16 }) |n| {
++        r.s.reset();
++        const paired = try r.f.step(tokens[0..n]);
++        const logits = try t.allocator.dupe(u8, std.mem.sliceAsBytes(paired.logits));
++        defer t.allocator.free(logits);
++        var ids: [tokens.len]u32 = undefined;
++        @memcpy(ids[0..n], paired.ids);
++
++        r.s.reset();
++        var prof: fwd.Profile = .{};
++        r.f.prof = &prof;
++        defer r.f.prof = null;
++        const staged = try r.f.step(tokens[0..n]);
++        try t.expectEqualSlices(u8, logits, std.mem.sliceAsBytes(staged.logits));
++        try t.expectEqualSlices(u32, ids[0..n], staged.ids);
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+
