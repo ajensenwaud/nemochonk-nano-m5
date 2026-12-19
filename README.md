@@ -1,7 +1,7 @@
 # nemochonk-nano-m5: NemoChonk-Nano on one M5 Max with TensorFold
 
 Mistral's NemoChonk-Nano-95B-A7B-Preview (95B MoE, 7B active and sparse attention) served on
-one Apple M5 Max from our own TFQ pack, on TensorFold `main`. The recipe uses MTP as the drafter.
+one Apple M5 Max from our own TFQ pack, on a pinned TensorFold build. The recipe uses MTP as the drafter.
 
 Key settings: 53 GiB pack (4-bit dense, 6-bit head, Mistral's own MXFP4 experts), 1M context window, drafter on.
 
@@ -10,7 +10,7 @@ Key settings: 53 GiB pack (4-bit dense, 6-bit head, Mistral's own MXFP4 experts)
 | Reading the prompt | 88 tok/s (24 min 48 s) | 2,245 tok/s (58 s) | 25x |
 | Decode | 29 tok/s | 67 tok/s | 2.3x |
 
-Same 131,072-token prompt and pack, greedy, one stream. Before: the first working build. After: this recipe's build.
+Same 131,072-token prompt and pack, greedy, one stream. Before: the first working build. After: the 47-patch build.
 
 ## Running it
 
@@ -24,7 +24,7 @@ It runs natively, not in Docker: Docker on macOS cannot reach Metal. The model A
 
 Commands:
 ```bash
-scripts/prepare.sh        # TensorFold e4a07fee3 + patches-zig/ (47), tree-checked, built for Metal
+scripts/prepare.sh        # TensorFold e4a07fee3 + patches-zig/ (54), tree-checked, built for Metal
 scripts/fetch_pack.sh     # the pack from Hugging Face (pinned, about 57 GB), verified
 ./start.sh                # OpenAI API on :8888, model id nemochonk-nano
 ./stop.sh
@@ -35,7 +35,26 @@ The model: [ajensenwaud/NemoChonk-Nano-95B-A7B-TFQ](https://huggingface.co/ajens
 Settings in `scripts/config.sh` (override in `scripts/local.sh`):
 - `SHAPE=long` (one conversation at 1M) or `SHAPE=agents` (four at 256K each);
 - `DRAFTER=1|0`;
-- `VISION=1` for images (PNG only).
+- `VISION=1` by default for PNG images (`image_url` data URIs), `0` for text only;
+- `PROMPT_CACHE_GIB=0.25` by default, `0` to disable text reuse.
+
+Upgrading from 47 patches? Stop the server, update the recipe, run `scripts/prepare.sh` and start it again.
+The TFQ pack hasn't changed. No need to download it again.
+
+Each idle stream can reuse one text prefix.
+The server keeps the last complete chunk before the end of the prompt (4,096 tokens per chunk by default).
+The prefix and `cache_salt` must match, as must the next token when the drafter is loaded. Images bypass
+the cache. The existing KV buffers stay in place. Token IDs and recurrent state cost another 31 MiB
+in `long` mode or 112 MiB across all four `agents` streams.
+
+Check the defaults on a fresh server with Python 3.9 or newer:
+```bash
+python3 tools/check_prefix.py
+NEMOCHONK_VISION_URL=http://127.0.0.1:8888 python3 -m unittest discover -s tools/tests -v
+```
+
+The first check covers reuse, edits and reply IDs. The second checks PNG input, image order,
+follow-up questions and drafted versus plain replies using synthetic images.
 
 ## Model
 
@@ -64,6 +83,29 @@ Against the source on 27 frozen texts of 2,048 tokens:
 - top-1 agreement 92 % on wiki and 96 % on code.
 
 ## Speed
+
+### Agent turns (54 patches)
+
+Time to first token, one M5 Max, one stream. Cold and warm replies had identical token IDs.
+The 8K case extends a prompt. The longer tests replay retrieval prompts, with the drafter on
+for the cold run and off for the warm run.
+
+| Prompt tokens | Reused | Cold | Warm |
+|---:|---:|---:|---:|
+| 8,218 | 8,192 | 3.19 s | 0.12 s |
+| 131,072 | 126,976 | 60.89 s | 2.01 s |
+| 1,047,552 | 1,044,480 | 659.04 s | 2.72 s |
+
+The longest test left 1,024 tokens for the reply. It recovered all three codes.
+A cache miss still pays the full prompt cost.
+
+With reuse off, median sampled Python decode went from 82.8 to 92.2 tok/s with the drafter
+(four short runs per build). Four simultaneous requests went from 74.0 to 78.4 tok/s total
+(six runs per build, including prompt time). Queuing verification with `TF_M5_BATCH_VERIFY=1`
+added little, so it stays off. The first baseline overlapped a CPU build. Treat these short runs
+as indicative. [Measurements](https://github.com/ajensenwaud/nemochonk-nano-m5/releases/tag/v1.0.0).
+
+### Original release (47 patches)
 
 One stream, greedy, thinking on, 512-token replies, through the server.
 

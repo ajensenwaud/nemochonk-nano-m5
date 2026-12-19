@@ -1,0 +1,277 @@
+From bedb0cebce66b9017cc571c95a49cf7e3b9e90d8 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:43:36 +1100
+Subject: [PATCH 54/54] mistral5: queue independent verify windows before
+ waiting
+
+---
+ zig/src/families/mistral5/metal_batch.zig     | 123 ++++++++++++++++++
+ zig/src/families/mistral5/metal_forward.zig   |  18 ++-
+ zig/src/families/mistral5/metal_lane.zig      |  20 ++-
+ zig/src/families/mistral5/metal_tests.zig     |   1 +
+ .../platform/environment_mistral5_rules.zig   |   2 +
+ 5 files changed, 156 insertions(+), 8 deletions(-)
+ create mode 100644 zig/src/families/mistral5/metal_batch.zig
+
+diff --git a/zig/src/families/mistral5/metal_batch.zig b/zig/src/families/mistral5/metal_batch.zig
+new file mode 100644
+index 000000000..d80cb4d4f
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_batch.zig
+@@ -0,0 +1,123 @@
++//! Queue independent verify windows on the model's command queue; the lane core still owns the whole round.
++const std = @import("std");
++const mtl = @import("metal");
++const fwd = @import("metal_forward.zig");
++const state = @import("metal_state.zig");
++const pk = @import("metal_prompt_kernels.zig");
++const mqa = @import("metal_mqa.zig");
++
++const width = fwd.max_rows / state.max_window;
++const Pending = struct { f: *fwd.Forward, rows: u32 };
++
++pub const Batch = struct {
++    enabled: bool,
++    pool: mtl.objc.Pool,
++    pending: [width]Pending = undefined,
++    n: usize = 0,
++
++    pub fn init(enabled: bool) Batch {
++        return .{ .enabled = enabled, .pool = mtl.objc.Pool.push() };
++    }
++
++    /// A later window can fail validation or encoding after earlier command buffers have been committed.
++    pub fn deinit(b: *Batch) void {
++        b.wait() catch {}; // Forward.wait logs each GPU failure; preserve the caller's original error.
++        b.pool.pop();
++    }
++
++    /// One forward per stream. No readback, keep, draft or slot release until wait returns.
++    pub fn submit(b: *Batch, f: *fwd.Forward, ids: []const u32) !void {
++        if (ids.len > state.max_window) return error.Mistral5WindowTooWide;
++        for (b.pending[0..b.n]) |p| if (p.f == f) return error.InvalidMistral5Windows;
++        if (!b.enabled or f.prof != null or f.m.queue.isMetal4()) {
++            try b.wait();
++            _ = if (ids.len == 1) try f.step(ids) else try f.window(ids);
++            return;
++        }
++        if (b.n == width) try b.wait();
++        const original = f.long;
++        defer f.long = original;
++        if (f.long) |*l| offsetScratch(l, b.n * state.max_window);
++        f.framing = ids.len > 1;
++        defer f.framing = false;
++        try f.submitStep(ids);
++        b.pending[b.n] = .{ .f = f, .rows = @intCast(ids.len) };
++        b.n += 1;
++    }
++
++    /// Wait and check every buffer, even if the first failed. Only successful windows advance their state.
++    pub fn wait(b: *Batch) !void {
++        defer b.n = 0;
++        var failed = false;
++        for (b.pending[0..b.n]) |p| {
++            fwd.Forward.wait(p.f.cb) catch {
++                failed = true;
++                continue;
++            };
++            const st = p.f.st;
++            if (p.rows > 1) st.last = .{ .start = st.pos, .rows = p.rows };
++            st.pos += p.rows;
++        }
++        if (failed) return error.Mistral5GpuFailed;
++    }
++};
++
++/// Prompt.long shares 16 split-attention rows and at least as many top-k rows. Decode never writes samp or kg.
++fn offsetScratch(l: *fwd.Long, first: usize) void {
++    const heads = first * pk.attend_splits * mqa.heads;
++    l.po.off += heads * mqa.head_dim * 4;
++    l.pml.off += heads * 8;
++    l.picked.theta.off += first * 8;
++    l.picked.cnt.off += first * 4;
++    l.picked.ck.off += first * pk.index_candidates * 4;
++    l.picked.cp.off += first * pk.index_candidates * 4;
++}
++
++test "mistral5 batch: mixed widths share long scratch and preserve solo logits through a partial keep" {
++    const t = std.testing;
++    const prompt = @import("metal_prompt.zig");
++    const dir = t.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    const r = try @import("metal_window_test.zig").Rig.init(dir);
++    defer r.deinit();
++    var s = try state.State.init(r.m.device, &r.m.config, r.s.capacity);
++    defer s.deinit();
++    var f = try fwd.Forward.init(r.m, &s);
++    defer f.deinit();
++    var k = try prompt.Kernels.load(r.m) orelse return error.SkipZigTest;
++    defer k.deinit();
++    var p = try prompt.Prompt.init(r.m, &k, 32, s.capacity, 1 << 20);
++    defer p.deinit();
++    p.long_from = 0;
++    r.f.long = p.long();
++    f.long = p.long();
++
++    const ids = [_]u32{ 1, 2599, 9056, 1398 };
++    const one = try t.allocator.dupe(u32, fwdBits(try f.step(&.{10188})));
++    defer t.allocator.free(one);
++    const four = try t.allocator.dupe(u32, fwdBits(try r.f.window(&ids)));
++    defer t.allocator.free(four);
++    try r.s.keep(2);
++    const next = try t.allocator.dupe(u32, fwdBits(try r.f.step(&.{1460})));
++    defer t.allocator.free(next);
++    s.reset();
++    r.s.reset();
++
++    var b = Batch.init(true);
++    defer b.deinit();
++    try b.submit(&f, &.{10188});
++    try b.submit(&r.f, &ids);
++    try t.expectEqual(2, b.n);
++    try t.expectError(error.InvalidMistral5Windows, b.submit(&f, &.{1}));
++    try b.wait();
++    try t.expect(s.pos == 1 and s.last == null and r.s.pos == 4);
++    try t.expectEqualSlices(u32, one, f.host(u32, .logits)[0..one.len]);
++    try t.expectEqualSlices(u32, four, r.f.host(u32, .logits)[0..four.len]);
++    try r.s.keep(2);
++    try b.submit(&r.f, &.{1460});
++    try b.wait();
++    try t.expectEqualSlices(u32, next, r.f.host(u32, .logits)[0..next.len]);
++}
++
++fn fwdBits(out: fwd.Out) []const u32 {
++    return @ptrCast(out.logits);
++}
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+index efa201c85..69714c34d 100644
+--- a/zig/src/families/mistral5/metal_forward.zig
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -229,6 +229,15 @@ pub const Forward = struct {
+ 
+     /// Runs `ids` after the stream's tokens: fp32 logits [rows, vocab] and greedy ids [rows]; advances the position.
+     pub fn step(f: *Forward, ids: []const u32) !Out {
++        try f.submitStep(ids);
++        try wait(f.cb);
++        const rows: u32 = @intCast(ids.len);
++        f.st.pos += rows;
++        return f.results(rows);
++    }
++
++    /// The caller must wait for this command buffer before reading results or reusing the slot.
++    pub fn submitStep(f: *Forward, ids: []const u32) !void {
+         const rows: u32 = @intCast(ids.len);
+         try f.fits(rows);
+         f.st.last = null;
+@@ -248,9 +257,8 @@ pub const Forward = struct {
+             try f.encodeHead(f.enc, rows);
+             _ = try f.stage("head");
+         }
+-        try finish(f.cb, f.enc);
+-        f.st.pos += rows;
+-        return f.results(rows);
++        f.enc.end();
++        f.cb.commit();
+     }
+ 
+     /// The head alone (section 9) over the streams already in S, for tests.
+@@ -332,6 +340,10 @@ pub const Forward = struct {
+     pub fn finish(cb: mtl.CommandBuffer, enc: mtl.ComputeEncoder) !void {
+         enc.end();
+         cb.commit();
++        try wait(cb);
++    }
++
++    pub fn wait(cb: mtl.CommandBuffer) !void {
+         cb.wait();
+         if (cb.failure()) |why| {
+             std.log.err("mistral5 metal: command buffer failed: {s}", .{why});
+diff --git a/zig/src/families/mistral5/metal_lane.zig b/zig/src/families/mistral5/metal_lane.zig
+index f233e7e34..af5def214 100644
+--- a/zig/src/families/mistral5/metal_lane.zig
++++ b/zig/src/families/mistral5/metal_lane.zig
+@@ -53,6 +53,7 @@ pub const Lanes = struct {
+     slots: []Slot,
+     capacity: u32,
+     generation: u64 = 0,
++    batch_verify: bool = false,
+     /// The sampler's candidates, the whole vocabulary (engine thread only).
+     values: []f64,
+     ids: []u64,
+@@ -92,6 +93,7 @@ pub const Lanes = struct {
+         errdefer gpa.free(l.ids);
+         for (l.ids, 0..) |*id, i| id.* = i;
+         const env = @import("sys").environment;
++        l.batch_verify = try env.read(bool, "TF_M5_BATCH_VERIFY", false);
+         const chunk = try env.read(u32, "TF_M5_PROMPT_CHUNK", 0);
+         const mib = try env.read(usize, "TF_M5_PROMPT_SCORES_MIB", 256);
+         if (chunk > fwd.max_rows) l.wide = try Wide.init(gpa, m, chunk, capacity, mib << 20);
+@@ -306,21 +308,29 @@ pub const Lanes = struct {
+     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+         const l = cast(ptr);
+         if (windows.len != out.len) return error.InvalidMistral5Windows;
+-        for (windows, out) |w, o| {
++        var batch = @import("metal_batch.zig").Batch.init(windows.len > 1 and l.batch_verify);
++        defer batch.deinit();
++        for (windows, out, 0..) |w, o, i| {
++            for (windows[0..i]) |prev| if (prev.stream == w.stream) return error.InvalidMistral5Windows;
+             if (w.parents != null or w.masks.len != 0 or w.early) return error.UnsupportedMistral5Window;
+             const slot = try l.slotOf(w.stream);
+             const rows = w.rows();
+             if (rows > state.max_window or w.held > slot.held_n) return error.UnsupportedMistral5Window;
+-            if (o.sampled.len != rows or o.drafts.len != rows - 1) return error.InvalidMistral5Outputs;
++            if (w.positions.len != rows or o.sampled.len != rows or o.drafts.len != rows - 1)
++                return error.InvalidMistral5Outputs;
+             var toks: [state.max_window]u32 = undefined;
+             toks[0] = w.pending;
+             @memcpy(toks[1..][0..w.held], slot.held[0..w.held]);
+             @memcpy(toks[1 + w.held ..][0..w.tokens.len], w.tokens);
+             for (w.positions, 0..) |p, r| if (p != slot.st.pos + 1 + r) return error.InvalidMistral5Position;
+-            _ = if (rows == 1) try slot.f.step(toks[0..1]) else try slot.f.window(toks[0..rows]);
+-            slot.rows = @intCast(rows);
+-            slot.held_n = 0;
++            try batch.submit(&slot.f, toks[0..rows]);
+             @memcpy(o.drafts, toks[1..rows]);
++        }
++        try batch.wait();
++        for (windows, out) |w, o| {
++            const slot = try l.slotOf(w.stream);
++            slot.rows = @intCast(w.rows());
++            slot.held_n = 0;
+             for (o.sampled, w.positions, 0..) |*t, p, r| t.* = @intCast(try l.draw(slot, @intCast(r), w.stream.sampling, p));
+         }
+     }
+diff --git a/zig/src/families/mistral5/metal_tests.zig b/zig/src/families/mistral5/metal_tests.zig
+index 1683069a6..e3ddb13a8 100644
+--- a/zig/src/families/mistral5/metal_tests.zig
++++ b/zig/src/families/mistral5/metal_tests.zig
+@@ -1,6 +1,7 @@
+ //! Mistral 5's Metal kernel tests, one file a kernel group, run by `zig build test-mistral5-metal`.
+ test {
+     _ = @import("metal_prefix.zig");
++    _ = @import("metal_batch.zig");
+     _ = @import("metal_gdp_test.zig");
+     _ = @import("metal_mqa_test.zig");
+     _ = @import("metal_moe_test.zig");
+diff --git a/zig/src/platform/environment_mistral5_rules.zig b/zig/src/platform/environment_mistral5_rules.zig
+index 3140257e8..06f0309e1 100644
+--- a/zig/src/platform/environment_mistral5_rules.zig
++++ b/zig/src/platform/environment_mistral5_rules.zig
+@@ -2,6 +2,7 @@
+ const Rule = @import("environment.zig").Rule;
+ 
+ pub const rules = [_]Rule{
++    .{ .name = "TF_M5_BATCH_VERIFY", .scope = .metal, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1: queue independent Mistral 5 verify windows before waiting" },
+     .{ .name = "TF_M5_PROMPT_CHUNK", .scope = .metal, .kind = .size, .max = 8192, .forms = "a whole row count up to 8192 (unset, blank or 16 and below: off): Mistral 5 prompt chunks past 16 rows on GEMMs and grouped experts, not bit-exact with decode-sized calls" },
+     .{ .name = "TF_M5_PROMPT_SCORES_MIB", .scope = .metal, .kind = .mib, .forms = "a positive whole MiB count, or empty for 256 MiB: the indexer score scratch of Mistral 5 prompt chunks" },
+ };
+@@ -13,6 +14,7 @@ pub fn cases(comptime Case: type) @TypeOf(Cases(Case).all) {
+ fn Cases(comptime Case: type) type {
+     return struct {
+         const all = [_]Case{
++            .{ .name = "TF_M5_BATCH_VERIFY", .raw = "1", .n = 1 },
+             .{ .name = "TF_M5_PROMPT_CHUNK", .raw = "0", .n = 0 },
+             .{ .name = "TF_M5_PROMPT_CHUNK", .raw = "2048", .n = 2048 },
+             .{ .name = "TF_M5_PROMPT_SCORES_MIB", .raw = "256", .n = 256 },
+-- 
+2.54.0 (Apple Git-157)
+

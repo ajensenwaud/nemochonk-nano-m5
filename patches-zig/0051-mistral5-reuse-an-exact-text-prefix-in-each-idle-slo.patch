@@ -1,0 +1,261 @@
+From affa5c53c238faaa6c24230f8aef22bdff8cf86d Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:43:36 +1100
+Subject: [PATCH 51/54] mistral5: reuse an exact text prefix in each idle slot
+
+---
+ zig/src/families/mistral5/metal_lane.zig   | 86 +++++++++++++++++-----
+ zig/src/families/mistral5/metal_prefix.zig | 69 +++++++++++++++++
+ zig/src/families/mistral5/metal_tests.zig  |  1 +
+ zig/src/native/mistral5.zig                |  1 +
+ 4 files changed, 139 insertions(+), 18 deletions(-)
+ create mode 100644 zig/src/families/mistral5/metal_prefix.zig
+
+diff --git a/zig/src/families/mistral5/metal_lane.zig b/zig/src/families/mistral5/metal_lane.zig
+index 209a0bf58..c658be923 100644
+--- a/zig/src/families/mistral5/metal_lane.zig
++++ b/zig/src/families/mistral5/metal_lane.zig
+@@ -9,6 +9,7 @@ const state = @import("metal_state.zig");
+ const vision = @import("metal_vision.zig");
+ const image_rows = @import("metal_vision_rows.zig");
+ const State = state.State;
++const Prefix = @import("metal_prefix.zig").Prefix;
+ const D = @import("metal_glue.zig").dim;
+ const be = lanes.backend;
+ const Stream = lanes.Stream;
+@@ -20,6 +21,8 @@ const draft_prior = [_]f64{ 0.79, 0.67, 0.7 };
+ const Slot = struct {
+     st: State,
+     f: fwd.Forward,
++    prefix: Prefix = .{},
++    cacheable: bool = false,
+     head: ?mtp.Head = null,
+     stream: ?*Stream = null,
+     at: usize = 0,
+@@ -49,6 +52,7 @@ pub const Lanes = struct {
+     m: *const model.Model,
+     slots: []Slot,
+     capacity: u32,
++    generation: u64 = 0,
+     /// The sampler's candidates, the whole vocabulary (engine thread only).
+     values: []f64,
+     ids: []u64,
+@@ -97,9 +101,22 @@ pub const Lanes = struct {
+         return l;
+     }
+ 
++    /// The budget pays for the key and two GDP buffers, not a second copy of each stream's KV.
++    pub fn enableCache(l: *Lanes, gib: f64) !bool {
++        if (l.wide == null or l.slots.len == 0 or gib <= 0) return false;
++        const total = Prefix.bytes(&l.slots[0].st) * l.slots.len;
++        if (@as(f64, @floatFromInt(total)) > gib * (1 << 30)) return false;
++        for (l.slots) |*slot| slot.prefix = try Prefix.init(l.gpa, &slot.st);
++        std.log.info("mistral5: one text prefix per stream, {d} MiB total scratch", .{total >> 20});
++        return true;
++    }
++
+     pub fn deinit(l: *Lanes) void {
+         if (l.wide) |w| w.deinit(l.gpa);
+-        for (l.slots) |*s| s.deinit();
++        for (l.slots) |*s| {
++            s.prefix.deinit(l.gpa);
++            s.deinit();
++        }
+         l.gpa.free(l.slots);
+         l.gpa.free(l.values);
+         l.gpa.free(l.ids);
+@@ -156,25 +173,54 @@ pub const Lanes = struct {
+         return error.UnknownMistral5Stream;
+     }
+ 
+-    /// A free slot for `s`, its state emptied: conv and recurrent states zeroed; caches are read only below `pos`.
+-    fn open(l: *Lanes, s: *Stream) !*Slot {
++    /// Prefer the longest idle hit. On a miss use an empty slot, then the least recently used one.
++    fn acquire(l: *Lanes, s: *Stream, eligible: bool) !*Slot {
++        var best: ?*Slot = null;
++        var longest: u32 = 0;
++        for (l.slots) |*slot| {
++            if (slot.stream != null) continue;
++            const p = &slot.prefix;
++            if (eligible and p.at > longest and p.matches(s.prompt(), s.cache_salt, slot.head != null)) {
++                longest = p.at;
++                best = slot;
++            } else if (longest == 0) {
++                if (best) |b| {
++                    if (p.at != 0 and (b.prefix.at == 0 or p.used >= b.prefix.used)) continue;
++                }
++                best = slot;
++            }
++        }
++        const slot = best orelse return error.NoFreeMistral5Slot;
++        if (longest > 0) {
++            slot.prefix.restore(&slot.st);
++        } else {
++            slot.prefix.at = 0;
++            slot.st.clear();
++        }
++        l.generation +%= 1;
++        slot.prefix.used = l.generation;
++        slot.cacheable = eligible and slot.prefix.ids.len > 0;
++        return slot;
++    }
++
++    fn open(l: *Lanes, s: *Stream, max_rows: u32) !*Slot {
+         const ids = s.prompt();
+         if (ids.len == 0) return error.EmptyPrompt;
+         if (ids.len + s.max_new + state.max_window > l.capacity) return error.Mistral5ContextFull;
+         for (ids) |id| if (id >= l.m.config.vocab) return error.TokenOutsideVocabulary;
+-        for (l.slots) |*slot| if (slot.stream == null) {
+-            slot.st.clear();
+-            if (slot.head) |*h| h.pos = 0;
+-            slot.stream = s;
+-            slot.at = 0;
+-            slot.rows = 0;
+-            slot.held_n = 0;
+-            if (s.images.len > 0) try l.encodeImages(slot, s);
+-            s.cached = 0;
+-            s.fill_at.store(0, .monotonic);
+-            return slot;
+-        };
+-        return error.NoFreeMistral5Slot;
++        const eligible = max_rows == 0 and s.images.len == 0 and s.audios.len == 0 and
++            !s.memory_active and !s.untaught and !s.promptOnly() and s.prompt_logprobs == null and
++            (s.key.len == 0 or s.cache_salt != null);
++        const slot = try l.acquire(s, eligible);
++        if (slot.head) |*h| h.pos = slot.st.pos;
++        slot.stream = s;
++        slot.at = slot.st.pos;
++        slot.rows = 0;
++        slot.held_n = 0;
++        if (s.images.len > 0) try l.encodeImages(slot, s);
++        s.cached = slot.st.pos;
++        s.fill_at.store(s.cached, .monotonic);
++        return slot;
+     }
+ 
+     /// The tower's rows for the stream's images, put in place of its [IMG] rows; an image's later pieces are its rows.
+@@ -192,10 +238,11 @@ pub const Lanes = struct {
+         while (!try prefillStep(ptr, s, 0)) {}
+     }
+ 
+-    /// One prompt call of up to 16 rows (fewer when capped); the head absorbs each row whose next token is known.
++    /// A prompt chunk; the head absorbs each row whose next token is known.
+     fn prefillStep(ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool {
+         const l = cast(ptr);
+-        const slot = l.slotOf(s) catch try l.open(s);
++        const slot = l.slotOf(s) catch try l.open(s, max_rows);
++        if (max_rows != 0) slot.cacheable = false;
+         errdefer release(ptr, s);
+         if (s.isCancelled()) return error.Cancelled;
+         const ids = s.prompt();
+@@ -210,6 +257,9 @@ pub const Lanes = struct {
+             try w.?.p.step(&slot.f, ids[slot.at..][0..n], ids[slot.at + 1 ..][0..known], head, .last);
+             slot.at += n;
+             slot.rows = 1;
++            // Never split a chunk to make a cache entry: prompt arithmetic depends on its row count.
++            if (slot.cacheable and n == w.?.p.chunk and left > n and left - n <= n)
++                slot.prefix.save(&slot.st, ids, s.cache_salt);
+             s.fill_at.store(@intCast(slot.at), .monotonic);
+             return slot.at == ids.len;
+         }
+diff --git a/zig/src/families/mistral5/metal_prefix.zig b/zig/src/families/mistral5/metal_prefix.zig
+new file mode 100644
+index 000000000..69effaf1f
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_prefix.zig
+@@ -0,0 +1,69 @@
++//! One completed prompt boundary per slot. KV and MTP keys before it stay in their original Metal buffers.
++const std = @import("std");
++const State = @import("metal_state.zig").State;
++const Allocator = std.mem.Allocator;
++
++pub const Prefix = struct {
++    ids: []u32 = &.{},
++    conv: []u8 = &.{},
++    rec: []u8 = &.{},
++    salt: ?u64 = null,
++    at: u32 = 0,
++    used: u64 = 0,
++
++    pub fn bytes(st: *const State) usize {
++        return st.conv.length() + st.rec.length() + @as(usize, st.capacity) * @sizeOf(u32);
++    }
++
++    pub fn init(a: Allocator, st: *const State) !Prefix {
++        var p: Prefix = .{};
++        errdefer p.deinit(a);
++        p.ids = try a.alloc(u32, st.capacity);
++        p.conv = try a.alloc(u8, st.conv.length());
++        p.rec = try a.alloc(u8, st.rec.length());
++        return p;
++    }
++
++    pub fn deinit(p: *Prefix, a: Allocator) void {
++        a.free(p.ids);
++        a.free(p.conv);
++        a.free(p.rec);
++    }
++
++    /// The MTP head at row n-1 has read token n. Always leave a suffix to reconstruct the last logits.
++    pub fn matches(p: *const Prefix, ids: []const u32, salt: ?u64, mtp: bool) bool {
++        if (p.at == 0 or p.at >= ids.len or p.salt != salt) return false;
++        const n: usize = p.at + @as(u32, @intFromBool(mtp));
++        return std.mem.eql(u32, p.ids[0..n], ids[0..n]);
++    }
++
++    pub fn save(p: *Prefix, st: *const State, ids: []const u32, salt: ?u64) void {
++        std.debug.assert(st.pos < ids.len and st.restore == null);
++        const n = st.pos + 1;
++        @memcpy(p.ids[0..n], ids[0..n]);
++        @memcpy(p.conv, st.conv.contents()[0..p.conv.len]);
++        @memcpy(p.rec, st.rec.contents()[0..p.rec.len]);
++        p.salt = salt;
++        p.at = st.pos;
++    }
++
++    pub fn restore(p: *const Prefix, st: *State) void {
++        @memcpy(st.conv.contents()[0..p.conv.len], p.conv);
++        @memcpy(st.rec.contents()[0..p.rec.len], p.rec);
++        st.last = null;
++        st.restore = null;
++        st.pos = p.at;
++    }
++};
++
++test "prefix: exact tokens, tenant and MTP lookahead, with a nonempty suffix" {
++    var ids = [_]u32{ 1, 2, 3, 4 };
++    const p: Prefix = .{ .ids = &ids, .at = 3, .salt = 0 };
++    try std.testing.expect(p.matches(&.{ 1, 2, 3, 4, 5 }, 0, true));
++    try std.testing.expect(!p.matches(&ids, null, true));
++    try std.testing.expect(!p.matches(&ids, 1, true));
++    try std.testing.expect(!p.matches(&.{ 1, 2, 3 }, 0, false));
++    try std.testing.expect(!p.matches(&.{ 1, 5, 3, 4 }, 0, false));
++    try std.testing.expect(!p.matches(&.{ 1, 2, 3, 5 }, 0, true));
++    try std.testing.expect(p.matches(&.{ 1, 2, 3, 5 }, 0, false));
++}
+diff --git a/zig/src/families/mistral5/metal_tests.zig b/zig/src/families/mistral5/metal_tests.zig
+index 9864f6eee..1683069a6 100644
+--- a/zig/src/families/mistral5/metal_tests.zig
++++ b/zig/src/families/mistral5/metal_tests.zig
+@@ -1,5 +1,6 @@
+ //! Mistral 5's Metal kernel tests, one file a kernel group, run by `zig build test-mistral5-metal`.
+ test {
++    _ = @import("metal_prefix.zig");
+     _ = @import("metal_gdp_test.zig");
+     _ = @import("metal_mqa_test.zig");
+     _ = @import("metal_moe_test.zig");
+diff --git a/zig/src/native/mistral5.zig b/zig/src/native/mistral5.zig
+index 43fa72627..59f93cfd5 100644
+--- a/zig/src/native/mistral5.zig
++++ b/zig/src/native/mistral5.zig
+@@ -89,6 +89,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
+         .reasoning_optional = true,
+         .vision = if (o.vision) |v| .{ .ctx = h, .prepare = prepareImage, .image_token = m5.image.img, .markers = &markers, .image_tokens = v.image_tokens, .max_images = v.max_images, .image_share = v.image_share, .explain = m5.image.explain } else null,
+     });
++    if (try h.back.enableCache(o.prompt_cache_gib orelse 0)) h.host.share_store = .{ .salted = true };
+     try h.host.start();
+     const drafts = if (h.back.drafting()) "MTP drafts, depth 3" else "no drafts";
+     std.log.info("mistral5: {d} streams of {d} positions, {s}{s}", .{ streams, window, drafts, if (h.tower != null) ", images" else "" });
+-- 
+2.54.0 (Apple Git-157)
+

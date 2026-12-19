@@ -11,6 +11,7 @@ TF="$ENGINE_DIR/zig-out/native/bin/tensorfold-native"
 
 serve_cmd() {
   local serve="$TF serve $MODEL_DIR --name $SERVED_NAME --host $HOST --port $PORT --context $CONTEXT --parallel $PARALLEL"
+  serve+=" --prompt-cache-gib $PROMPT_CACHE_GIB"
   [[ "$DRAFTER" == 1 ]] || serve+=" --no-drafts"
   [[ "$VISION" == 1 ]] && serve+=" --vision"
   local env="TENSORFOLD_MEMORY_RESERVE_GIB=$RESERVE_GIB"
