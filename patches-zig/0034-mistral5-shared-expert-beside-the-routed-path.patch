@@ -1,0 +1,499 @@
+From 9d699193bb5e837927f63303e950cb3d4892763e Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 04:11:01 +1100
+Subject: [PATCH 34/47] mistral5: shared expert beside the routed path
+
+- MoE block (metal_forward_moe.zig): the shared expert's up, ReLU^2 and down run beside the router, pick, experts
+  and combine, so the two chains share barriers (17 -> 11 a layer); profiled runs keep one stage after another
+- Expert encoders split into up / down / combine phases (TFP6 and MXFP4); TFP6 expert partials get their own scratch
+- MTP head uses the same block
+- Plain step, paris x128, warm, ABBA x4: e35-hc 14.0 -> 13.3 ms; emx 14.5 -> 13.6 ms
+- 4-row window: e35-hc 27.2 -> 26.0 ms; emx 28.9 -> 27.5 ms
+- Exact: same ids as the previous build on 6 prompts x 256, drafted == plain (both packs); window test bit for bit
+---
+ zig/kernels/metal/mistral5/moe.metal          |  14 +-
+ zig/src/families/mistral5/metal_forward.zig   |  72 ++--------
+ .../families/mistral5/metal_forward_moe.zig   | 125 ++++++++++++++++++
+ zig/src/families/mistral5/metal_moe.zig       |  41 ++++--
+ zig/src/families/mistral5/metal_mtp.zig       |   4 +-
+ .../families/mistral5/metal_tfq_kernels.zig   |  70 ++++++----
+ 6 files changed, 217 insertions(+), 109 deletions(-)
+ create mode 100644 zig/src/families/mistral5/metal_forward_moe.zig
+
+diff --git a/zig/kernels/metal/mistral5/moe.metal b/zig/kernels/metal/mistral5/moe.metal
+index 5e2f0dcbc..baddd4a64 100644
+--- a/zig/kernels/metal/mistral5/moe.metal
++++ b/zig/kernels/metal/mistral5/moe.metal
+@@ -10,8 +10,8 @@ constant constexpr uint LAT = 768;
+ constant constexpr uint HID = 4096;
+ constant constexpr uint MAXR = 16;
+ // Output rows one simdgroup computes in the up and down kernels; 8 simdgroups a threadgroup.
+-constant constexpr uint NPS = 4;
+-constant constexpr uint NPG = 8 * NPS;
++constant constexpr uint UP_NPS = 4;
++constant constexpr uint DN_NPS = 4;
+ 
+ // The rows of a call and one float parameter (the route scale or the activation clamp).
+ struct m5_moe_args { uint rows; float f; };
+@@ -133,9 +133,9 @@ inline bool m5_members(const device uint* ids, uint p, uint pairs, thread uint (
+   uint q[MAXR], count;
+   if (!m5_members(ids, g.y, p.rows * TOPK, q, count)) return;
+   const m5_expert x = table[ids[g.y]];
+-  // Group x owns hidden units NPG x on; lanes take 4 code bytes (8 columns in one scale block) a step.
+-  for (uint j = 0; j < NPS; j++) {
+-    const uint n = g.x * NPG + sg * NPS + j;
++  // Group x owns hidden units 8 UP_NPS x on; lanes take 4 code bytes (8 columns in one scale block) a step.
++  for (uint j = 0; j < UP_NPS; j++) {
++    const uint n = (g.x * 8 + sg) * UP_NPS + j;
+     const device ushort* codes = (const device ushort*)(x.w1 + size_t(n) * (LAT / 2));
+     const device uchar* scales = x.w1s + size_t(n) * (LAT / 32);
+     float acc[MAXR] = {};
+@@ -169,8 +169,8 @@ inline bool m5_members(const device uint* ids, uint p, uint pairs, thread uint (
+   if (!m5_members(ids, g.y, p.rows * TOPK, q, count)) return;
+   const m5_expert x = table[ids[g.y]];
+   // Lanes take 8 code bytes (16 columns in one scale block) a step.
+-  for (uint j = 0; j < NPS; j++) {
+-    const uint n = g.x * NPG + sg * NPS + j;
++  for (uint j = 0; j < DN_NPS; j++) {
++    const uint n = (g.x * 8 + sg) * DN_NPS + j;
+     const device ushort* codes = (const device ushort*)(x.w2 + size_t(n) * (HID / 2));
+     const device uchar* scales = x.w2s + size_t(n) * (HID / 32);
+     float acc[MAXR] = {};
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+index 2a75397c7..7428354b2 100644
+--- a/zig/src/families/mistral5/metal_forward.zig
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -9,6 +9,7 @@ const mqa = @import("metal_mqa.zig");
+ const moe = @import("metal_moe.zig");
+ const glue = @import("metal_glue.zig");
+ const tk = @import("metal_tfq_kernels.zig");
++const moe_block = @import("metal_forward_moe.zig");
+ const state = @import("metal_state.zig");
+ const State = state.State;
+ 
+@@ -79,8 +80,9 @@ pub const Buf = enum {
+     a,
+     /// fp32 logits [rows, vocab].
+     logits,
+-    /// TFP6 split partials (tk.part_bytes).
++    /// TFP6 split partials: projections' (part_slots groups), the routed experts' (tk.part_bytes).
+     part,
++    epart,
+     /// MTP head (metal_mtp.zig): its normed [embedding; hidden] [rows, 6144], x0, MQA out, r, s and h' [rows, dim].
+     cat,
+     x0,
+@@ -121,6 +123,7 @@ fn bytes(b: Buf, c: *const config.Config, capacity: usize) usize {
+         .h, .a => hidden * 2,
+         .logits => @as(usize, c.vocab) * 4,
+         .part => part_slots * tk.part_bytes / R,
++        .epart => tk.part_bytes / R,
+         .cat => 2 * D * 2,
+         .x0, .attn, .res, .ms, .hp => D * 2,
+         .mtp_logits => @as(usize, c.vocab) * 4,
+@@ -132,7 +135,7 @@ fn bytes(b: Buf, c: *const config.Config, capacity: usize) usize {
+ pub const Proj = struct { x: Buf, w: weights.Linear, y: Buf, col: usize = 0, ld: u32, k: u32 };
+ 
+ /// Split TFP6 projections of a group waiting for their finish pass, and the partial scratch they hold.
+-const Pending = struct {
++pub const Pending = struct {
+     at: [8]struct { i: u32, b: tk.Linear } = undefined,
+     n: usize = 0,
+     part: usize = 0,
+@@ -357,9 +360,7 @@ pub const Forward = struct {
+                 try f.read(f.enc, s.link.read, s.norm, .xf, rows);
+                 f.enc.barrier();
+                 _ = try f.stage("read");
+-                try f.routed(e, f.m.tables[i], rows);
+-                try f.ffn(f.enc, e.shared_up, e.shared_down, f.m.config.moe.hidden, .u_shared, rows);
+-                _ = try f.stage("moe.shared");
++                try moe_block.block(f, e, f.m.tables[i], rows);
+                 try f.write(f.enc, s.link, true, rows);
+                 f.enc.barrier();
+                 _ = try f.stage("write");
+@@ -406,7 +407,7 @@ pub const Forward = struct {
+     }
+ 
+     /// The matvec pass of each projection; split TFP6 calls wait in `pend` for projectFinish after a barrier.
+-    fn projectMain(f: *Forward, enc: mtl.ComputeEncoder, ps: []const Proj, rows: u32, pend: *Pending) !void {
++    pub fn projectMain(f: *Forward, enc: mtl.ComputeEncoder, ps: []const Proj, rows: u32, pend: *Pending) !void {
+         const scratch = f.ref(.part);
+         for (ps) |pr| {
+             const n: u32 = @intCast(pr.w.weight.shape[0]);
+@@ -429,7 +430,7 @@ pub const Forward = struct {
+         }
+     }
+ 
+-    fn projectFinish(f: *Forward, enc: mtl.ComputeEncoder, pend: *const Pending, rows: u32) void {
++    pub fn projectFinish(f: *Forward, enc: mtl.ComputeEncoder, pend: *const Pending, rows: u32) void {
+         for (pend.at[0..pend.n]) |x| {
+             const d = f.m.dense(x.i);
+             tk.encodeLinearFinish(&f.m.tfq.?, enc, d.shard, d.meta, x.b, rows);
+@@ -523,62 +524,13 @@ pub const Forward = struct {
+     }
+ 
+     /// Section 8, E1-E8, from xs into u; the shared expert (E9) is the caller's. `table`: the MXFP4 experts' pointers.
+-    pub fn routed(f: *Forward, e: *const weights.Moe, table_buf: ?mtl.Buffer, rows: u32) !void {
+-        const m = f.m;
+-        var enc = f.enc;
+-        const p = &m.p.moe;
+-        const M = moe.Ref;
+-        const logits = as(M, f.ref(.router));
+-        // The router beside the latent down; the pick beside the latent's split sum.
+-        moe.encodeRouter(p, enc, as(M, f.ref(.xs)), as(M, try m.ref(e.router.weight)), logits, rows);
+-        var pend: Pending = .{};
+-        try f.projectMain(enc, &.{.{ .x = .xs, .w = e.down, .y = .r, .ld = moe.latent, .k = D }}, rows, &pend);
+-        enc.barrier();
+-        const picks = .{ as(M, f.ref(.pick_ids)), as(M, f.ref(.pick_w)) };
+-        moe.encodeSelect(p, enc, logits, as(M, try m.ref(e.bias)), picks[0], picks[1], rows, m.config.moe.routed_scale);
+-        f.projectFinish(enc, &pend, rows);
+-        enc.barrier();
+-        enc = try f.stage("moe.route");
+-        try f.experts(enc, e, table_buf, rows);
+-        enc.barrier();
+-        enc = try f.stage("moe.experts");
+-        glue.encodeRmsNorm(&m.p.glue, enc, f.ref(.routed), try m.ref(e.latent_norm), f.ref(.rn), rows, moe.latent, m.config.norm_eps);
+-        enc.barrier();
+-        try f.linear(enc, .rn, e.up, .u, 0, D, rows, moe.latent);
+-        _ = try f.stage("moe.up");
++    pub fn routed(f: *Forward, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32) !void {
++        return moe_block.routed(f, e, table, rows);
+     }
+ 
+     /// E5, E6 from the latent r and the picks into routed, by the pack's TFP6 experts or the MXFP4 table.
+-    pub fn experts(f: *Forward, enc: mtl.ComputeEncoder, e: *const weights.Moe, table_buf: ?mtl.Buffer, rows: u32) !void {
+-        const m = f.m;
+-        const p = &m.p.moe;
+-        const M = moe.Ref;
+-        const picks = .{ as(M, f.ref(.pick_ids)), as(M, f.ref(.pick_w)) };
+-        if (e.tfp6) |i| {
+-            const T = tk.Ref;
+-            const b: tk.Moe = .{
+-                .x = as(T, f.ref(.r)),
+-                .ids = .{ .buf = picks[0].buf, .off = picks[0].off },
+-                .weights = .{ .buf = picks[1].buf, .off = picks[1].off },
+-                .act = as(T, f.ref(.act)),
+-                .part = as(T, f.ref(.part)),
+-                .out = as(T, f.ref(.routed)),
+-                .rows = rows,
+-                .topk = moe.topk,
+-            };
+-            tk.encodeMoe(&m.tfq.?, enc, m.packedExperts(i), b, moe.hidden, moe.latent, m.config.clamp);
+-        } else {
+-            const table: M = .{ .buf = table_buf orelse return error.Mistral5NoExpertTable };
+-            moe.encodeExperts(p, enc, .{
+-                .r = as(M, f.ref(.r)),
+-                .ids = picks[0],
+-                .weights = picks[1],
+-                .table = table,
+-                .act = as(M, f.ref(.act)),
+-                .y = as(M, f.ref(.ey)),
+-                .out = as(M, f.ref(.routed)),
+-            }, rows, m.config.clamp);
+-        }
++    pub fn experts(f: *Forward, enc: mtl.ComputeEncoder, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32) !void {
++        return moe_block.experts(f, enc, e, table, rows);
+     }
+ 
+     /// Section 7 on xf: h = xf W1^T, a = relu(16 tanh(h / 16))^2, out = a W2^T.
+diff --git a/zig/src/families/mistral5/metal_forward_moe.zig b/zig/src/families/mistral5/metal_forward_moe.zig
+new file mode 100644
+index 000000000..b60d8b874
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_forward_moe.zig
+@@ -0,0 +1,125 @@
++//! Mistral 5's MoE block (MODEL_SPEC section 8): routed experts from xs into u, the shared expert into u_shared.
++const std = @import("std");
++const mtl = @import("metal");
++const fwd = @import("metal_forward.zig");
++const model = @import("metal_model.zig");
++const weights = @import("weights.zig");
++const moe = @import("metal_moe.zig");
++const glue = @import("metal_glue.zig");
++const tk = @import("metal_tfq_kernels.zig");
++
++const Forward = fwd.Forward;
++const as = model.as;
++const D = glue.dim;
++
++/// The routed path and the shared expert: side by side, sharing barriers; one stage after another when profiled.
++pub fn block(f: *Forward, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32) !void {
++    if (f.prof != null) {
++        try routed(f, e, table, rows);
++        try f.ffn(f.enc, e.shared_up, e.shared_down, f.m.config.moe.hidden, .u_shared, rows);
++        _ = try f.stage("moe.shared");
++        return;
++    }
++    const m = f.m;
++    const enc = f.enc;
++    const hidden = m.config.moe.hidden;
++    var pend: fwd.Pending = .{};
++    try encodeRouter(f, e, rows);
++    try f.projectMain(enc, &.{
++        .{ .x = .xs, .w = e.down, .y = .r, .ld = moe.latent, .k = D },
++        .{ .x = .xf, .w = e.shared_up, .y = .h, .ld = hidden, .k = D },
++    }, rows, &pend);
++    enc.barrier();
++    try encodeSelect(f, e, rows);
++    f.projectFinish(enc, &pend, rows);
++    enc.barrier();
++    try expertPhase(f, enc, .up, e, table, rows);
++    glue.encodeRelu2(&m.p.glue, enc, f.ref(.h), f.ref(.a), rows, hidden);
++    enc.barrier();
++    try expertPhase(f, enc, .down, e, table, rows);
++    pend = .{};
++    try f.projectMain(enc, &.{.{ .x = .a, .w = e.shared_down, .y = .u_shared, .ld = D, .k = hidden }}, rows, &pend);
++    enc.barrier();
++    try expertPhase(f, enc, .combine, e, table, rows);
++    f.projectFinish(enc, &pend, rows);
++    enc.barrier();
++    try latentUp(f, e, rows);
++}
++
++/// E1-E8 from xs into u, a stage at a time when profiled.
++pub fn routed(f: *Forward, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32) !void {
++    var enc = f.enc;
++    try encodeRouter(f, e, rows);
++    var pend: fwd.Pending = .{};
++    try f.projectMain(enc, &.{.{ .x = .xs, .w = e.down, .y = .r, .ld = moe.latent, .k = D }}, rows, &pend);
++    enc.barrier();
++    try encodeSelect(f, e, rows);
++    f.projectFinish(enc, &pend, rows);
++    enc.barrier();
++    enc = try f.stage("moe.route");
++    try experts(f, enc, e, table, rows);
++    enc.barrier();
++    _ = try f.stage("moe.experts");
++    try latentUp(f, e, rows);
++    _ = try f.stage("moe.up");
++}
++
++fn encodeRouter(f: *Forward, e: *const weights.Moe, rows: u32) !void {
++    const M = moe.Ref;
++    moe.encodeRouter(&f.m.p.moe, f.enc, as(M, f.ref(.xs)), as(M, try f.m.ref(e.router.weight)), as(M, f.ref(.router)), rows);
++}
++
++fn encodeSelect(f: *Forward, e: *const weights.Moe, rows: u32) !void {
++    const m = f.m;
++    const M = moe.Ref;
++    const ids = as(M, f.ref(.pick_ids));
++    const w = as(M, f.ref(.pick_w));
++    moe.encodeSelect(&m.p.moe, f.enc, as(M, f.ref(.router)), as(M, try m.ref(e.bias)), ids, w, rows, m.config.moe.routed_scale);
++}
++
++/// E7, E8: u = RMSNorm(routed) W_up^T.
++fn latentUp(f: *Forward, e: *const weights.Moe, rows: u32) !void {
++    const m = f.m;
++    glue.encodeRmsNorm(&m.p.glue, f.enc, f.ref(.routed), try m.ref(e.latent_norm), f.ref(.rn), rows, moe.latent, m.config.norm_eps);
++    f.enc.barrier();
++    try f.linear(f.enc, .rn, e.up, .u, 0, D, rows, moe.latent);
++}
++
++/// E5, E6 from the latent r and the picks into routed, by the pack's TFP6 experts or the MXFP4 table.
++pub fn experts(f: *Forward, enc: mtl.ComputeEncoder, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32) !void {
++    for (std.enums.values(moe.Phase)) |ph| {
++        if (ph != .up) enc.barrier();
++        try expertPhase(f, enc, ph, e, table, rows);
++    }
++}
++
++fn expertPhase(f: *Forward, enc: mtl.ComputeEncoder, ph: moe.Phase, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32) !void {
++    const m = f.m;
++    const M = moe.Ref;
++    const ids = f.ref(.pick_ids);
++    const w = f.ref(.pick_w);
++    if (e.tfp6) |i| {
++        const T = tk.Ref;
++        const b: tk.Moe = .{
++            .x = as(T, f.ref(.r)),
++            .ids = as(T, ids),
++            .weights = as(T, w),
++            .act = as(T, f.ref(.act)),
++            .part = as(T, f.ref(.epart)),
++            .out = as(T, f.ref(.routed)),
++            .rows = rows,
++            .topk = moe.topk,
++        };
++        const tph: tk.MoePhase = @fromBackingInt(@intCast(@backingInt(ph)));
++        return tk.encodeMoePhase(&m.tfq.?, enc, tph, m.packedExperts(i), b, moe.hidden, moe.latent, m.config.clamp);
++    }
++    moe.encodePhase(&m.p.moe, enc, ph, .{
++        .r = as(M, f.ref(.r)),
++        .ids = as(M, ids),
++        .weights = as(M, w),
++        .table = .{ .buf = table orelse return error.Mistral5NoExpertTable },
++        .act = as(M, f.ref(.act)),
++        .y = as(M, f.ref(.ey)),
++        .out = as(M, f.ref(.routed)),
++    }, rows, m.config.clamp);
++}
+diff --git a/zig/src/families/mistral5/metal_moe.zig b/zig/src/families/mistral5/metal_moe.zig
+index e985ef9ec..3ba8957ec 100644
+--- a/zig/src/families/mistral5/metal_moe.zig
++++ b/zig/src/families/mistral5/metal_moe.zig
+@@ -20,8 +20,9 @@ pub const w1_scale_bytes = hidden * latent / 32;
+ pub const w2_bytes = latent * hidden / 2;
+ pub const w2_scale_bytes = latent * hidden / 32;
+ 
+-// Must match NPG in moe.metal: output rows a threadgroup of the up and down kernels computes.
+-const per_group = 32;
++// Must match 8 UP_NPS and 8 DN_NPS in moe.metal: output rows a threadgroup of the up and down kernels computes.
++const up_rows = 32;
++const down_rows = 32;
+ 
+ /// Whether params.json's `moe` (and the model width) is the geometry these kernels are built for.
+ pub fn fits(c: *const config.Config) bool {
+@@ -120,20 +121,34 @@ pub const Experts = struct { r: Ref, ids: Ref, weights: Ref, table: Ref, act: Re
+ 
+ /// E5, E6: out[row] = bf16(sum of weight * W2_e bf16(relu(c tanh(W1_e r / c))^2)), c = squared_relu_tanh_clamp_scale.
+ pub fn encodeExperts(p: *const Pipelines, enc: mtl.ComputeEncoder, b: Experts, rows: u32, clamp: f32) void {
++    for (std.enums.values(Phase)) |ph| {
++        if (ph != .up) enc.barrier();
++        encodePhase(p, enc, ph, b, rows, clamp);
++    }
++}
++
++/// encodeExperts' three passes; each reads what the one before wrote, so a barrier goes between them.
++pub const Phase = enum { up, down, combine };
++
++pub fn encodePhase(p: *const Pipelines, enc: mtl.ComputeEncoder, ph: Phase, b: Experts, rows: u32, clamp: f32) void {
+     // Each picked expert is read once a call, however many rows pick it; declare the table's buffers with `useWeights`.
+     std.debug.assert(rows >= 1 and rows <= max_rows);
+     const pairs = rows * topk;
+-    enc.setPipeline(p.up);
+-    bind(enc, &.{ b.r, b.ids, b.table, b.act });
+-    enc.setValue(Args{ .rows = rows, .f = clamp }, 4);
+-    enc.dispatchGroups(mtl.Size.of(hidden / per_group, pairs, 1), mtl.Size.of(256, 1, 1));
+-    enc.barrier();
+-    enc.setPipeline(p.down);
+-    bind(enc, &.{ b.act, b.ids, b.table, b.y });
+-    enc.setValue(Args{ .rows = rows, .f = 0 }, 4);
+-    enc.dispatchGroups(mtl.Size.of(latent / per_group, pairs, 1), mtl.Size.of(256, 1, 1));
+-    enc.barrier();
+-    encodeCombine(p, enc, b.y, b.weights, b.out, rows);
++    switch (ph) {
++        .up => {
++            enc.setPipeline(p.up);
++            bind(enc, &.{ b.r, b.ids, b.table, b.act });
++            enc.setValue(Args{ .rows = rows, .f = clamp }, 4);
++            enc.dispatchGroups(mtl.Size.of(hidden / up_rows, pairs, 1), mtl.Size.of(256, 1, 1));
++        },
++        .down => {
++            enc.setPipeline(p.down);
++            bind(enc, &.{ b.act, b.ids, b.table, b.y });
++            enc.setValue(Args{ .rows = rows, .f = 0 }, 4);
++            enc.dispatchGroups(mtl.Size.of(latent / down_rows, pairs, 1), mtl.Size.of(256, 1, 1));
++        },
++        .combine => encodeCombine(p, enc, b.y, b.weights, b.out, rows),
++    }
+ }
+ 
+ /// E6's sum: out [rows, latent] bf16 = bf16(sum over a row's picks of weight * y), y [rows * topk, latent] f32.
+diff --git a/zig/src/families/mistral5/metal_mtp.zig b/zig/src/families/mistral5/metal_mtp.zig
+index 9467da506..fd50d3941 100644
+--- a/zig/src/families/mistral5/metal_mtp.zig
++++ b/zig/src/families/mistral5/metal_mtp.zig
+@@ -4,6 +4,7 @@ const mtl = @import("metal");
+ const weights = @import("weights.zig");
+ const model = @import("metal_model.zig");
+ const fwd = @import("metal_forward.zig");
++const moe_block = @import("metal_forward_moe.zig");
+ const mqa = @import("metal_mqa.zig");
+ const glue = @import("metal_glue.zig");
+ const Caches = @import("metal_state.zig").Caches;
+@@ -126,8 +127,7 @@ pub const Head = struct {
+         try f.mqaMixer(&w.attention, h.caches(), pos, .attn, rows);
+         glue.encodeAddNorm(g, f.enc, f.ref(.x0), f.ref(.attn), null, try m.ref(w.ffn_norm), f.ref(.res), f.ref(.xf), rows, eps);
+         f.enc.barrier();
+-        try f.routed(&w.moe, h.table, rows);
+-        try f.ffn(f.enc, w.moe.shared_up, w.moe.shared_down, m.config.moe.hidden, .u_shared, rows);
++        try moe_block.block(f, &w.moe, h.table, rows);
+         glue.encodeAddNorm(g, f.enc, f.ref(.u), f.ref(.u_shared), f.ref(.res), try m.ref(w.norm), f.ref(.ms), f.ref(.hp), rows, eps);
+         f.enc.barrier();
+         _ = try f.stage("mtp.moe");
+diff --git a/zig/src/families/mistral5/metal_tfq_kernels.zig b/zig/src/families/mistral5/metal_tfq_kernels.zig
+index 88274361d..bc83127a9 100644
+--- a/zig/src/families/mistral5/metal_tfq_kernels.zig
++++ b/zig/src/families/mistral5/metal_tfq_kernels.zig
+@@ -213,6 +213,16 @@ const down_bc_per = 8;
+ 
+ /// out = sum over picks of weight * W2_e relu(c tanh(W1_e x / c))^2; an expert shared by rows is read once a call.
+ pub fn encodeMoe(p: *const Pipelines, enc: mtl.ComputeEncoder, e: Experts, b: Moe, hidden: u32, latent: u32, clamp: f32) void {
++    for (std.enums.values(MoePhase)) |ph| {
++        if (ph != .up) enc.barrier();
++        encodeMoePhase(p, enc, ph, e, b, hidden, latent, clamp);
++    }
++}
++
++/// encodeMoe's three passes; each reads what the one before wrote, so a barrier goes between them.
++pub const MoePhase = enum { up, down, combine };
++
++pub fn encodeMoePhase(p: *const Pipelines, enc: mtl.ComputeEncoder, ph: MoePhase, e: Experts, b: Moe, hidden: u32, latent: u32, clamp: f32) void {
+     const h = e.shard.view.header;
+     const buf = e.shard.buf.?;
+     const picks = b.rows * b.topk;
+@@ -220,32 +230,38 @@ pub fn encodeMoe(p: *const Pipelines, enc: mtl.ComputeEncoder, e: Experts, b: Mo
+     std.debug.assert(@as(usize, splits) * picks * latent * 4 <= part_bytes);
+     // Weights, scales and S_u, S_v by section; mixed-rate tables by descriptor offsets from the shard's start.
+     const shard = [_]usize{ @intCast(h.off_weights), @intCast(h.off_scales), @intCast(h.off_su_sv), 0, 0 };
+-    enc.setPipeline(p.get("m5q_up"));
+-    for (shard, 0..) |off, i| enc.setBuffer(buf, off, i);
+-    enc.setBuffer(e.descs, 0, 5);
+-    enc.setBuffer(b.x.buf, b.x.off, 6);
+-    enc.setBuffer(b.ids.buf, b.ids.off, 7);
+-    enc.setBuffer(b.act.buf, b.act.off, 8);
+-    enc.setValue(MoeParams{ .rows = b.rows, .topk = b.topk, .n = hidden, .k = latent, .clamp = clamp, .experts = e.experts }, 9);
+-    enc.dispatchGroups(mtl.Size.of(hidden / 128, picks, 1), mtl.Size.of(256 / stripes, 1, 1));
+-    enc.barrier();
+     const down: MoeParams = .{ .rows = b.rows, .topk = b.topk, .n = latent, .k = hidden, .bc_per = down_bc_per, .splits = splits, .experts = e.experts };
+-    enc.setPipeline(p.get("m5q_down"));
+-    for (shard, 0..) |off, i| enc.setBuffer(buf, off, i);
+-    enc.setBuffer(e.descs, 0, 5);
+-    enc.setBuffer(b.act.buf, b.act.off, 6);
+-    enc.setBuffer(b.ids.buf, b.ids.off, 7);
+-    enc.setBuffer(b.part.buf, b.part.off, 8);
+-    enc.setValue(down, 9);
+-    enc.dispatchGroups(mtl.Size.of(latent / 128, splits, picks), mtl.Size.of(256 / stripes, 1, 1));
+-    enc.barrier();
+-    enc.setPipeline(p.get("m5q_combine"));
+-    enc.setBuffer(b.part.buf, b.part.off, 0);
+-    enc.setBuffer(buf, shard[2], 1);
+-    enc.setBuffer(e.descs, 0, 2);
+-    enc.setBuffer(b.ids.buf, b.ids.off, 3);
+-    enc.setBuffer(b.weights.buf, b.weights.off, 4);
+-    enc.setBuffer(b.out.buf, b.out.off, 5);
+-    enc.setValue(down, 6);
+-    enc.dispatchGroups(mtl.Size.of(latent / 128, b.rows, 1), mtl.Size.of(32, 1, 1));
++    switch (ph) {
++        .up => {
++            enc.setPipeline(p.get("m5q_up"));
++            for (shard, 0..) |off, i| enc.setBuffer(buf, off, i);
++            enc.setBuffer(e.descs, 0, 5);
++            enc.setBuffer(b.x.buf, b.x.off, 6);
++            enc.setBuffer(b.ids.buf, b.ids.off, 7);
++            enc.setBuffer(b.act.buf, b.act.off, 8);
++            enc.setValue(MoeParams{ .rows = b.rows, .topk = b.topk, .n = hidden, .k = latent, .clamp = clamp, .experts = e.experts }, 9);
++            enc.dispatchGroups(mtl.Size.of(hidden / 128, picks, 1), mtl.Size.of(256 / stripes, 1, 1));
++        },
++        .down => {
++            enc.setPipeline(p.get("m5q_down"));
++            for (shard, 0..) |off, i| enc.setBuffer(buf, off, i);
++            enc.setBuffer(e.descs, 0, 5);
++            enc.setBuffer(b.act.buf, b.act.off, 6);
++            enc.setBuffer(b.ids.buf, b.ids.off, 7);
++            enc.setBuffer(b.part.buf, b.part.off, 8);
++            enc.setValue(down, 9);
++            enc.dispatchGroups(mtl.Size.of(latent / 128, splits, picks), mtl.Size.of(256 / stripes, 1, 1));
++        },
++        .combine => {
++            enc.setPipeline(p.get("m5q_combine"));
++            enc.setBuffer(b.part.buf, b.part.off, 0);
++            enc.setBuffer(buf, shard[2], 1);
++            enc.setBuffer(e.descs, 0, 2);
++            enc.setBuffer(b.ids.buf, b.ids.off, 3);
++            enc.setBuffer(b.weights.buf, b.weights.off, 4);
++            enc.setBuffer(b.out.buf, b.out.off, 5);
++            enc.setValue(down, 6);
++            enc.dispatchGroups(mtl.Size.of(latent / 128, b.rows, 1), mtl.Size.of(32, 1, 1));
++        },
++    }
+ }

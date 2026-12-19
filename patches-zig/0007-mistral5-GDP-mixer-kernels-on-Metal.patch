@@ -1,0 +1,682 @@
+From fb1e00ca56246d8f72f23994364cf9136c0251ae Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:04:42 +1100
+Subject: [PATCH 07/47] mistral5: GDP mixer kernels on Metal
+
+- Short conv with SiLU, decay and beta, the 3-step Householder recurrence, gated norm
+- fp32 state in place; checked against a host reference at 1, 3 and 16 rows
+---
+ zig/kernels/metal/mistral5/gdp.metal         | 135 ++++++-
+ zig/src/families/mistral5/metal_gdp.zig      | 133 +++++++
+ zig/src/families/mistral5/metal_gdp_test.zig | 380 ++++++++++++++++++-
+ 3 files changed, 645 insertions(+), 3 deletions(-)
+ create mode 100644 zig/src/families/mistral5/metal_gdp.zig
+
+diff --git a/zig/kernels/metal/mistral5/gdp.metal b/zig/kernels/metal/mistral5/gdp.metal
+index 702e4f627..0b346b613 100644
+--- a/zig/kernels/metal/mistral5/gdp.metal
++++ b/zig/kernels/metal/mistral5/gdp.metal
+@@ -1,3 +1,136 @@
+-// Mistral 5 (NemoChonk-Nano): gdp kernels.
++// Mistral 5 (NemoChonk-Nano) GDP mixer, MODEL_SPEC 4 G3-G8; rows are one stream's tokens, oldest first.
+ #include <metal_stdlib>
+ using namespace metal;
++
++// Heads, key and value widths, Householder steps and conv taps (params.json `gdp`).
++constant constexpr uint H = 24;
++constant constexpr uint DK = 128;
++constant constexpr uint DV = 64;
++constant constexpr uint NH = 3;
++constant constexpr uint TAPS = 4;
++// The conv's channels: q [H, DK], then k [H, NH, DK], then v [H, NH, DV].
++constant constexpr uint QW = H * DK;
++constant constexpr uint KW = H * NH * DK;
++constant constexpr uint VW = H * NH * DV;
++constant constexpr uint C = QW + KW + VW;
++// Value rows of the state one simdgroup owns, and simdgroups in a recurrence threadgroup.
++constant constexpr uint VPS = 4;
++constant constexpr uint SGS = 4;
++
++inline float m5_silu(float x) { return x / (1.0f + metal::precise::exp(-x)); }
++
++// log(1 + e^x), linear above 20 as torch's softplus; the log1p is Goldberg's form, exact where 1 + e^x rounds.
++inline float m5_softplus(float x) {
++  if (x > 20.0f) return x;
++  const float e = metal::precise::exp(x);
++  const float u = 1.0f + e;
++  return u == 1.0f ? e : metal::precise::log(u) * (e / (u - 1.0f));
++}
++
++// G3: a thread a channel; out = silu(sum_i w[c, i] * seq[t + i]) over seq = the 3 kept inputs then the rows.
++struct m5_conv_args { uint rows, ldx; };
++[[kernel]] void m5_gdp_conv(const device bfloat* x [[buffer(0)]], const device bfloat* wq [[buffer(1)]],
++                            const device bfloat* wk [[buffer(2)]], const device bfloat* wv [[buffer(3)]],
++                            device bfloat* state [[buffer(4)]], device bfloat* y [[buffer(5)]],
++                            constant m5_conv_args& p [[buffer(6)]], uint c [[thread_position_in_grid]]) {
++  if (c >= C) return;
++  // The checkpoint's q, k and v conv weights, each [its channels, TAPS], the last tap on the current token.
++  const device bfloat* w = c < QW ? wq + c * TAPS : c < QW + KW ? wk + (c - QW) * TAPS : wv + (c - QW - KW) * TAPS;
++  const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
++  float s0 = state[c], s1 = state[C + c], s2 = state[2 * C + c];
++  for (uint r = 0; r < p.rows; r++) {
++    const float xr = x[size_t(r) * p.ldx + c];
++    const float acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * xr;
++    y[size_t(r) * C + c] = static_cast<bfloat>(m5_silu(acc));
++    s0 = s1;
++    s1 = s2;
++    s2 = xr;
++  }
++  // The kept inputs were bf16 values, so these stores are exact.
++  state[c] = static_cast<bfloat>(s0);
++  state[C + c] = static_cast<bfloat>(s1);
++  state[2 * C + c] = static_cast<bfloat>(s2);
++}
++
++// G5, G6: columns 0..H give g = -exp(A_log) * softplus(decay + dt_bias), the next H * NH b = sigmoid(beta).
++struct m5_prep_args { uint ld_decay, ld_beta; };
++[[kernel]] void m5_gdp_prep(const device bfloat* decay [[buffer(0)]], const device bfloat* beta [[buffer(1)]],
++                            const device bfloat* a_log [[buffer(2)]], const device bfloat* dt_bias [[buffer(3)]],
++                            device float* g [[buffer(4)]], device float* b [[buffer(5)]],
++                            constant m5_prep_args& p [[buffer(6)]], uint2 at [[thread_position_in_grid]]) {
++  const uint r = at.y;
++  if (at.x < H) {
++    const float d = float(decay[size_t(r) * p.ld_decay + at.x]) + float(dt_bias[at.x]);
++    g[r * H + at.x] = -metal::precise::exp(float(a_log[at.x])) * m5_softplus(d);
++  } else if (at.x < H + H * NH) {
++    const uint i = at.x - H;
++    b[r * H * NH + i] = 1.0f / (1.0f + metal::precise::exp(-float(beta[size_t(r) * p.ld_beta + i])));
++  }
++}
++
++// A DK-wide bf16 vector, lane l holding columns l + 32 i, scaled to unit length: x / sqrt(sum x^2 + 1e-6).
++inline void m5_l2(const device bfloat* src, uint lane, thread float (&out)[4]) {
++  float ss = 0.0f;
++  for (uint i = 0; i < 4; i++) {
++    out[i] = float(src[lane + 32 * i]);
++    ss += out[i] * out[i];
++  }
++  const float n = metal::precise::sqrt(simd_sum(ss) + 1e-6f);
++  for (uint i = 0; i < 4; i++) out[i] = out[i] / n;
++}
++
++// G7: value rows never mix, so a simdgroup runs VPS rows of head tg.y alone, a lane holding 4 key columns of each.
++[[kernel]] void m5_gdp_recur(const device bfloat* qkv [[buffer(0)]], const device float* g [[buffer(1)]],
++                             const device float* b [[buffer(2)]], device float* state [[buffer(3)]],
++                             device bfloat* o [[buffer(4)]], constant uint& rows [[buffer(5)]],
++                             uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
++                             uint lane [[thread_index_in_simdgroup]]) {
++  const uint head = tg.y, v0 = (tg.x * SGS + sg) * VPS;
++  device float* s = state + (size_t(head) * DV + v0) * DK;
++  float st[VPS][4];
++  for (uint v = 0; v < VPS; v++)
++    for (uint i = 0; i < 4; i++) st[v][i] = s[v * DK + lane + 32 * i];
++  const float q_scale = 1.0f / metal::precise::sqrt(float(DK));
++  for (uint r = 0; r < rows; r++) {
++    const device bfloat* row = qkv + size_t(r) * C;
++    const float decay = metal::precise::exp(g[r * H + head]);
++    for (uint v = 0; v < VPS; v++)
++      for (uint i = 0; i < 4; i++) st[v][i] *= decay;
++    for (uint j = 0; j < NH; j++) {
++      float k[4];
++      m5_l2(row + QW + (head * NH + j) * DK, lane, k);
++      const float beta = b[r * H * NH + head * NH + j];
++      const device bfloat* val = row + QW + KW + (head * NH + j) * DV + v0;
++      for (uint v = 0; v < VPS; v++) {
++        float dot = 0.0f;
++        for (uint i = 0; i < 4; i++) dot += st[v][i] * k[i];
++        const float delta = beta * (float(val[v]) - simd_sum(dot));
++        for (uint i = 0; i < 4; i++) st[v][i] += delta * k[i];
++      }
++    }
++    float q[4];
++    m5_l2(row + head * DK, lane, q);
++    for (uint v = 0; v < VPS; v++) {
++      float dot = 0.0f;
++      for (uint i = 0; i < 4; i++) dot += st[v][i] * (q[i] * q_scale);
++      const float out = simd_sum(dot);
++      if (lane == 0) o[size_t(r) * H * DV + head * DV + v0 + v] = static_cast<bfloat>(out);
++    }
++  }
++  for (uint v = 0; v < VPS; v++)
++    for (uint i = 0; i < 4; i++) s[v * DK + lane + 32 * i] = st[v][i];
++}
++
++// G8: a simdgroup a (row, head), lane l on columns l and l + 32: RMSNorm(o * silu(gate)) * w over DV values.
++[[kernel]] void m5_gdp_gated_norm(const device bfloat* o [[buffer(0)]], const device bfloat* gate [[buffer(1)]],
++                                  const device bfloat* w [[buffer(2)]], device bfloat* y [[buffer(3)]],
++                                  constant uint& ld_gate [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
++                                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  const uint r = tg.y, col = (tg.x * 8 + sg) * DV + lane;
++  const device bfloat* gr = gate + size_t(r) * ld_gate;
++  const float y0 = float(o[size_t(r) * H * DV + col]) * m5_silu(float(gr[col]));
++  const float y1 = float(o[size_t(r) * H * DV + col + 32]) * m5_silu(float(gr[col + 32]));
++  const float inv = metal::precise::rsqrt(simd_sum(y0 * y0 + y1 * y1) / float(DV) + 1e-5f);
++  y[size_t(r) * H * DV + col] = static_cast<bfloat>(y0 * inv * float(w[col]));
++  y[size_t(r) * H * DV + col + 32] = static_cast<bfloat>(y1 * inv * float(w[col + 32]));
++}
+diff --git a/zig/src/families/mistral5/metal_gdp.zig b/zig/src/families/mistral5/metal_gdp.zig
+new file mode 100644
+index 000000000..d2baeb03c
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_gdp.zig
+@@ -0,0 +1,133 @@
++//! Mistral 5's GDP mixer kernels, MODEL_SPEC 4 G3-G8; rows are one stream's tokens, oldest first; encoders only record.
++const std = @import("std");
++const mtl = @import("metal");
++const sources = @import("kernel_sources");
++const config = @import("config.zig");
++
++// NemoChonk-Nano's GDP geometry, hard-coded in gdp.metal too.
++pub const heads = 24;
++pub const qk_dim = 128;
++pub const v_dim = 64;
++pub const householder = 3;
++pub const taps = 4;
++
++pub const q_width = heads * qk_dim;
++pub const k_width = heads * householder * qk_dim;
++pub const v_width = heads * householder * v_dim;
++/// The conv's channels: q, then k, then v, as G1 projects them.
++pub const channels = q_width + k_width + v_width;
++/// The width of o, gate and the gated norm's output.
++pub const out_width = heads * v_dim;
++pub const betas = heads * householder;
++
++/// Bytes of one stream's conv state ([taps - 1, channels] bf16) and recurrent state ([heads, v_dim, qk_dim] f32).
++pub const conv_state_bytes = (taps - 1) * channels * 2;
++pub const state_bytes = heads * v_dim * qk_dim * 4;
++
++/// Whether params.json's `gdp` is the geometry these kernels are built for.
++pub fn fits(g: config.Gdp) bool {
++    return g.qk_heads == heads and g.v_heads == heads and g.qk_head_dim == qk_dim and g.v_head_dim == v_dim and
++        g.conv == taps and g.householder == householder;
++}
++
++// Must match VPS and SGS in gdp.metal: value rows a simdgroup owns, simdgroups a recurrence threadgroup.
++const vps = 4;
++const sgs = 4;
++
++pub const Pipelines = struct {
++    conv: mtl.Pipeline,
++    prep: mtl.Pipeline,
++    recur: mtl.Pipeline,
++    gated_norm: mtl.Pipeline,
++
++    pub fn load(device: mtl.Device) !Pipelines {
++        const lib = try mtl.Library.fromSource(device, sources.mistral5_gdp, mtl.CompileOptions.mlx());
++        defer lib.deinit();
++        const conv = try mtl.Pipeline.init(device, lib, "m5_gdp_conv", false);
++        errdefer conv.deinit();
++        const prep = try mtl.Pipeline.init(device, lib, "m5_gdp_prep", false);
++        errdefer prep.deinit();
++        const recur = try mtl.Pipeline.init(device, lib, "m5_gdp_recur", false);
++        errdefer recur.deinit();
++        const gated_norm = try mtl.Pipeline.init(device, lib, "m5_gdp_gated_norm", false);
++        return .{ .conv = conv, .prep = prep, .recur = recur, .gated_norm = gated_norm };
++    }
++
++    pub fn deinit(p: *Pipelines) void {
++        p.conv.deinit();
++        p.prep.deinit();
++        p.recur.deinit();
++        p.gated_norm.deinit();
++    }
++};
++
++/// A buffer and a byte offset into it.
++pub const At = struct { buf: mtl.Buffer, off: usize = 0 };
++
++/// The q, k and v conv weights as the checkpoint ships them: [3072, 4], [9216, 4], [4608, 4] bf16.
++pub const ConvWeights = struct { q: At, k: At, v: At };
++
++/// G3: x [rows, ldx] bf16 (q|k|v first), state [3, channels] bf16 in place -> y [rows, channels] bf16.
++pub fn encodeConv(p: *const Pipelines, enc: mtl.ComputeEncoder, x: At, ldx: u32, w: ConvWeights, state: At, y: At, rows: u32) void {
++    std.debug.assert(rows >= 1 and ldx >= channels);
++    enc.setPipeline(p.conv);
++    enc.setBuffer(x.buf, x.off, 0);
++    enc.setBuffer(w.q.buf, w.q.off, 1);
++    enc.setBuffer(w.k.buf, w.k.off, 2);
++    enc.setBuffer(w.v.buf, w.v.off, 3);
++    enc.setBuffer(state.buf, state.off, 4);
++    enc.setBuffer(y.buf, y.off, 5);
++    enc.setValue([2]u32{ rows, ldx }, 6);
++    enc.dispatchThreads(mtl.Size.of(channels, 1, 1), mtl.Size.of(256, 1, 1));
++}
++
++/// G5, G6: decay [rows, ld_decay], beta [rows, ld_beta], A_log, dt_bias [24] bf16 -> g [rows, 24], b [rows, 72] f32.
++pub fn encodePrep(
++    p: *const Pipelines,
++    enc: mtl.ComputeEncoder,
++    decay: At,
++    ld_decay: u32,
++    beta: At,
++    ld_beta: u32,
++    a_log: At,
++    dt_bias: At,
++    g: At,
++    b: At,
++    rows: u32,
++) void {
++    std.debug.assert(rows >= 1 and ld_decay >= heads and ld_beta >= betas);
++    enc.setPipeline(p.prep);
++    enc.setBuffer(decay.buf, decay.off, 0);
++    enc.setBuffer(beta.buf, beta.off, 1);
++    enc.setBuffer(a_log.buf, a_log.off, 2);
++    enc.setBuffer(dt_bias.buf, dt_bias.off, 3);
++    enc.setBuffer(g.buf, g.off, 4);
++    enc.setBuffer(b.buf, b.off, 5);
++    enc.setValue([2]u32{ ld_decay, ld_beta }, 6);
++    enc.dispatchThreads(mtl.Size.of(heads + betas, rows, 1), mtl.Size.of(heads + betas, 1, 1));
++}
++
++/// G7: qkv [rows, channels] bf16, g [rows, 24], b [rows, 72] f32, state [24, 64, 128] f32 in place, o [rows, 1536].
++pub fn encodeRecur(p: *const Pipelines, enc: mtl.ComputeEncoder, qkv: At, g: At, b: At, state: At, o: At, rows: u32) void {
++    std.debug.assert(rows >= 1);
++    enc.setPipeline(p.recur);
++    enc.setBuffer(qkv.buf, qkv.off, 0);
++    enc.setBuffer(g.buf, g.off, 1);
++    enc.setBuffer(b.buf, b.off, 2);
++    enc.setBuffer(state.buf, state.off, 3);
++    enc.setBuffer(o.buf, o.off, 4);
++    enc.setValue(rows, 5);
++    enc.dispatchGroups(mtl.Size.of(v_dim / (vps * sgs), heads, 1), mtl.Size.of(32 * sgs, 1, 1));
++}
++
++/// G8: o [rows, 1536], gate [rows, ld_gate], w [1536] (o_norm) bf16 -> y [rows, 1536] bf16.
++pub fn encodeGatedNorm(p: *const Pipelines, enc: mtl.ComputeEncoder, o: At, gate: At, ld_gate: u32, w: At, y: At, rows: u32) void {
++    std.debug.assert(rows >= 1 and ld_gate >= out_width);
++    enc.setPipeline(p.gated_norm);
++    enc.setBuffer(o.buf, o.off, 0);
++    enc.setBuffer(gate.buf, gate.off, 1);
++    enc.setBuffer(w.buf, w.off, 2);
++    enc.setBuffer(y.buf, y.off, 3);
++    enc.setValue(ld_gate, 4);
++    enc.dispatchGroups(mtl.Size.of(heads / 8, rows, 1), mtl.Size.of(256, 1, 1));
++}
+diff --git a/zig/src/families/mistral5/metal_gdp_test.zig b/zig/src/families/mistral5/metal_gdp_test.zig
+index 15e6fe7ca..909cd96cc 100644
+--- a/zig/src/families/mistral5/metal_gdp_test.zig
++++ b/zig/src/families/mistral5/metal_gdp_test.zig
+@@ -1,4 +1,380 @@
+-//! Mistral 5 gdp kernels on the GPU against a host reference.
++//! Mistral 5 gdp kernels on the GPU against host fp32 references from MODEL_SPEC section 4 (G3, G5-G8).
+ const std = @import("std");
++const mtl = @import("metal");
++const bf = @import("bf16_round");
++const gdp = @import("metal_gdp.zig");
+ 
+-test "mistral5 metal gdp: placeholder" {}
++const shared = mtl.ResourceOptions.shared;
++const row_counts = [_]u32{ 1, 3, 16 };
++const max_rows = 16;
++const state_len = gdp.heads * gdp.v_dim * gdp.qk_dim;
++
++const Rig = struct {
++    device: mtl.Device,
++    queue: mtl.Queue,
++    p: gdp.Pipelines,
++
++    fn init() !Rig {
++        const device = mtl.Device.init() catch return error.SkipZigTest;
++        errdefer device.deinit();
++        const queue = try device.queue();
++        errdefer queue.deinit();
++        return .{ .device = device, .queue = queue, .p = try gdp.Pipelines.load(device) };
++    }
++
++    fn deinit(r: *Rig) void {
++        r.p.deinit();
++        r.queue.deinit();
++        r.device.deinit();
++    }
++
++    fn buffer(r: *Rig, comptime T: type, n: usize) !mtl.Buffer {
++        const b = try r.device.buffer(n * @sizeOf(T), shared);
++        @memset(b.slice(u8, n * @sizeOf(T)), 0);
++        return b;
++    }
++
++    fn begin(r: *Rig) Pass {
++        const cb = r.queue.commandBuffer();
++        return .{ .cb = cb, .enc = cb.compute(.serial) };
++    }
++};
++
++const Pass = struct {
++    cb: mtl.CommandBuffer,
++    enc: mtl.ComputeEncoder,
++
++    fn finish(s: Pass) !void {
++        s.enc.end();
++        s.cb.commit();
++        s.cb.wait();
++        if (s.cb.failure()) |_| return error.GpuFailed;
++    }
++};
++
++fn at(b: mtl.Buffer) gdp.At {
++    return .{ .buf = b };
++}
++
++/// The q, k and v conv weights at their offsets in one [channels, 4] buffer, the host reference's stacked weight.
++fn stacked(w: mtl.Buffer) gdp.ConvWeights {
++    return .{ .q = at(w), .k = .{ .buf = w, .off = gdp.q_width * 8 }, .v = .{ .buf = w, .off = (gdp.q_width + gdp.k_width) * 8 } };
++}
++
++/// Uniform bf16 noise in [lo, hi).
++fn noise(rng: std.Random, out: []u16, lo: f32, hi: f32) void {
++    for (out) |*v| v.* = bf.bits(lo + rng.float(f32) * (hi - lo));
++}
++
++fn silu(x: f32) f32 {
++    return x / (1 + @exp(-x));
++}
++
++/// A bf16 result against the unrounded host value: one bf16 step (2^-7), as sum order can cross a rounding edge.
++fn expectBf16(got: []const u16, want: []const f32, floor: f32) !void {
++    for (got, want, 0..) |g, w, i| {
++        const d = @abs(bf.value(g) - w);
++        if (d > @abs(w) * 0x1p-7 + floor) {
++            std.debug.print("bf16 mismatch at {d}: got {e}, want {e}\n", .{ i, bf.value(g), w });
++            return error.TestExpectedApproxEqRel;
++        }
++    }
++}
++
++/// An fp32 result against the host: within `rel` of the value, or `floor` near zero.
++fn expectF32(got: []const f32, want: []const f32, rel: f32, floor: f32) !void {
++    for (got, want, 0..) |g, w, i| {
++        if (@abs(g - w) > @abs(w) * rel + floor) {
++            std.debug.print("f32 mismatch at {d}: got {e}, want {e}\n", .{ i, g, w });
++            return error.TestExpectedApproxEqRel;
++        }
++    }
++}
++
++// G3 on the host: seq = the 3 kept inputs then the rows; y[t] = silu(sum_i w[c, i] * seq[t + i]); keep the last 3.
++fn convRef(x: []const u16, w: []const u16, state: []u16, y: []f32, rows: usize) void {
++    const c_len = gdp.channels;
++    for (0..c_len) |c| {
++        var s = [3]f32{ bf.value(state[c]), bf.value(state[c_len + c]), bf.value(state[2 * c_len + c]) };
++        for (0..rows) |r| {
++            const xr = bf.value(x[r * c_len + c]);
++            var acc: f32 = 0;
++            for (0..3) |i| acc += bf.value(w[c * 4 + i]) * s[i];
++            acc += bf.value(w[c * 4 + 3]) * xr;
++            y[r * c_len + c] = silu(acc);
++            s = .{ s[1], s[2], xr };
++        }
++        for (0..3) |i| state[i * c_len + c] = bf.bits(s[i]);
++    }
++}
++
++test "mistral5 metal gdp: conv matches the host and keeps the last 3 inputs as state" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const c_len = gdp.channels;
++    const x = try r.buffer(u16, max_rows * c_len);
++    defer x.deinit();
++    const w = try r.buffer(u16, c_len * 4);
++    defer w.deinit();
++    const state = try r.buffer(u16, 3 * c_len);
++    defer state.deinit();
++    const y = try r.buffer(u16, max_rows * c_len);
++    defer y.deinit();
++    var prng = std.Random.DefaultPrng.init(31);
++    const rng = prng.random();
++    noise(rng, w.slice(u16, c_len * 4), -0.5, 0.5);
++    for (row_counts) |rows| {
++        noise(rng, x.slice(u16, rows * c_len), -3, 3);
++        noise(rng, state.slice(u16, 3 * c_len), -3, 3);
++        const want_state = try std.testing.allocator.dupe(u16, state.slice(u16, 3 * c_len));
++        defer std.testing.allocator.free(want_state);
++        const want = try std.testing.allocator.alloc(f32, rows * c_len);
++        defer std.testing.allocator.free(want);
++        convRef(x.slice(u16, rows * c_len), w.slice(u16, c_len * 4), want_state, want, rows);
++        const s = r.begin();
++        gdp.encodeConv(&r.p, s.enc, at(x), c_len, stacked(w), at(state), at(y), rows);
++        try s.finish();
++        try expectBf16(y.slice(u16, rows * c_len), want, 1e-5);
++        try std.testing.expectEqualSlices(u16, want_state, state.slice(u16, 3 * c_len));
++    }
++}
++
++test "mistral5 metal gdp: conv reads x through its row stride" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const c_len = gdp.channels;
++    const ldx = c_len + gdp.out_width; // q|k|v|gate, as one fused G1 projection would write it
++    const rows = 3;
++    const x = try r.buffer(u16, rows * ldx);
++    defer x.deinit();
++    const packed_x = try r.buffer(u16, rows * c_len);
++    defer packed_x.deinit();
++    const w = try r.buffer(u16, c_len * 4);
++    defer w.deinit();
++    const states = [2]mtl.Buffer{ try r.buffer(u16, 3 * c_len), try r.buffer(u16, 3 * c_len) };
++    defer for (states) |b| b.deinit();
++    const ys = [2]mtl.Buffer{ try r.buffer(u16, rows * c_len), try r.buffer(u16, rows * c_len) };
++    defer for (ys) |b| b.deinit();
++    var prng = std.Random.DefaultPrng.init(37);
++    noise(prng.random(), x.slice(u16, rows * ldx), -3, 3);
++    noise(prng.random(), w.slice(u16, c_len * 4), -0.5, 0.5);
++    for (0..rows) |i| @memcpy(packed_x.slice(u16, rows * c_len)[i * c_len ..][0..c_len], x.slice(u16, rows * ldx)[i * ldx ..][0..c_len]);
++    const s = r.begin();
++    gdp.encodeConv(&r.p, s.enc, at(x), ldx, stacked(w), at(states[0]), at(ys[0]), rows);
++    gdp.encodeConv(&r.p, s.enc, at(packed_x), c_len, stacked(w), at(states[1]), at(ys[1]), rows);
++    try s.finish();
++    try std.testing.expectEqualSlices(u16, ys[1].slice(u16, rows * c_len), ys[0].slice(u16, rows * c_len));
++    try std.testing.expectEqualSlices(u16, states[1].slice(u16, 3 * c_len), states[0].slice(u16, 3 * c_len));
++}
++
++fn softplus(x: f32) f32 {
++    return if (x > 20) x else std.math.log1p(@exp(x));
++}
++
++test "mistral5 metal gdp: prep gives g = -exp(A_log) softplus(decay + dt_bias) and b = sigmoid(beta)" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const h = gdp.heads;
++    const nb = gdp.betas;
++    const ld = h + nb; // decay|beta, as one fused G2 projection would write it
++    const db = try r.buffer(u16, max_rows * ld);
++    defer db.deinit();
++    const a_log = try r.buffer(u16, h);
++    defer a_log.deinit();
++    const dt_bias = try r.buffer(u16, h);
++    defer dt_bias.deinit();
++    const g = try r.buffer(f32, max_rows * h);
++    defer g.deinit();
++    const b = try r.buffer(f32, max_rows * nb);
++    defer b.deinit();
++    var prng = std.Random.DefaultPrng.init(41);
++    const rng = prng.random();
++    noise(rng, a_log.slice(u16, h), -2, 2);
++    noise(rng, dt_bias.slice(u16, h), -4, 2);
++    for (row_counts) |rows| {
++        // Wide enough to reach softplus's linear branch above 20 and its log1p tail below -15.
++        noise(rng, db.slice(u16, rows * ld), -24, 24);
++        const s = r.begin();
++        gdp.encodePrep(&r.p, s.enc, at(db), ld, .{ .buf = db, .off = h * 2 }, ld, at(a_log), at(dt_bias), at(g), at(b), rows);
++        try s.finish();
++        var want_g: [max_rows * h]f32 = undefined;
++        var want_b: [max_rows * nb]f32 = undefined;
++        const in = db.slice(u16, rows * ld);
++        for (0..rows) |t| {
++            for (0..h) |i| {
++                const d = bf.value(in[t * ld + i]) + bf.value(dt_bias.slice(u16, h)[i]);
++                want_g[t * h + i] = -@exp(bf.value(a_log.slice(u16, h)[i])) * softplus(d);
++            }
++            for (0..nb) |i| want_b[t * nb + i] = 1 / (1 + @exp(-bf.value(in[t * ld + h + i])));
++        }
++        // exp, log and a division in fp32 each: a few fp32 roundings (2^-23 each).
++        try expectF32(g.slice(f32, rows * h), want_g[0 .. rows * h], 1e-6, 0);
++        try expectF32(b.slice(f32, rows * nb), want_b[0 .. rows * nb], 1e-6, 0);
++    }
++}
++
++/// x / sqrt(sum x^2 + 1e-6) over a bf16 vector.
++fn l2(src: []const u16, out: []f32) void {
++    var ss: f32 = 0;
++    for (src, out) |v, *o| {
++        o.* = bf.value(v);
++        ss += o.* * o.*;
++    }
++    const n = @sqrt(ss + 1e-6);
++    for (out) |*o| o.* /= n;
++}
++
++// G7 on the host, row by row: S *= exp(g); for each step j S += b_j (v_j - S k_j) k_j^T; o = S q / sqrt(128).
++fn recurRef(qkv: []const u16, g: []const f32, b: []const f32, s: []f32, o: []f32, rows: usize) void {
++    const dk = gdp.qk_dim;
++    const dv = gdp.v_dim;
++    const nh = gdp.householder;
++    const scale = 1 / @sqrt(@as(f32, dk));
++    for (0..rows) |t| {
++        const row = qkv[t * gdp.channels ..][0..gdp.channels];
++        for (0..gdp.heads) |h| {
++            const sh = s[h * dv * dk ..][0 .. dv * dk];
++            const decay = @exp(g[t * gdp.heads + h]);
++            for (sh) |*e| e.* *= decay;
++            for (0..nh) |j| {
++                var k: [dk]f32 = undefined;
++                l2(row[gdp.q_width + (h * nh + j) * dk ..][0..dk], &k);
++                const beta = b[t * gdp.betas + h * nh + j];
++                const val = row[gdp.q_width + gdp.k_width + (h * nh + j) * dv ..][0..dv];
++                for (0..dv) |v| {
++                    const sv = sh[v * dk ..][0..dk];
++                    var dot: f32 = 0;
++                    for (sv, k) |e, kk| dot += e * kk;
++                    const delta = beta * (bf.value(val[v]) - dot);
++                    for (sv, k) |*e, kk| e.* += delta * kk;
++                }
++            }
++            var q: [dk]f32 = undefined;
++            l2(row[h * dk ..][0..dk], &q);
++            for (0..dv) |v| {
++                var dot: f32 = 0;
++                for (sh[v * dk ..][0..dk], q) |e, qq| dot += e * (qq * scale);
++                o[t * gdp.out_width + h * dv + v] = dot;
++            }
++        }
++    }
++}
++
++/// The recurrence's inputs at real shapes: conv-like q, k, v, decays in (-1, 0], betas in (0, 1), a state in [-1, 1).
++const RecurIn = struct {
++    qkv: mtl.Buffer,
++    g: mtl.Buffer,
++    b: mtl.Buffer,
++    state: mtl.Buffer,
++
++    fn init(r: *Rig, seed: u64) !RecurIn {
++        var prng = std.Random.DefaultPrng.init(seed);
++        const rng = prng.random();
++        const in: RecurIn = .{
++            .qkv = try r.buffer(u16, max_rows * gdp.channels),
++            .g = try r.buffer(f32, max_rows * gdp.heads),
++            .b = try r.buffer(f32, max_rows * gdp.betas),
++            .state = try r.buffer(f32, state_len),
++        };
++        noise(rng, in.qkv.slice(u16, max_rows * gdp.channels), -1, 2);
++        for (in.g.slice(f32, max_rows * gdp.heads)) |*v| v.* = -rng.float(f32);
++        for (in.b.slice(f32, max_rows * gdp.betas)) |*v| v.* = rng.float(f32);
++        for (in.state.slice(f32, state_len)) |*v| v.* = rng.float(f32) * 2 - 1;
++        return in;
++    }
++
++    fn deinit(in: RecurIn) void {
++        for ([_]mtl.Buffer{ in.qkv, in.g, in.b, in.state }) |b| b.deinit();
++    }
++};
++
++test "mistral5 metal gdp: recurrence matches the host token by token, fp32 state in place" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const in = try RecurIn.init(&r, 43);
++    defer in.deinit();
++    const o = try r.buffer(u16, max_rows * gdp.out_width);
++    defer o.deinit();
++    for (row_counts) |rows| {
++        const want_state = try std.testing.allocator.dupe(f32, in.state.slice(f32, state_len));
++        defer std.testing.allocator.free(want_state);
++        var want_o: [max_rows * gdp.out_width]f32 = undefined;
++        recurRef(in.qkv.slice(u16, max_rows * gdp.channels), in.g.slice(f32, max_rows * gdp.heads), in.b.slice(f32, max_rows * gdp.betas), want_state, &want_o, rows);
++        const s = r.begin();
++        gdp.encodeRecur(&r.p, s.enc, at(in.qkv), at(in.g), at(in.b), at(in.state), at(o), rows);
++        try s.finish();
++        // The dots sum 128 products in another order: a few fp32 roundings of the state's scale (about 1).
++        try expectF32(in.state.slice(f32, state_len), want_state, 1e-6, 1e-6);
++        try expectBf16(o.slice(u16, rows * gdp.out_width), want_o[0 .. rows * gdp.out_width], 1e-5);
++    }
++}
++
++test "mistral5 metal gdp: recurrence over 16 rows equals 3 rows then 13 rows, bit for bit" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const one = try RecurIn.init(&r, 47);
++    defer one.deinit();
++    const split = try RecurIn.init(&r, 47);
++    defer split.deinit();
++    const os = [2]mtl.Buffer{ try r.buffer(u16, max_rows * gdp.out_width), try r.buffer(u16, max_rows * gdp.out_width) };
++    defer for (os) |b| b.deinit();
++    const s = r.begin();
++    gdp.encodeRecur(&r.p, s.enc, at(one.qkv), at(one.g), at(one.b), at(one.state), at(os[0]), max_rows);
++    gdp.encodeRecur(&r.p, s.enc, at(split.qkv), at(split.g), at(split.b), at(split.state), at(os[1]), 3);
++    gdp.encodeRecur(
++        &r.p,
++        s.enc,
++        .{ .buf = split.qkv, .off = 3 * gdp.channels * 2 },
++        .{ .buf = split.g, .off = 3 * gdp.heads * 4 },
++        .{ .buf = split.b, .off = 3 * gdp.betas * 4 },
++        at(split.state),
++        .{ .buf = os[1], .off = 3 * gdp.out_width * 2 },
++        max_rows - 3,
++    );
++    try s.finish();
++    try std.testing.expectEqualSlices(f32, one.state.slice(f32, state_len), split.state.slice(f32, state_len));
++    try std.testing.expectEqualSlices(u16, os[0].slice(u16, max_rows * gdp.out_width), os[1].slice(u16, max_rows * gdp.out_width));
++}
++
++test "mistral5 metal gdp: gated norm is RMSNorm of o * silu(gate) per 64-wide head" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const n = gdp.out_width;
++    const ld = n + 64; // a strided gate
++    const o = try r.buffer(u16, max_rows * n);
++    defer o.deinit();
++    const gate = try r.buffer(u16, max_rows * ld);
++    defer gate.deinit();
++    const w = try r.buffer(u16, n);
++    defer w.deinit();
++    const y = try r.buffer(u16, max_rows * n);
++    defer y.deinit();
++    var prng = std.Random.DefaultPrng.init(53);
++    const rng = prng.random();
++    noise(rng, w.slice(u16, n), 0.5, 1.5);
++    for (row_counts) |rows| {
++        noise(rng, o.slice(u16, rows * n), -2, 2);
++        noise(rng, gate.slice(u16, rows * ld), -4, 4);
++        const s = r.begin();
++        gdp.encodeGatedNorm(&r.p, s.enc, at(o), at(gate), ld, at(w), at(y), rows);
++        try s.finish();
++        var want: [max_rows * n]f32 = undefined;
++        for (0..rows * gdp.heads) |th| {
++            const t = th / gdp.heads;
++            const h = th % gdp.heads;
++            var v: [gdp.v_dim]f32 = undefined;
++            var ss: f32 = 0;
++            for (&v, 0..) |*e, i| {
++                const c = h * gdp.v_dim + i;
++                e.* = bf.value(o.slice(u16, rows * n)[t * n + c]) * silu(bf.value(gate.slice(u16, rows * ld)[t * ld + c]));
++                ss += e.* * e.*;
++            }
++            const inv = 1 / @sqrt(ss / gdp.v_dim + 1e-5);
++            for (v, 0..) |e, i| {
++                const c = h * gdp.v_dim + i;
++                want[t * n + c] = e * inv * bf.value(w.slice(u16, n)[c]);
++            }
++        }
++        try expectBf16(y.slice(u16, rows * n), want[0 .. rows * n], 1e-6);
++    }
++}

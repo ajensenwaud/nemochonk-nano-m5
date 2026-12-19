@@ -1,0 +1,794 @@
+From 7b9362d789a0bd47f1e35bfe1fbf594f7214a8cf Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 06:28:20 +1100
+Subject: [PATCH 39/47] mistral5: Pixtral tower on Metal
+
+- patch_conv, 30 bidirectional 2D-RoPE blocks, patch merger, adapter
+- reuses mistral_contrastive's tensor-unit GEMM, attention and norm kernels
+- image rows put in place of [IMG] rows: S after the embedding, the MTP input
+- tests: glue against host sums; tower against tools/ref's g6 embeddings
+- image chat ids test moves beside chat_test (chat.zig is its own module)
+---
+ zig/kernels/metal/mistral5/vision.metal       |  50 +++
+ zig/kernels/metal/sources.zig                 |   2 +
+ zig/src/families/mistral5/chat_test.zig       |  34 ++
+ zig/src/families/mistral5/image_test.zig      |  57 +---
+ zig/src/families/mistral5/metal_tests.zig     |   1 +
+ zig/src/families/mistral5/metal_vision.zig    | 303 ++++++++++++++++++
+ .../families/mistral5/metal_vision_rows.zig   |  75 +++++
+ .../families/mistral5/metal_vision_test.zig   | 150 +++++++++
+ zig/src/families/mistral5/mistral5.zig        |   2 +
+ 9 files changed, 631 insertions(+), 43 deletions(-)
+ create mode 100644 zig/kernels/metal/mistral5/vision.metal
+ create mode 100644 zig/src/families/mistral5/metal_vision.zig
+ create mode 100644 zig/src/families/mistral5/metal_vision_rows.zig
+ create mode 100644 zig/src/families/mistral5/metal_vision_test.zig
+
+diff --git a/zig/kernels/metal/mistral5/vision.metal b/zig/kernels/metal/mistral5/vision.metal
+new file mode 100644
+index 000000000..967c2e3b0
+--- /dev/null
++++ b/zig/kernels/metal/mistral5/vision.metal
+@@ -0,0 +1,50 @@
++// Mistral 5's vision glue: the adapter's GELU, and image rows put in place of token rows (S and the MTP input).
++#include <metal_stdlib>
++using namespace metal;
++
++constant constexpr uint D = 3072;
++constant constexpr uint NS = 3;
++constant constexpr uint TG = 1024;
++constant constexpr uint none = 0xffffffffu;
++
++struct m5v_rows_args { uint pos; uint len; };
++struct m5v_cat_args { uint pos; uint len; float eps; };
++
++// x = bf16(gelu(x)) in its tanh form with fp32 math: torch's GELU(approximate="tanh") on BF16.
++[[kernel]] void m5v_gelu_tanh(device bfloat* x [[buffer(0)]], constant uint& n [[buffer(1)]],
++    uint i [[thread_position_in_grid]]) {
++  if (i >= n) return;
++  const float v = float(x[i]);
++  const float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
++  x[i] = bfloat(0.5f * v * (1.0f + precise::tanh(inner)));
++}
++
++// S [rows, 3, D]: a row whose position maps to an image row takes that row in all three streams.
++[[kernel]] void m5v_rows_s(device bfloat* S [[buffer(0)]], const device bfloat* R [[buffer(1)]],
++    const device uint* map [[buffer(2)]], constant m5v_rows_args& a [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {
++  const uint at = a.pos + g.y;
++  if (g.x >= D || at >= a.len || map[at] == none) return;
++  const bfloat v = R[(size_t)map[at] * D + g.x];
++  for (uint s = 0; s < NS; ++s) S[((size_t)g.y * NS + s) * D + g.x] = v;
++}
++
++// cat [rows, 2D]: a mapped row's first half is its image row's RMSNorm times w, as m5_mtp_in writes a token's.
++[[kernel]] void m5v_rows_cat(device bfloat* cat [[buffer(0)]], const device bfloat* R [[buffer(1)]],
++    const device uint* map [[buffer(2)]], const device bfloat* w [[buffer(3)]], constant m5v_cat_args& a [[buffer(4)]],
++    uint row [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  const uint at = a.pos + row;
++  if (at >= a.len || map[at] == none) return;
++  threadgroup float part[TG / 32];
++  const device bfloat* x = R + (size_t)map[at] * D;
++  float sq = 0.0f;
++  for (uint i = t; i < D; i += TG) sq += float(x[i]) * float(x[i]);
++  sq = simd_sum(sq);
++  if (lane == 0) part[sg] = sq;
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  float total = 0.0f;
++  for (uint i = 0; i < TG / 32; ++i) total += part[i];
++  const float r = precise::rsqrt(total / float(D) + a.eps);
++  device bfloat* o = cat + (size_t)row * 2 * D;
++  for (uint i = t; i < D; i += TG) o[i] = bfloat(float(x[i]) * r * float(w[i]));
++}
+diff --git a/zig/kernels/metal/sources.zig b/zig/kernels/metal/sources.zig
+index 5909821e8..1b368cf68 100644
+--- a/zig/kernels/metal/sources.zig
++++ b/zig/kernels/metal/sources.zig
+@@ -70,6 +70,8 @@ pub const mistral5_gdp = @embedFile("mistral5/gdp.metal");
+ pub const mistral5_mqa = @embedFile("mistral5/mqa.metal");
+ pub const mistral5_moe = @embedFile("mistral5/moe.metal");
+ pub const mistral5_glue = @embedFile("core/bf16_matvec.metal") ++ @embedFile("mistral5/glue.metal");
++/// Mistral 5's vision glue; its tower reuses mistral_contrastive's ops, GEMM and attention sources.
++pub const mistral5_vision = @embedFile("mistral5/vision.metal");
+ /// Mistral 5's TFQ pack: the shared TFP6 kernels (tfq6/), then its own dense matvec and routed experts over them.
+ pub const mistral5_tfq = tfq6 ++ @embedFile("mistral5/tfq_mv.metal") ++ @embedFile("mistral5/tfq_moe.metal");
+ 
+diff --git a/zig/src/families/mistral5/chat_test.zig b/zig/src/families/mistral5/chat_test.zig
+index 0973f36c5..523b40fca 100644
+--- a/zig/src/families/mistral5/chat_test.zig
++++ b/zig/src/families/mistral5/chat_test.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const chat = @import("chat.zig");
+ const Tekken = @import("core").tokenizer.mistral_tekken.Tekken;
++const image = @import("image.zig");
+ const Value = std.json.Value;
+ const testing = std.testing;
+ 
+@@ -146,3 +147,36 @@ test "mistral5 chat: every golden conversation's ids equal mistral-common's" {
+         };
+     }
+ }
++
++// TF_M5_SNAPSHOT names the checkpoint, TF_M5_IMAGE_GOLDEN the recipe's results/g6/golden (the images in ../images).
++test "mistral5 chat: each golden image chat's ids equal mistral-common's, its [IMG] rows laid out as it lays them" {
++    const dir = testing.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    const golden = testing.environ.getPosix("TF_M5_IMAGE_GOLDEN") orelse return error.SkipZigTest;
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const io = testing.io;
++    var tk = try Tekken.load(io, a, dir);
++    defer tk.deinit();
++    const doc_path = try std.fs.path.join(a, &.{ golden, "cases.json" });
++    const doc = try std.json.parseFromSliceLeaky(Value, a, try std.Io.Dir.cwd().readFileAlloc(io, doc_path, a, .limited(16 << 20)), .{});
++    for (doc.object.get("cases").?.array.items) |c| {
++        const png_path = try std.fs.path.join(a, &.{ golden, "..", "images", c.object.get("image").?.string });
++        const png = try std.Io.Dir.cwd().readFileAlloc(io, png_path, a, .limited(16 << 20));
++        const p = try image.prepare(io, a, png, 1 << 20);
++        const request = try std.fmt.allocPrint(a,
++            \\[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:,"}}}},{{"type":"text","text":{f}}}]}}]
++        , .{std.json.fmt(c.object.get("question").?.string, .{})});
++        var why: []const u8 = "";
++        const pieces = try chat.render(a, try std.json.parseFromSliceLeaky(Value, a, request, .{}), .{ .settings = settings }, &why);
++        var ids: std.ArrayList(u32) = .empty;
++        for (pieces) |pc| {
++            if (pc.special and std.mem.eql(u8, pc.text, "[IMG]")) {
++                image.layout(p.grid, try ids.addManyAsSlice(a, (p.grid.w + 1) * p.grid.h));
++            } else if (pc.special) try ids.append(a, tk.specialId(pc.text).?) else try ids.appendSlice(a, try tk.encode(pc.text, false));
++        }
++        const want = c.object.get("ids").?.array.items;
++        try testing.expectEqual(want.len, ids.items.len);
++        for (want, ids.items) |w, got| try testing.expectEqual(@as(u32, @intCast(w.integer)), got);
++    }
++}
+diff --git a/zig/src/families/mistral5/image_test.zig b/zig/src/families/mistral5/image_test.zig
+index ed301c785..b05fbca1a 100644
+--- a/zig/src/families/mistral5/image_test.zig
++++ b/zig/src/families/mistral5/image_test.zig
+@@ -1,9 +1,7 @@
+-//! Mistral 5's image input: the size rule and resize offline, then the recipe's goldens (pixels and chat prompt ids).
++//! Mistral 5's image input: the size rule and resize offline, then the recipe's golden pixels.
+ const std = @import("std");
+ const image = @import("image.zig");
+-const chat = @import("chat.zig");
+ const core = @import("core");
+-const Tekken = core.tokenizer.mistral_tekken.Tekken;
+ const Value = std.json.Value;
+ const testing = std.testing;
+ 
+@@ -64,52 +62,25 @@ fn prepared(a: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8)
+     return image.prepare(io, a, bytes, 1 << 20);
+ }
+ 
+-// TF_M5_SNAPSHOT names the checkpoint (its tekken.json), TF_M5_IMAGE_GOLDEN the recipe's results/g6/golden.
+-test "mistral5 image: pixels within 1/255 and chat prompt ids equal mistral-common's for every golden case" {
+-    const snap = testing.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++// TF_M5_IMAGE_GOLDEN names the recipe's results/g6/golden (the images beside it, in ../images).
++test "mistral5 image: every golden image's pixels within 1/255 of mistral-common's, the wide one's row layout too" {
+     const dir = testing.environ.getPosix("TF_M5_IMAGE_GOLDEN") orelse return error.SkipZigTest;
+     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+     const io = testing.io;
+-    var tk = try Tekken.load(io, a, snap);
+-    defer tk.deinit();
+-    const doc_path = try std.fs.path.join(a, &.{ dir, "cases.json" });
+-    const doc = try std.json.parseFromSliceLeaky(Value, a, try std.Io.Dir.cwd().readFileAlloc(io, doc_path, a, .limited(16 << 20)), .{});
+-    const settings: chat.Settings = .{ .efforts = &.{ "low", "high", "max" }, .default_effort = "high", .json_schema = true };
+-    for (doc.object.get("cases").?.array.items) |c| {
+-        const name = c.object.get("image").?.string;
+-        const p = try prepared(a, io, dir, name);
+-        const st = try std.fmt.allocPrint(a, "{s}/{s}.safetensors", .{ dir, name[0 .. name.len - 4] });
+-        const most = try worst(p, try goldenPixels(a, io, st));
+-        std.debug.print("{s}: {d}x{d} tokens, largest pixel difference {e}\n", .{ c.object.get("name").?.string, p.grid.w, p.grid.h, most });
+-        try testing.expect(most <= 1.0 / 255.0);
+-        const request = try std.fmt.allocPrint(a,
+-            \\[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:,"}}}},{{"type":"text","text":{f}}}]}}]
+-        , .{std.json.fmt(c.object.get("question").?.string, .{})});
+-        var why: []const u8 = "";
+-        const pieces = try chat.render(a, try std.json.parseFromSliceLeaky(Value, a, request, .{}), .{ .settings = settings }, &why);
+-        var ids: std.ArrayList(u32) = .empty;
+-        for (pieces) |pc| {
+-            if (pc.special and std.mem.eql(u8, pc.text, "[IMG]")) {
+-                const rows = try ids.addManyAsSlice(a, (p.grid.w + 1) * p.grid.h);
+-                image.layout(p.grid, rows);
+-            } else if (pc.special) try ids.append(a, tk.specialId(pc.text).?) else try ids.appendSlice(a, try tk.encode(pc.text, false));
+-        }
+-        const want = c.object.get("ids").?.array.items;
+-        try testing.expectEqual(want.len, ids.items.len);
+-        for (want, ids.items) |w, got| try testing.expectEqual(@as(u32, @intCast(w.integer)), got);
+-    }
+-    for (doc.object.get("pixels_only").?.array.items) |c| {
+-        const name = c.object.get("image").?.string;
+-        const p = try prepared(a, io, dir, name);
+-        const most = try worst(p, try goldenPixels(a, io, try std.fmt.allocPrint(a, "{s}/{s}.safetensors", .{ dir, name[0 .. name.len - 4] })));
++    for ([_][]const u8{ "chart", "scene", "code", "wide" }) |name| {
++        const p = try prepared(a, io, dir, try std.fmt.allocPrint(a, "{s}.png", .{name}));
++        const most = try worst(p, try goldenPixels(a, io, try std.fmt.allocPrint(a, "{s}/{s}.safetensors", .{ dir, name })));
+         std.debug.print("{s}: {d}x{d} tokens, largest pixel difference {e}\n", .{ name, p.grid.w, p.grid.h, most });
+         try testing.expect(most <= 1.0 / 255.0);
+-        const want = c.object.get("tokens").?.array.items;
+-        const ids = try a.alloc(u32, (p.grid.w + 1) * p.grid.h);
+-        image.layout(p.grid, ids);
+-        try testing.expectEqual(want.len, ids.len);
+-        for (want, ids) |w, got| try testing.expectEqual(@as(u32, @intCast(w.integer)), got);
+     }
++    const doc_path = try std.fs.path.join(a, &.{ dir, "cases.json" });
++    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.Io.Dir.cwd().readFileAlloc(io, doc_path, a, .limited(16 << 20)), .{});
++    const wide = doc.object.get("pixels_only").?.array.items[0].object.get("tokens").?.array.items;
++    const g = image.gridOf(1700, 210);
++    const ids = try a.alloc(u32, (g.w + 1) * g.h);
++    image.layout(g, ids);
++    try testing.expectEqual(wide.len, ids.len);
++    for (wide, ids) |w, got| try testing.expectEqual(@as(u32, @intCast(w.integer)), got);
+ }
+diff --git a/zig/src/families/mistral5/metal_tests.zig b/zig/src/families/mistral5/metal_tests.zig
+index a8387603c..5c809ccc3 100644
+--- a/zig/src/families/mistral5/metal_tests.zig
++++ b/zig/src/families/mistral5/metal_tests.zig
+@@ -10,4 +10,5 @@ test {
+     _ = @import("metal_moe_bench_test.zig");
+     _ = @import("metal_window_test.zig");
+     _ = @import("metal_mtp_test.zig");
++    _ = @import("metal_vision_test.zig");
+ }
+diff --git a/zig/src/families/mistral5/metal_vision.zig b/zig/src/families/mistral5/metal_vision.zig
+new file mode 100644
+index 000000000..00aba0314
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_vision.zig
+@@ -0,0 +1,303 @@
++//! Mistral 5's Pixtral tower on Metal: mistral_contrastive's GEMM, attention and norm kernels, merger and adapter.
++const std = @import("std");
++const mtl = @import("metal");
++const sources = @import("kernel_sources");
++const model = @import("metal_model.zig");
++const weights = @import("weights.zig");
++const image = @import("image.zig");
++
++pub const Ref = model.Ref;
++pub const head_dim = 128;
++/// Patches one image holds at most: a 1540 x 1540 image.
++pub const max_patches = (image.max_side / image.patch) * (image.max_side / image.patch);
++
++const gemm_name = "mc_gemm_bf16";
++const attn_name = "m5v_attention";
++const eps: f32 = 1e-5;
++const theta: f32 = 10000.0;
++
++const RmsArgs = extern struct { width: u32, eps: f32 };
++const RopeArgs = extern struct { rows: u32, gw: u32, heads: u32, head_dim: u32, theta: f32 };
++const UnfoldArgs = extern struct { mh: u32, mw: u32, dim: u32 };
++
++/// A BF16 projection [n, k] where the shards hold it.
++const Dense = struct { w: Ref, n: u32, k: u32 };
++const Layer = struct { attention_norm: Ref, q: Dense, k: Dense, v: Dense, out: Dense, ffn_norm: Ref, w1: Dense, w2: Dense, w3: Dense };
++
++const Op = enum { rms, rope, swiglu, add, unfold, gemm, attn, gelu, rows_s, rows_cat };
++const op_names = [_][]const u8{
++    "mc_rms_norm", "mc_rope_2d_interleaved", "mc_swiglu",     "mc_add_residual", "mc_unfold_2x2",
++    gemm_name,     attn_name,                "m5v_gelu_tanh", "m5v_rows_s",      "m5v_rows_cat",
++};
++
++pub const Pipelines = struct {
++    list: [op_names.len]mtl.Pipeline,
++
++    pub fn load(gpa: std.mem.Allocator, device: mtl.Device, heads: u32) !Pipelines {
++        if (!device.tensorUnits()) return error.Mistral5VisionNeedsTensorUnits;
++        const ops = try mtl.Library.fromSource(device, sources.mistral_contrastive_ops, .{
++            .language = mtl.CompileOptions.mlx().language,
++            .math_functions = .precise,
++        });
++        defer ops.deinit();
++        const gemm_src = try withNax(gpa, sources.mistral_contrastive_gemm, "");
++        defer gpa.free(gemm_src);
++        const gemm = try mtl.Library.fromSource(device, gemm_src, mtl.CompileOptions.mlx());
++        defer gemm.deinit();
++        const defines = try std.fmt.allocPrint(gpa, "#define MC_ATTN_NAME {s}\n#define MC_NQ {d}\n#define MC_CAUSAL 0\n#define MC_DH {d}\n#define MC_SCALE {e}f\n", .{
++            attn_name, heads, head_dim, 1.0 / @sqrt(@as(f32, head_dim)),
++        });
++        defer gpa.free(defines);
++        const attn_src = try withNax(gpa, sources.mistral_contrastive_attn, defines);
++        defer gpa.free(attn_src);
++        const attn = try mtl.Library.fromSource(device, attn_src, mtl.CompileOptions.mlx());
++        defer attn.deinit();
++        const glue = try mtl.Library.fromSource(device, sources.mistral5_vision, mtl.CompileOptions.mlx());
++        defer glue.deinit();
++        var p: Pipelines = undefined;
++        var made: usize = 0;
++        errdefer for (p.list[0..made]) |x| x.deinit();
++        inline for (op_names, 0..) |name, i| {
++            const lib = switch (@as(Op, @fromBackingInt(@intCast(i)))) {
++                .gemm => gemm,
++                .attn => attn,
++                .gelu, .rows_s, .rows_cat => glue,
++                else => ops,
++            };
++            p.list[i] = try mtl.Pipeline.init(device, lib, name, false);
++            made += 1;
++        }
++        return p;
++    }
++
++    pub fn deinit(p: *Pipelines) void {
++        for (p.list) |x| x.deinit();
++    }
++
++    pub fn get(p: *const Pipelines, op: Op) mtl.Pipeline {
++        return p.list[@backingInt(op)];
++    }
++};
++
++/// nax.h inlined for the tensor units, after `head`.
++fn withNax(gpa: std.mem.Allocator, text: []const u8, head: []const u8) ![]u8 {
++    const body = try std.mem.replaceOwned(u8, gpa, text, "#include \"../nax.h\"", sources.nax);
++    defer gpa.free(body);
++    return std.mem.concat(gpa, u8, &.{ head, body });
++}
++
++/// Scratch for one image's patches, grown to the largest image seen.
++const Scratch = struct {
++    cap: usize = 0,
++    patches: mtl.Buffer = undefined,
++    resid: mtl.Buffer = undefined,
++    norm: mtl.Buffer = undefined,
++    q: mtl.Buffer = undefined,
++    k: mtl.Buffer = undefined,
++    v: mtl.Buffer = undefined,
++    attn: mtl.Buffer = undefined,
++    gate: mtl.Buffer = undefined,
++    up: mtl.Buffer = undefined,
++
++    fn ensure(s: *Scratch, device: mtl.Device, rows: usize, width: usize, inter: usize) !void {
++        if (rows <= s.cap) return;
++        s.deinit();
++        const sizes = [_]usize{ image.patch_width, width, width, width, width, width, width, inter, inter };
++        var made: usize = 0;
++        errdefer for (s.all()[0..made]) |b| b.deinit();
++        for (s.all(), sizes) |b, n| {
++            b.* = try device.buffer(rows * n * 2, mtl.ResourceOptions.shared);
++            made += 1;
++        }
++        s.cap = rows;
++    }
++
++    fn all(s: *Scratch) [9]*mtl.Buffer {
++        return .{ &s.patches, &s.resid, &s.norm, &s.q, &s.k, &s.v, &s.attn, &s.gate, &s.up };
++    }
++
++    fn deinit(s: *Scratch) void {
++        if (s.cap > 0) for (s.all()) |b| b.deinit();
++        s.cap = 0;
++    }
++};
++
++pub const Tower = struct {
++    gpa: std.mem.Allocator,
++    m: *const model.Model,
++    p: Pipelines,
++    width: u32,
++    heads: u32,
++    inter: u32,
++    dim: u32,
++    patch_conv: Dense,
++    ln_pre: Ref,
++    layers: []Layer,
++    pre_norm: Ref,
++    merger: Dense,
++    adapter_in: Dense,
++    adapter_out: Dense,
++    s: Scratch = .{},
++
++    /// The checkpoint's tower over `m`'s shards; refuses one without a tower, or not the geometry built for.
++    pub fn init(gpa: std.mem.Allocator, m: *const model.Model) !*Tower {
++        const v = m.config.vision orelse return error.Mistral5NoVisionTower;
++        const w = &(m.w.vision orelse return error.Mistral5NoVisionTower);
++        if (v.patch != image.patch or v.merge != image.merge or v.image_size != image.max_side or v.channels != 3 or
++            v.width != v.heads * head_dim or v.image_token != image.img or m.config.dim != 3072)
++            return error.UnsupportedMistral5Vision;
++        const t = try gpa.create(Tower);
++        errdefer gpa.destroy(t);
++        t.* = .{
++            .gpa = gpa,
++            .m = m,
++            .p = try Pipelines.load(gpa, m.device, v.heads),
++            .width = v.width,
++            .heads = v.heads,
++            .inter = v.intermediate,
++            .dim = m.config.dim,
++            .patch_conv = .{ .w = try m.ref(w.patch_conv), .n = v.width, .k = image.patch_width },
++            .ln_pre = try m.ref(w.ln_pre),
++            .layers = &.{},
++            .pre_norm = try m.ref(w.pre_norm),
++            .merger = try t.dense(w.merger),
++            .adapter_in = undefined,
++            .adapter_out = undefined,
++        };
++        errdefer t.p.deinit();
++        t.adapter_in = try t.dense(w.adapter_in);
++        t.adapter_out = try t.dense(w.adapter_out);
++        t.layers = try gpa.alloc(Layer, w.layers.len);
++        errdefer gpa.free(t.layers);
++        for (t.layers, w.layers) |*l, x| l.* = .{
++            .attention_norm = try m.ref(x.attention_norm),
++            .q = try t.dense(x.q),
++            .k = try t.dense(x.k),
++            .v = try t.dense(x.v),
++            .out = try t.dense(x.out),
++            .ffn_norm = try m.ref(x.ffn_norm),
++            .w1 = try t.dense(x.w1),
++            .w2 = try t.dense(x.w2),
++            .w3 = try t.dense(x.w3),
++        };
++        return t;
++    }
++
++    pub fn deinit(t: *Tower) void {
++        t.s.deinit();
++        t.p.deinit();
++        t.gpa.free(t.layers);
++        t.gpa.destroy(t);
++    }
++
++    fn dense(t: *const Tower, l: weights.Linear) !Dense {
++        if (l.tfp6 != null or l.qscale != null) return error.UnsupportedMistral5Vision;
++        return .{ .w = try t.m.ref(l.weight), .n = @intCast(l.weight.shape[0]), .k = @intCast(l.weight.shape[1]) };
++    }
++
++    /// One image's patches [gh * gw, 588] -> [gh / 2 * gw / 2, dim] BF16 rows at `out`, merged rows row-major.
++    pub fn encode(t: *Tower, pixels: []const f32, gh: u32, gw: u32, out: Ref) !void {
++        const rows: usize = @as(usize, gh) * gw;
++        if (gh == 0 or gw == 0 or gh % image.merge != 0 or gw % image.merge != 0 or rows > max_patches) return error.InvalidMistral5ImageGrid;
++        if (pixels.len != rows * image.patch_width) return error.InvalidMistral5ImagePixels;
++        try t.s.ensure(t.m.device, rows, t.width, t.inter);
++        for (pixels, t.s.patches.slice(u16, pixels.len)) |x, *b| b.* = bf16(x);
++        const pool = mtl.objc.Pool.push();
++        defer pool.pop();
++        const cb = t.m.queue.commandBuffer();
++        const e = cb.compute(.serial);
++        const s = &t.s;
++        const n: u32 = @intCast(rows);
++        t.gemm(e, t.patch_conv, s.patches, .{ .buf = s.norm }, n);
++        t.rms(e, s.norm, t.ln_pre, s.resid, n, t.width);
++        for (t.layers) |l| t.block(e, l, n, gw);
++        t.rms(e, s.resid, t.pre_norm, s.norm, n, t.width);
++        const merged = n / (image.merge * image.merge);
++        const ua: UnfoldArgs = .{ .mh = gh / image.merge, .mw = gw / image.merge, .dim = t.width };
++        t.set(e, .unfold, &.{ s.norm, s.q }, std.mem.asBytes(&ua));
++        e.dispatchThreads(mtl.Size.of(4 * t.width, merged, 1), mtl.Size.of(64, 4, 1));
++        t.gemm(e, t.merger, s.q, .{ .buf = s.k }, merged);
++        t.gemm(e, t.adapter_in, s.k, .{ .buf = s.v }, merged);
++        const count: u32 = merged * t.dim;
++        t.set(e, .gelu, &.{s.v}, std.mem.asBytes(&count));
++        e.dispatchThreads(mtl.Size.of(count, 1, 1), mtl.Size.of(256, 1, 1));
++        t.gemm(e, t.adapter_out, s.v, out, merged);
++        e.end();
++        cb.commit();
++        cb.wait();
++        if (cb.failure()) |why| {
++            std.log.err("mistral5 vision: command buffer failed: {s}", .{why});
++            return error.Mistral5GpuFailed;
++        }
++    }
++
++    /// One block: attention_norm, q k v, 2D RoPE, attention over the image, wo; ffn_norm, SwiGLU w1 w3, w2.
++    fn block(t: *Tower, e: mtl.ComputeEncoder, l: Layer, n: u32, gw: u32) void {
++        const s = &t.s;
++        t.rms(e, s.resid, l.attention_norm, s.norm, n, t.width);
++        t.gemm(e, l.q, s.norm, .{ .buf = s.q }, n);
++        t.gemm(e, l.k, s.norm, .{ .buf = s.k }, n);
++        t.gemm(e, l.v, s.norm, .{ .buf = s.v }, n);
++        const ra: RopeArgs = .{ .rows = n, .gw = gw, .heads = t.heads, .head_dim = head_dim, .theta = theta };
++        for ([_]mtl.Buffer{ s.q, s.k }) |b| {
++            t.set(e, .rope, &.{b}, std.mem.asBytes(&ra));
++            e.dispatchThreads(mtl.Size.of(head_dim / 2, t.heads, n), mtl.Size.of(64, 4, 1));
++        }
++        const rows_i: i32 = @intCast(n);
++        t.set(e, .attn, &.{ s.q, s.k, s.v, s.attn }, std.mem.asBytes(&rows_i));
++        e.dispatchGroups(mtl.Size.of((n + 31) / 32, t.heads, 1), mtl.Size.of(32, 2, 1));
++        t.gemm(e, l.out, s.attn, .{ .buf = s.norm }, n);
++        t.add(e, s.resid, s.norm, n * t.width);
++        t.rms(e, s.resid, l.ffn_norm, s.norm, n, t.width);
++        t.gemm(e, l.w1, s.norm, .{ .buf = s.gate }, n);
++        t.gemm(e, l.w3, s.norm, .{ .buf = s.up }, n);
++        const count: u32 = n * t.inter;
++        t.set(e, .swiglu, &.{ s.gate, s.up, s.gate }, std.mem.asBytes(&count));
++        e.dispatchThreads(mtl.Size.of(count, 1, 1), mtl.Size.of(256, 1, 1));
++        t.gemm(e, l.w2, s.gate, .{ .buf = s.norm }, n);
++        t.add(e, s.resid, s.norm, n * t.width);
++    }
++
++    /// The pipeline, its buffers from slot 0, then `args` in the next slot.
++    fn set(t: *const Tower, e: mtl.ComputeEncoder, op: Op, bufs: []const mtl.Buffer, args: []const u8) void {
++        e.setPipeline(t.p.get(op));
++        for (bufs, 0..) |b, i| e.setBuffer(b, 0, i);
++        e.setBytes(args, bufs.len);
++    }
++
++    fn rms(t: *const Tower, e: mtl.ComputeEncoder, x: mtl.Buffer, w: Ref, y: mtl.Buffer, n: u32, width: u32) void {
++        const args: RmsArgs = .{ .width = width, .eps = eps };
++        e.setPipeline(t.p.get(.rms));
++        e.setBuffer(x, 0, 0);
++        e.setBuffer(w.buf, w.off, 1);
++        e.setBuffer(y, 0, 2);
++        e.setBytes(std.mem.asBytes(&args), 3);
++        e.dispatchGroups(mtl.Size.of(n, 1, 1), mtl.Size.of(256, 1, 1));
++    }
++
++    fn add(t: *const Tower, e: mtl.ComputeEncoder, x: mtl.Buffer, y: mtl.Buffer, count: u32) void {
++        t.set(e, .add, &.{ x, y }, std.mem.asBytes(&count));
++        e.dispatchThreads(mtl.Size.of(count, 1, 1), mtl.Size.of(256, 1, 1));
++    }
++
++    /// y [rows, n] = x [rows, k] W^T on the tensor units, BF16 with fp32 sums.
++    fn gemm(t: *const Tower, e: mtl.ComputeEncoder, d: Dense, x: mtl.Buffer, y: Ref, rows: u32) void {
++        const tn = (d.n + 127) / 128;
++        const tm = (rows + 63) / 64;
++        var params: [16]i32 = @splat(0);
++        const vals = [_]u32{ rows, d.n, d.k, d.k, d.k, d.n, tn, tm, 0, d.k / 256 };
++        for (vals, 0..) |v, i| params[i] = @intCast(v);
++        e.setPipeline(t.p.get(.gemm));
++        e.setBuffer(x, 0, 0);
++        e.setBuffer(d.w.buf, d.w.off, 1);
++        e.setBytes(std.mem.asBytes(&params), 2);
++        e.setBuffer(y.buf, y.off, 3);
++        e.dispatchGroups(mtl.Size.of(tn, tm, 1), mtl.Size.of(32, 4, 2));
++    }
++};
++
++/// f32 to BF16 bits, nearest even.
++fn bf16(x: f32) u16 {
++    const b: u32 = @bitCast(x);
++    return @intCast((b + 0x7fff + ((b >> 16) & 1)) >> 16);
++}
+diff --git a/zig/src/families/mistral5/metal_vision_rows.zig b/zig/src/families/mistral5/metal_vision_rows.zig
+new file mode 100644
+index 000000000..a9c20379e
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_vision_rows.zig
+@@ -0,0 +1,75 @@
++//! A stream's image rows in place of its [IMG] token rows: in S after the embedding, and in the MTP head's input.
++const std = @import("std");
++const mtl = @import("metal");
++const vision = @import("metal_vision.zig");
++const image = @import("image.zig");
++const Ref = vision.Ref;
++
++/// No image row at this position.
++const none = std.math.maxInt(u32);
++
++/// One image of a prompt: patches [gh * gw, 588] on a gh x gw patch grid.
++pub const Image = struct { pixels: []const f32, gh: u32, gw: u32 };
++
++pub const Rows = struct {
++    p: *const vision.Pipelines,
++    /// Embeddings [n, dim] BF16, the images' merged rows in prompt order.
++    rows: mtl.Buffer,
++    /// Prompt position -> its row in `rows`, or none [len] u32.
++    map: mtl.Buffer,
++    len: u32,
++    dim: u32,
++
++    /// The images' rows for prompt `ids`: the k-th [IMG] token takes row k; the counts must agree.
++    pub fn init(t: *vision.Tower, ids: []const u32, images: []const Image) !Rows {
++        var n: usize = 0;
++        for (images) |im| n += @as(usize, im.gh / image.merge) * (im.gw / image.merge);
++        const marks = std.mem.count(u32, ids, &.{image.img});
++        if (n == 0 or marks != n) return error.Mistral5ImageRowsMismatch;
++        const device = t.m.device;
++        const rows = try device.buffer(n * t.dim * 2, mtl.ResourceOptions.shared);
++        errdefer rows.deinit();
++        const map = try device.buffer(@max(ids.len, 1) * 4, mtl.ResourceOptions.shared);
++        errdefer map.deinit();
++        var at: usize = 0;
++        for (images) |im| {
++            try t.encode(im.pixels, im.gh, im.gw, .{ .buf = rows, .off = at * t.dim * 2 });
++            at += @as(usize, im.gh / image.merge) * (im.gw / image.merge);
++        }
++        var k: u32 = 0;
++        for (ids, map.slice(u32, ids.len)) |id, *m| {
++            m.* = if (id == image.img) k else none;
++            k += @intFromBool(id == image.img);
++        }
++        return .{ .p = &t.p, .rows = rows, .map = map, .len = @intCast(ids.len), .dim = t.dim };
++    }
++
++    pub fn deinit(r: *Rows) void {
++        r.rows.deinit();
++        r.map.deinit();
++        r.* = undefined;
++    }
++
++    /// S [count, 3, dim] for positions pos..pos + count: a mapped row takes its image row in every stream.
++    pub fn encodeStreams(r: *const Rows, enc: mtl.ComputeEncoder, s: Ref, pos: u32, count: u32) void {
++        if (pos >= r.len) return;
++        enc.setPipeline(r.p.get(.rows_s));
++        enc.setBuffer(s.buf, s.off, 0);
++        enc.setBuffer(r.rows, 0, 1);
++        enc.setBuffer(r.map, 0, 2);
++        enc.setValue(extern struct { pos: u32, len: u32 }{ .pos = pos, .len = r.len }, 3);
++        enc.dispatchThreads(mtl.Size.of(r.dim, count, 1), mtl.Size.of(256, 1, 1));
++    }
++
++    /// MTP input cat [count, 2 dim], tokens at pos..pos + count: a mapped row's first half is RMSNorm(image row) w.
++    pub fn encodeCat(r: *const Rows, enc: mtl.ComputeEncoder, cat: Ref, w: Ref, eps: f32, pos: u32, count: u32) void {
++        if (pos >= r.len) return;
++        enc.setPipeline(r.p.get(.rows_cat));
++        enc.setBuffer(cat.buf, cat.off, 0);
++        enc.setBuffer(r.rows, 0, 1);
++        enc.setBuffer(r.map, 0, 2);
++        enc.setBuffer(w.buf, w.off, 3);
++        enc.setValue(extern struct { pos: u32, len: u32, eps: f32 }{ .pos = pos, .len = r.len, .eps = eps }, 4);
++        enc.dispatchGroups(mtl.Size.of(count, 1, 1), mtl.Size.of(1024, 1, 1));
++    }
++};
+diff --git a/zig/src/families/mistral5/metal_vision_test.zig b/zig/src/families/mistral5/metal_vision_test.zig
+new file mode 100644
+index 000000000..fa567d613
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_vision_test.zig
+@@ -0,0 +1,150 @@
++//! The vision glue against host sums on this GPU, and the Pixtral tower against tools/ref's embeddings.
++const std = @import("std");
++const mtl = @import("metal");
++const core = @import("core");
++const vision = @import("metal_vision.zig");
++const image_rows = @import("metal_vision_rows.zig");
++const image = @import("image.zig");
++const model = @import("metal_model.zig");
++const testing = std.testing;
++
++const D = 3072;
++
++fn bf(x: f32) u16 {
++    const b: u32 = @bitCast(x);
++    return @intCast((b + 0x7fff + ((b >> 16) & 1)) >> 16);
++}
++
++fn f(b: u16) f32 {
++    return @bitCast(@as(u32, b) << 16);
++}
++
++test "mistral5 metal vision: image rows replace S rows and the MTP input's embedding half; GELU is torch's tanh form" {
++    const device = mtl.Device.init() catch return error.SkipZigTest;
++    defer device.deinit();
++    if (!device.tensorUnits()) return error.SkipZigTest;
++    const queue = try device.queue();
++    defer queue.deinit();
++    var p = try vision.Pipelines.load(testing.allocator, device, 16);
++    defer p.deinit();
++    const n_rows = 3;
++    const rows = try device.buffer(n_rows * D * 2, mtl.ResourceOptions.shared);
++    defer rows.deinit();
++    for (rows.slice(u16, n_rows * D), 0..) |*x, i| x.* = bf(@sin(@as(f32, @floatFromInt(i)) * 0.37) * 3);
++    const map = try device.buffer(8 * 4, mtl.ResourceOptions.shared);
++    defer map.deinit();
++    // positions 0..7: tokens at 2, 3 and 6 are image rows 0, 1 and 2
++    @memcpy(map.slice(u32, 8), &[_]u32{ ~@as(u32, 0), ~@as(u32, 0), 0, 1, ~@as(u32, 0), ~@as(u32, 0), 2, ~@as(u32, 0) });
++    const r: image_rows.Rows = .{ .p = &p, .rows = rows, .map = map, .len = 8, .dim = D };
++    const s = try device.buffer(4 * 3 * D * 2, mtl.ResourceOptions.shared);
++    defer s.deinit();
++    const cat = try device.buffer(4 * 2 * D * 2, mtl.ResourceOptions.shared);
++    defer cat.deinit();
++    const w = try device.buffer(D * 2, mtl.ResourceOptions.shared);
++    defer w.deinit();
++    for (w.slice(u16, D), 0..) |*x, i| x.* = bf(0.5 + @as(f32, @floatFromInt(i % 7)) * 0.1);
++    @memset(s.slice(u16, 4 * 3 * D), bf(-9));
++    @memset(cat.slice(u16, 4 * 2 * D), bf(-9));
++    const g = try device.buffer(1024 * 2, mtl.ResourceOptions.shared);
++    defer g.deinit();
++    for (g.slice(u16, 1024), 0..) |*x, i| x.* = bf((@as(f32, @floatFromInt(i)) - 512) / 64);
++    const cb = queue.commandBuffer();
++    const e = cb.compute(.serial);
++    r.encodeStreams(e, .{ .buf = s }, 3, 4); // positions 3..6
++    r.encodeCat(e, .{ .buf = cat }, .{ .buf = w }, 1e-5, 5, 4); // positions 5..8, the last past the prompt
++    e.setPipeline(p.get(.gelu));
++    e.setBuffer(g, 0, 0);
++    e.setValue(@as(u32, 1024), 1);
++    e.dispatchThreads(mtl.Size.of(1024, 1, 1), mtl.Size.of(256, 1, 1));
++    e.end();
++    cb.commit();
++    cb.wait();
++    try testing.expect(cb.failure() == null);
++    const src = rows.slice(u16, n_rows * D);
++    for (0..4) |row| for (0..3) |st| for (0..D) |i| {
++        const got = s.slice(u16, 4 * 3 * D)[(row * 3 + st) * D + i];
++        const want: u16 = switch (row) {
++            0 => src[1 * D + i],
++            3 => src[2 * D + i],
++            else => bf(-9),
++        };
++        try testing.expectEqual(want, got);
++    };
++    var sq: f64 = 0;
++    for (src[2 * D ..][0..D]) |x| sq += @as(f64, f(x)) * f(x);
++    const inv: f32 = @floatCast(1 / @sqrt(sq / D + 1e-5));
++    for (0..4) |row| for (0..2 * D) |i| {
++        const got = f(cat.slice(u16, 4 * 2 * D)[row * 2 * D + i]);
++        if (row == 1 and i < D) {
++            const want = f(src[2 * D + i]) * inv * f(w.slice(u16, D)[i]);
++            try testing.expectApproxEqAbs(want, got, @abs(want) * 8e-3 + 1e-6);
++        } else try testing.expectEqual(@as(f32, -9), got);
++    };
++    for (g.slice(u16, 1024), 0..) |got, i| {
++        const x = f(bf((@as(f32, @floatFromInt(i)) - 512) / 64));
++        const want = 0.5 * x * (1 + std.math.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
++        try testing.expectApproxEqAbs(want, f(got), @abs(want) * 8e-3 + 1e-6);
++    }
++}
++
++fn golden(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]f32 {
++    var file = try core.safetensors.File.open(a, io, path);
++    defer file.close(io);
++    const t = file.get("embeds") orelse return error.GoldenShape;
++    const out = try a.alloc(f32, t.numel());
++    for (out, std.mem.bytesAsSlice(u16, t.bytes)) |*x, b| x.* = f(b);
++    return out;
++}
++
++// TF_M5_SNAPSHOT names the checkpoint or pack, TF_M5_IMAGE_GOLDEN the recipe's results/g6/golden (images beside it).
++test "mistral5 metal vision: each golden image's rows against tools/ref's: median cosine 0.999 or more" {
++    const snap = testing.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    const dir = testing.environ.getPosix("TF_M5_IMAGE_GOLDEN") orelse return error.SkipZigTest;
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const io = testing.io;
++    var why: []const u8 = "";
++    const m = model.Model.open(testing.allocator, io, snap, &why) catch |e| {
++        std.debug.print("{s}\n", .{why});
++        return e;
++    };
++    defer m.close();
++    const t = try vision.Tower.init(testing.allocator, m);
++    defer t.deinit();
++    for ([_][]const u8{ "chart", "scene", "code" }) |name| {
++        const png = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/../images/{s}.png", .{ dir, name }), a, .limited(16 << 20));
++        const p = try image.prepare(io, a, png, 1 << 20);
++        const want = try golden(a, io, try std.fmt.allocPrint(a, "{s}/{s}.safetensors", .{ dir, name }));
++        const n = p.grid.w * p.grid.h;
++        try testing.expectEqual(@as(usize, n) * D, want.len);
++        const out = try m.device.buffer(@as(usize, n) * D * 2, mtl.ResourceOptions.shared);
++        defer out.deinit();
++        const t0 = std.Io.Timestamp.now(io, .awake);
++        try t.encode(p.pixels, p.gh, p.gw, .{ .buf = out });
++        const ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
++        const got = out.slice(u16, @as(usize, n) * D);
++        const cos = try a.alloc(f64, n);
++        var mean: f64 = 0;
++        var close: usize = 0;
++        for (cos, 0..) |*c, row| {
++            var dot: f64 = 0;
++            var gg: f64 = 0;
++            var ww: f64 = 0;
++            for (got[row * D ..][0..D], want[row * D ..][0..D]) |x, y| {
++                dot += @as(f64, f(x)) * y;
++                gg += @as(f64, f(x)) * f(x);
++                ww += @as(f64, y) * y;
++            }
++            c.* = dot / @sqrt(gg * ww);
++            mean += c.* / @as(f64, @floatFromInt(n));
++            close += @intFromBool(c.* >= 0.999);
++        }
++        std.mem.sort(f64, cos, {}, std.sort.asc(f64));
++        std.debug.print("{s}: {d} rows ({d} patches) in {d:.0} ms; cosine min {d:.4} median {d:.5} mean {d:.5}; {d} rows at 0.999 or more\n", .{
++            name, n, p.gh * p.gw, ms, cos[0], cos[n / 2], mean, close,
++        });
++        // the tower is chaotic on some rows: tools/ref's own fp32 and bf16-probability runs miss 0.999 on as many
++        try testing.expect(cos[n / 2] >= 0.999 and mean >= 0.975 and close * 10 >= n * 6);
++    }
++}
+diff --git a/zig/src/families/mistral5/mistral5.zig b/zig/src/families/mistral5/mistral5.zig
+index 2dcd899b4..50fc52874 100644
+--- a/zig/src/families/mistral5/mistral5.zig
++++ b/zig/src/families/mistral5/mistral5.zig
+@@ -8,6 +8,8 @@ pub const image = @import("image.zig");
+ pub const metal_model = @import("metal_model.zig");
+ pub const metal_forward = @import("metal_forward.zig");
+ pub const metal_lane = @import("metal_lane.zig");
++/// The Pixtral tower on Metal, for the lane backend's image rows.
++pub const metal_vision = @import("metal_vision.zig");
+ /// NemoChonk-Nano's own params.json, for admission tests.
+ pub const fixture = @import("config_test.zig").fixture;
+ 

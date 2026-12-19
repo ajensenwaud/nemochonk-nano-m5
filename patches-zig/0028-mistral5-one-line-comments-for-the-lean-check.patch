@@ -1,0 +1,90 @@
+From 3e41cfe7c111b5fb674ebae6821f92fb075c8c85 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:44:44 +1100
+Subject: [PATCH 28/47] mistral5: one-line comments for the lean check
+
+- Window frames, the MQA mixer and the MTP head's docs fit one line each.
+---
+ zig/kernels/metal/mistral5/gdp.metal        |  7 +++----
+ zig/src/families/mistral5/metal_forward.zig |  3 +--
+ zig/src/families/mistral5/metal_mtp.zig     | 10 +++-------
+ 3 files changed, 7 insertions(+), 13 deletions(-)
+
+diff --git a/zig/kernels/metal/mistral5/gdp.metal b/zig/kernels/metal/mistral5/gdp.metal
+index e82c031d9..29d7822c9 100644
+--- a/zig/kernels/metal/mistral5/gdp.metal
++++ b/zig/kernels/metal/mistral5/gdp.metal
+@@ -27,8 +27,7 @@ inline float m5_softplus(float x) {
+   return u == 1.0f ? e : metal::precise::log(u) * (e / (u - 1.0f));
+ }
+ 
+-// G3: a thread a channel; out = silu(sum_i w[c, i] * seq[t + i]) over seq = the 3 kept inputs then the rows.
+-// With stride > 0, the state after row r < rows - 1 also goes to snaps + r * stride (a verify window's frames).
++// G3: a thread a channel; out = silu(sum_i w[c, i] * seq[t + i]) over the 3 kept inputs, then the rows; stride: frames.
+ struct m5_conv_args { uint rows, ldx, stride; };
+ [[kernel]] void m5_gdp_conv(const device bfloat* x [[buffer(0)]], const device bfloat* wq [[buffer(1)]],
+                             const device bfloat* wk [[buffer(2)]], const device bfloat* wv [[buffer(3)]],
+@@ -47,6 +46,7 @@ struct m5_conv_args { uint rows, ldx, stride; };
+     s0 = s1;
+     s1 = s2;
+     s2 = xr;
++    // with stride > 0, the state after each row but the last also goes to its window frame
+     if (p.stride > 0 && r + 1 < p.rows) {
+       device bfloat* f = snaps + size_t(r) * p.stride;
+       f[c] = static_cast<bfloat>(s0);
+@@ -87,8 +87,7 @@ inline void m5_l2(const device bfloat* src, uint lane, thread float (&out)[4]) {
+   for (uint i = 0; i < 4; i++) out[i] = out[i] / n;
+ }
+ 
+-// G7: value rows never mix, so a simdgroup runs VPS rows of head tg.y alone, a lane holding 4 key columns of each.
+-// With stride > 0, the state after row r < rows - 1 also goes to snaps + r * stride, as the conv's.
++// G7: a simdgroup runs VPS value rows of head tg.y alone (a lane: 4 key columns of each); stride: frames, as the conv.
+ struct m5_recur_args { uint rows, stride; };
+ [[kernel]] void m5_gdp_recur(const device bfloat* qkv [[buffer(0)]], const device float* g [[buffer(1)]],
+                              const device float* b [[buffer(2)]], device float* state [[buffer(3)]],
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+index cda7a1f25..5a5a2ca00 100644
+--- a/zig/src/families/mistral5/metal_forward.zig
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -429,8 +429,7 @@ pub const Forward = struct {
+         return if (which == .conv) f.st.convFrames(gi) else f.st.recFrames(gi);
+     }
+ 
+-    /// Section 5 from x into `out`: A1 and the indexer's projections by matvec; the rest by the MQA kernels.
+-    /// The rows go into `c` at `pos`, which holds `pos` keys before them.
++    /// Section 5 from x into `out`, the rows written into caches `c` at `pos`; projections by matvec.
+     pub fn mqaMixer(f: *Forward, a: *const weights.Attention, c: state.Caches, pos: u32, out: Buf, rows: u32) !void {
+         const m = f.m;
+         var enc = f.enc;
+diff --git a/zig/src/families/mistral5/metal_mtp.zig b/zig/src/families/mistral5/metal_mtp.zig
+index 90e8d0d1a..012e63e88 100644
+--- a/zig/src/families/mistral5/metal_mtp.zig
++++ b/zig/src/families/mistral5/metal_mtp.zig
+@@ -1,5 +1,4 @@
+-//! Mistral 5's MTP head on Metal (MODEL_SPEC 10): one sparse-MQA and latent-MoE layer on the target's hidden rows.
+-//! It runs on a slot's forward scratch, after that forward's call, and keeps its own MQA caches.
++//! Mistral 5's MTP head on Metal (MODEL_SPEC 10): one MQA and MoE layer on a slot's forward scratch, own caches.
+ const std = @import("std");
+ const mtl = @import("metal");
+ const weights = @import("weights.zig");
+@@ -60,9 +59,7 @@ pub const Head = struct {
+         h.* = undefined;
+     }
+ 
+-    /// Absorbs rows (hidden[r] the target's y at a position, toks[r] the token after it), then drafts `out.len`
+-    /// tokens: the first from the last row, each next one chained on the one before (h' and its draft).
+-    /// `pick` draws them from the logits (a command buffer a draft); null: greedy, all in one command buffer.
++    /// Absorbs rows (target y, next token), then chains `out.len` drafts on h'; `pick` null: greedy, one buffer.
+     pub fn draft(h: *Head, hidden: Ref, toks: []const u32, out: []u32, pick: ?Pick) !void {
+         const n: u32 = @intCast(toks.len);
+         if (out.len > max_depth) return error.Mistral5DraftTooDeep;
+@@ -110,8 +107,7 @@ pub const Head = struct {
+         h.pos = base + n;
+     }
+ 
+-    /// M1-M8 over `rows` rows at `pos` in the head's caches: hidden [rows, dim] (`ldh` apart), token ids at `toks`;
+-    /// h' in `.hp`; with logits, fp32 logits in `.mtp_logits` and greedy ids at `out_ids` (last: row 0 of both).
++    /// M1-M8 at `pos` in the caches: h' in `.hp`; logits in `.mtp_logits` and ids at `out_ids` (last: row 0).
+     pub fn encodePass(h: *Head, hidden: Ref, ldh: u32, toks: Ref, out_ids: Ref, pos: u32, rows: u32, logits: Logits) !void {
+         const f = h.f;
+         const m = f.m;

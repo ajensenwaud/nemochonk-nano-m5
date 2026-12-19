@@ -1,0 +1,722 @@
+From cafef117d30ceb009cedd438a7c298a2b0f7383e Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:24:39 +1100
+Subject: [PATCH 14/47] mistral5: chat prompt as mistral-common builds it
+
+- chat.zig: OpenAI messages to Tekken v15 prompt pieces (normalizer, settings, tools, calls)
+- chat_json.zig: Python json.dumps spelling, floats by repr
+- chat_test.zig: offline spellings, refusals, and ids against tools/chat_golden.py
+---
+ zig/src/families/mistral5/chat.zig      | 421 ++++++++++++++++++++++++
+ zig/src/families/mistral5/chat_json.zig | 121 +++++++
+ zig/src/families/mistral5/chat_test.zig | 124 +++++++
+ zig/src/families/mistral5/mistral5.zig  |   4 +
+ 4 files changed, 670 insertions(+)
+ create mode 100644 zig/src/families/mistral5/chat.zig
+ create mode 100644 zig/src/families/mistral5/chat_json.zig
+ create mode 100644 zig/src/families/mistral5/chat_test.zig
+
+diff --git a/zig/src/families/mistral5/chat.zig b/zig/src/families/mistral5/chat.zig
+new file mode 100644
+index 000000000..649e99d06
+--- /dev/null
++++ b/zig/src/families/mistral5/chat.zig
+@@ -0,0 +1,421 @@
++//! Mistral 5's chat prompt as mistral-common 1.13.1's `encode_chat_completion` builds it, one piece a tokenizer call.
++const std = @import("std");
++const dumps = @import("chat_json.zig");
++const Value = std.json.Value;
++const Allocator = std.mem.Allocator;
++
++pub const Error = error{ Refused, OutOfMemory };
++
++/// One control token (spelled as in tekken.json), or one text encoded with no control tokens matched.
++pub const Piece = struct { text: []const u8, special: bool = false, request: bool = false };
++
++/// tekken.json's `model_settings_builder`: the reasoning efforts a request may name, and whether a schema is sent.
++pub const Settings = struct {
++    efforts: []const []const u8 = &.{},
++    default_effort: ?[]const u8 = null,
++    json_schema: bool = false,
++
++    /// The builder in tekken.json's root object; none: the prompt carries no settings block.
++    pub fn read(a: Allocator, root: Value) Allocator.Error!Settings {
++        var s: Settings = .{};
++        const b = field(root, "model_settings_builder") orelse return s;
++        if (field(b, "reasoning_effort")) |r| {
++            var list: std.ArrayList([]const u8) = .empty;
++            if (field(r, "values")) |v| if (v == .array) for (v.array.items) |e| if (e == .string) try list.append(a, e.string);
++            s.efforts = list.items;
++            if (field(r, "default")) |d| if (d == .string) {
++                s.default_effort = d.string;
++            };
++        }
++        s.json_schema = field(b, "json_schema") != null;
++        return s;
++    }
++};
++
++pub const Options = struct {
++    /// The offered tools (an OpenAI tools array), or null.
++    tools: ?Value = null,
++    reasoning_effort: ?[]const u8 = null,
++    response_format: ?Value = null,
++    /// False with an assistant message last: that message is continued, its turn left open.
++    add_generation_prompt: bool = true,
++    settings: Settings = .{},
++};
++
++const Role = enum { system, user, assistant, tool };
++const Chunk = union(enum) { text: []const u8, think: struct { text: []const u8, closed: bool } };
++const Content = union(enum) { none, text: []const u8, chunks: []const Chunk };
++const Call = struct { id: []const u8, name: []const u8, args: []const u8 };
++const Msg = struct { role: Role, content: Content = .none, calls: []const Call = &.{}, call_id: []const u8 = "", prefix: bool = false };
++
++fn field(v: Value, key: []const u8) ?Value {
++    if (v != .object) return null;
++    const got = v.object.get(key) orelse return null;
++    return if (got == .null) null else got;
++}
++
++fn refuse(why: *[]const u8, text: []const u8) Error {
++    why.* = text;
++    return error.Refused;
++}
++
++/// The prompt's pieces for `messages`; `why` names a refusal (mistral-common's validation, or an image part).
++pub fn render(a: Allocator, messages: Value, o: Options, why: *[]const u8) Error![]Piece {
++    if (messages != .array or messages.array.items.len == 0) return refuse(why, "mistral5 chat: messages must be a non-empty list");
++    const msgs = try a.alloc(Msg, messages.array.items.len);
++    for (messages.array.items, msgs) |m, *out| out.* = try fromOpenai(a, m, why);
++    try validate(msgs, o.add_generation_prompt, why);
++    const normal = try normalize(a, msgs);
++    var e: Encoder = .{ .a = a, .why = why };
++    try e.special("<s>");
++    var first_user: ?usize = null;
++    var last_user: ?usize = null;
++    for (normal, 0..) |m, i| if (m.role == .user) {
++        if (first_user == null) first_user = i;
++        last_user = i;
++    };
++    for (normal, 0..) |m, i| switch (m.role) {
++        .system => {
++            if (hasThink(m.content)) return refuse(why, "mistral5 chat: a system message cannot hold thinking");
++            try e.special("[SYSTEM_PROMPT]");
++            try e.content(m.content, false);
++            try e.special("[/SYSTEM_PROMPT]");
++        },
++        .user => {
++            if (i == first_user) try e.toolsAndSettings(o);
++            try e.special("[INST]");
++            try e.content(m.content, false);
++            try e.special("[/INST]");
++        },
++        .tool => {
++            try e.special("[TOOL_RESULTS]");
++            try e.content(m.content, false);
++            try e.special("[/TOOL_RESULTS]");
++        },
++        .assistant => {
++            if (isEmpty(m.content) and m.calls.len == 0) return refuse(why, "mistral5 chat: an assistant message needs content or tool calls");
++            try e.content(m.content, true);
++            for (m.calls) |c| {
++                try e.special("[TOOL_CALLS]");
++                try e.text(c.name, true);
++                try e.special("[ARGS]");
++                try e.text(try argsJson(a, c.args), true);
++            }
++            if (!m.prefix) try e.special("</s>");
++        },
++    };
++    return e.out.items;
++}
++
++/// mistral-common's `from_openai` for one message: content parts, reasoning as a think chunk, tool calls.
++fn fromOpenai(a: Allocator, m: Value, why: *[]const u8) Error!Msg {
++    const role_v = field(m, "role") orelse return refuse(why, "mistral5 chat: a message has no role");
++    if (role_v != .string) return refuse(why, "mistral5 chat: a message role must be a string");
++    const r = role_v.string;
++    const role: Role = if (std.mem.eql(u8, r, "developer")) .system else std.meta.stringToEnum(Role, r) orelse
++        return refuse(why, "mistral5 chat: message roles are system, developer, user, assistant and tool");
++    var out: Msg = .{ .role = role, .content = try content(a, field(m, "content"), role, why) };
++    if (role != .assistant and out.content == .none and !(m == .object and m.object.contains("content")))
++        return refuse(why, "mistral5 chat: a system, user or tool message needs content");
++    if (role == .tool) {
++        const id = field(m, "tool_call_id") orelse return refuse(why, "mistral5 chat: a tool message needs tool_call_id");
++        if (id != .string) return refuse(why, "mistral5 chat: tool_call_id must be a string");
++        out.call_id = id.string;
++    }
++    if (role != .assistant) return out;
++    if (field(m, "tool_calls")) |list| {
++        if (list != .array) return refuse(why, "mistral5 chat: tool_calls must be a list");
++        const calls = try a.alloc(Call, list.array.items.len);
++        for (list.array.items, calls) |c, *call| call.* = try toolCall(a, c, why);
++        out.calls = calls;
++    }
++    const rc = field(m, "reasoning_content");
++    const rs = field(m, "reasoning");
++    const thinking = rc orelse rs orelse return out;
++    if (thinking != .string) return refuse(why, "mistral5 chat: reasoning must be a string");
++    if (rc != null and rs != null and (rs.? != .string or !std.mem.eql(u8, rc.?.string, rs.?.string)))
++        return refuse(why, "mistral5 chat: reasoning_content and reasoning should be equal");
++    if (hasThink(out.content)) return refuse(why, "mistral5 chat: thinking in both content and a reasoning field");
++    const think: Chunk = .{ .think = .{ .text = thinking.string, .closed = true } };
++    const chunks: []const Chunk = switch (out.content) {
++        .none => try a.dupe(Chunk, &.{think}),
++        .text => |t| try a.dupe(Chunk, &.{ think, .{ .text = t } }),
++        .chunks => |cs| try std.mem.concat(a, Chunk, &.{ &.{think}, cs }),
++    };
++    out.content = .{ .chunks = chunks };
++    return out;
++}
++
++fn content(a: Allocator, raw: ?Value, role: Role, why: *[]const u8) Error!Content {
++    const v = raw orelse return .none;
++    if (v == .string) return .{ .text = v.string };
++    if (v != .array) return refuse(why, "mistral5 chat: content must be a string or a list of parts");
++    const chunks = try a.alloc(Chunk, v.array.items.len);
++    for (v.array.items, chunks) |part, *c| {
++        const kind = field(part, "type") orelse return refuse(why, "mistral5 chat: a content part has no type");
++        if (kind != .string) return refuse(why, "mistral5 chat: a content part type must be a string");
++        if (std.mem.eql(u8, kind.string, "text")) {
++            const t = field(part, "text") orelse return refuse(why, "mistral5 chat: a text part has no text");
++            if (t != .string) return refuse(why, "mistral5 chat: a text part's text must be a string");
++            c.* = .{ .text = t.string };
++        } else if (std.mem.eql(u8, kind.string, "thinking") and (role == .assistant or role == .system)) {
++            const t = field(part, "thinking") orelse return refuse(why, "mistral5 chat: a thinking part has no thinking");
++            if (t != .string) return refuse(why, "mistral5 chat: a thinking part's thinking must be a string");
++            const closed = if (field(part, "closed")) |x| x == .bool and x.bool else true;
++            c.* = .{ .think = .{ .text = t.string, .closed = closed } };
++        } else if (std.mem.indexOf(u8, kind.string, "image") != null or std.mem.indexOf(u8, kind.string, "audio") != null) {
++            return refuse(why, "mistral5: image and audio input are not served; send text parts only");
++        } else return refuse(why, "mistral5 chat: content parts are text (and thinking for an assistant)");
++    }
++    return .{ .chunks = chunks };
++}
++
++fn toolCall(a: Allocator, c: Value, why: *[]const u8) Error!Call {
++    const f = field(c, "function") orelse return refuse(why, "mistral5 chat: a tool call has no function");
++    const name = field(f, "name") orelse return refuse(why, "mistral5 chat: a tool call has no name");
++    if (name != .string) return refuse(why, "mistral5 chat: a tool call's name must be a string");
++    const id = if (field(c, "id")) |x| (if (x == .string) x.string else "null") else "null";
++    const args: []const u8 = if (field(f, "arguments")) |x| switch (x) {
++        .string => |s| s,
++        .object => try dumps.dumps(a, x),
++        else => return refuse(why, "mistral5 chat: tool call arguments must be a string or an object"),
++    } else "{}";
++    return .{ .id = id, .name = name.string, .args = args };
++}
++
++/// mistral-common's validator (test mode): role order, system content, and how the conversation may end.
++fn validate(msgs: []Msg, add_generation_prompt: bool, why: *[]const u8) Error!void {
++    for (msgs[1..], msgs[0 .. msgs.len - 1]) |m, prev| {
++        const ok = switch (prev.role) {
++            .system => m.role != .tool,
++            .user => m.role != .tool,
++            .assistant => m.role != .system,
++            .tool => m.role != .system,
++        };
++        if (!ok) return refuse(why, "mistral5 chat: a tool message must follow an assistant or tool message, a system message may not follow either");
++    }
++    for (msgs) |m| if (m.role == .system and isEmpty(m.content)) return refuse(why, "mistral5 chat: a system message must have content");
++    if (msgs.len == 1 and msgs[0].role != .user and msgs[0].role != .system)
++        return refuse(why, "mistral5 chat: the conversation must start with a user or system message");
++    const last = &msgs[msgs.len - 1];
++    if (last.role == .assistant and !add_generation_prompt) last.prefix = true;
++    if (msgs.len > 1 and (last.role == .system or (last.role == .assistant and !last.prefix)))
++        return refuse(why, "mistral5 chat: the conversation must end with a user or tool message");
++}
++
++fn isEmpty(c: Content) bool {
++    return switch (c) {
++        .none => true,
++        .text => |t| t.len == 0,
++        .chunks => |cs| cs.len == 0,
++    };
++}
++
++fn hasThink(c: Content) bool {
++    if (c != .chunks) return false;
++    for (c.chunks) |x| if (x == .think) return true;
++    return false;
++}
++
++/// InstructRequestNormalizerV15: runs of one role merged, tool results ordered by their calls, arguments re-written.
++fn normalize(a: Allocator, msgs: []const Msg) Error![]const Msg {
++    var out: std.ArrayList(Msg) = .empty;
++    var latest: std.ArrayList([]const u8) = .empty; // the call ids of assistant runs since the last tool run
++    var at: usize = 0;
++    while (at < msgs.len) {
++        var end = at + 1;
++        while (end < msgs.len and msgs[end].role == msgs[at].role) end += 1;
++        const run = msgs[at..end];
++        switch (run[0].role) {
++            .user => try out.append(a, .{ .role = .user, .content = try aggregate(a, run) }),
++            .system => for (run) |m| try out.append(a, .{ .role = .system, .content = try aggregate(a, &.{m}) }),
++            .assistant => {
++                var calls: std.ArrayList(Call) = .empty;
++                var prefix = false;
++                for (run) |m| {
++                    try calls.appendSlice(a, m.calls);
++                    prefix = prefix or m.prefix;
++                }
++                try out.append(a, .{ .role = .assistant, .content = try aggregate(a, run), .calls = calls.items, .prefix = prefix });
++                for (calls.items) |c| try latest.append(a, c.id);
++            },
++            .tool => {
++                const start = out.items.len;
++                for (run) |m| try out.append(a, .{ .role = .tool, .content = try aggregate(a, &.{m}), .call_id = m.call_id });
++                try sortResults(a, out.items[start..], latest.items);
++                latest.clearRetainingCapacity();
++            },
++        }
++        at = end;
++    }
++    return out.items;
++}
++
++/// Stable order by the call each result answers (unknown ids last), then by the result's own place.
++fn sortResults(a: Allocator, results: []Msg, calls: []const []const u8) Allocator.Error!void {
++    const Keyed = struct { call: usize, own: usize, m: Msg };
++    const keyed = try a.alloc(Keyed, results.len);
++    for (results, keyed) |m, *k| {
++        k.* = .{ .call = std.math.maxInt(usize), .own = 0, .m = m };
++        for (calls, 0..) |id, i| if (std.mem.eql(u8, id, m.call_id)) {
++            k.call = i;
++        };
++        for (results, 0..) |other, i| if (std.mem.eql(u8, other.call_id, m.call_id)) {
++            k.own = i;
++        };
++    }
++    std.sort.insertion(Keyed, keyed, {}, struct {
++        fn lt(_: void, x: Keyed, y: Keyed) bool {
++            return x.call < y.call or (x.call == y.call and x.own < y.own);
++        }
++    }.lt);
++    for (results, keyed) |*m, k| m.* = k.m;
++}
++
++/// `_aggregate_content_chunks_impl`: texts joined, "\n\n" between messages and nothing between one message's parts.
++fn aggregate(a: Allocator, run: []const Msg) Allocator.Error!Content {
++    var out: std.ArrayList(Chunk) = .empty;
++    var text: std.ArrayList(u8) = .empty;
++    var held = false; // `text` holds parts not yet made a chunk
++    for (run) |m| {
++        var new_message = held;
++        switch (m.content) {
++            .none => {},
++            .text => |t| if (t.len > 0) {
++                if (new_message) try text.appendSlice(a, "\n\n");
++                try text.appendSlice(a, t);
++                held = true;
++            },
++            .chunks => |cs| for (cs) |c| switch (c) {
++                .text => |t| if (t.len > 0) {
++                    if (held and new_message) try text.appendSlice(a, "\n\n");
++                    try text.appendSlice(a, t);
++                    held = true;
++                    new_message = false;
++                },
++                .think => {
++                    if (held) try out.append(a, .{ .text = try text.toOwnedSlice(a) });
++                    held = false;
++                    try out.append(a, c);
++                },
++            },
++        }
++    }
++    if (out.items.len == 0) return .{ .text = text.items };
++    if (held) try out.append(a, .{ .text = text.items });
++    return .{ .chunks = out.items };
++}
++
++/// A call's arguments as the prompt writes them: JSON re-written by Python, anything else as a JSON string.
++fn argsJson(a: Allocator, args: []const u8) Allocator.Error![]const u8 {
++    const opts: std.json.ParseOptions = .{ .parse_numbers = false, .duplicate_field_behavior = .use_last };
++    const v = std.json.parseFromSliceLeaky(Value, a, if (args.len == 0) "{}" else args, opts) catch |e| switch (e) {
++        error.OutOfMemory => return error.OutOfMemory,
++        else => Value{ .string = args },
++    };
++    return dumps.dumps(a, v);
++}
++
++const Encoder = struct {
++    a: Allocator,
++    why: *[]const u8,
++    out: std.ArrayList(Piece) = .empty,
++
++    fn special(e: *Encoder, spelling: []const u8) Allocator.Error!void {
++        try e.out.append(e.a, .{ .text = spelling, .special = true });
++    }
++
++    /// One tokenizer call's text; an empty text adds no tokens.
++    fn text(e: *Encoder, t: []const u8, request: bool) Allocator.Error!void {
++        if (t.len > 0) try e.out.append(e.a, .{ .text = t, .request = request });
++    }
++
++    /// A message's content: a string as one text (an assistant's with trailing spaces cut), else chunk by chunk.
++    fn content(e: *Encoder, c: Content, assistant: bool) Error!void {
++        switch (c) {
++            .none => {},
++            .text => |t| try e.text(if (assistant) std.mem.trimEnd(u8, t, " ") else t, true),
++            .chunks => |cs| for (cs) |x| switch (x) {
++                .text => |t| try e.text(t, true),
++                .think => |k| {
++                    try e.special("[THINK]");
++                    try e.text(k.text, true);
++                    if (k.closed) try e.special("[/THINK]");
++                },
++            },
++        }
++    }
++
++    /// The first user turn's lead: the offered tools, then the model settings, each between its control tokens.
++    fn toolsAndSettings(e: *Encoder, o: Options) Error!void {
++        if (o.tools) |tools| if (tools == .array and tools.array.items.len > 0) {
++            try e.special("[AVAILABLE_TOOLS]");
++            try e.text(try toolsJson(e.a, tools.array.items, e.why), false);
++            try e.special("[/AVAILABLE_TOOLS]");
++        };
++        if (try settingsJson(e.a, o, e.why)) |s| {
++            try e.special("[MODEL_SETTINGS]");
++            try e.text(s, false);
++            try e.special("[/MODEL_SETTINGS]");
++        }
++    }
++};
++
++/// The tools as `Tool.model_dump` lists them: type, then name, description ("" when absent) and parameters.
++fn toolsJson(a: Allocator, tools: []const Value, why: *[]const u8) Error![]const u8 {
++    var list: std.json.Array = .init(a);
++    for (tools) |t| {
++        const f = field(t, "function") orelse return refuse(why, "mistral5 chat: a tool has no function");
++        const name = field(f, "name") orelse return refuse(why, "mistral5 chat: a tool function has no name");
++        const kind = field(t, "type") orelse Value{ .string = "function" };
++        if (kind != .string or !std.mem.eql(u8, kind.string, "function")) return refuse(why, "mistral5 chat: tools are functions");
++        var fun: std.json.ObjectMap = .empty;
++        try fun.put(a, "name", name);
++        try fun.put(a, "description", field(f, "description") orelse Value{ .string = "" });
++        try fun.put(a, "parameters", field(f, "parameters") orelse Value{ .object = .empty });
++        var tool: std.json.ObjectMap = .empty;
++        try tool.put(a, "type", kind);
++        try tool.put(a, "function", .{ .object = fun });
++        try list.append(.{ .object = tool });
++    }
++    return dumps.dumps(a, .{ .array = list });
++}
++
++/// `{"json_schema": ..., "reasoning_effort": ...}` with the keys sorted; null when the tokenizer has no settings.
++fn settingsJson(a: Allocator, o: Options, why: *[]const u8) Error!?[]const u8 {
++    const s = o.settings;
++    if (s.efforts.len == 0 and !s.json_schema) return null;
++    var out: std.ArrayList(u8) = .empty;
++    var parts: usize = 0;
++    if (try schemaOf(a, o.response_format, why)) |schema| {
++        if (!s.json_schema) return refuse(why, "mistral5 chat: this tokenizer takes no response schema");
++        try out.appendSlice(a, "{\"json_schema\": ");
++        try dumps.write(a, &out, schema);
++        parts += 1;
++    }
++    if (s.efforts.len > 0) {
++        const effort = o.reasoning_effort orelse s.default_effort orelse return refuse(why, "mistral5 chat: reasoning_effort should be set for this model");
++        for (s.efforts) |x| {
++            if (std.mem.eql(u8, x, effort)) break;
++        } else return refuse(why, try std.fmt.allocPrint(a, "mistral5 chat: reasoning_effort should be one of {s}, got {s}", .{ try std.mem.join(a, ", ", s.efforts), effort }));
++        try out.appendSlice(a, if (parts == 0) "{" else ", ");
++        try out.appendSlice(a, "\"reasoning_effort\": ");
++        try dumps.string(a, &out, effort);
++        parts += 1;
++    }
++    if (parts == 0) return null;
++    try out.append(a, '}');
++    return out.items;
++}
++
++/// `ResponseFormat.get_schema(model_settings)`: the request's schema, or any object or array for json_object.
++fn schemaOf(a: Allocator, rf: ?Value, why: *[]const u8) Error!?Value {
++    const f = rf orelse return null;
++    const kind = field(f, "type") orelse return null;
++    if (kind != .string) return refuse(why, "mistral5 chat: response_format.type must be a string");
++    if (std.mem.eql(u8, kind.string, "json_object"))
++        return std.json.parseFromSliceLeaky(Value, a, "{\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}", .{}) catch error.OutOfMemory;
++    if (!std.mem.eql(u8, kind.string, "json_schema")) return null;
++    const js = field(f, "json_schema") orelse return refuse(why, "mistral5 chat: response_format json_schema needs its schema");
++    return field(js, "schema") orelse refuse(why, "mistral5 chat: response_format json_schema needs its schema");
++}
+diff --git a/zig/src/families/mistral5/chat_json.zig b/zig/src/families/mistral5/chat_json.zig
+new file mode 100644
+index 000000000..abafe9804
+--- /dev/null
++++ b/zig/src/families/mistral5/chat_json.zig
+@@ -0,0 +1,121 @@
++//! JSON written the way Python's `json.dumps(v, ensure_ascii=False)` writes it, as mistral-common's prompts hold it.
++const std = @import("std");
++const Value = std.json.Value;
++const Allocator = std.mem.Allocator;
++
++/// `v` as Python writes it: ", " and ": " separators, raw UTF-8, floats by `repr`.
++pub fn dumps(a: Allocator, v: Value) Allocator.Error![]u8 {
++    var out: std.ArrayList(u8) = .empty;
++    try write(a, &out, v);
++    return out.items;
++}
++
++pub fn write(a: Allocator, out: *std.ArrayList(u8), v: Value) Allocator.Error!void {
++    switch (v) {
++        .null => try out.appendSlice(a, "null"),
++        .bool => |b| try out.appendSlice(a, if (b) "true" else "false"),
++        .integer => |i| try out.print(a, "{d}", .{i}),
++        .float => |f| try float(a, out, f),
++        .number_string => |s| try number(a, out, s),
++        .string => |s| try string(a, out, s),
++        .array => |list| {
++            try out.append(a, '[');
++            for (list.items, 0..) |item, i| {
++                if (i > 0) try out.appendSlice(a, ", ");
++                try write(a, out, item);
++            }
++            try out.append(a, ']');
++        },
++        .object => |o| {
++            try out.append(a, '{');
++            for (o.keys(), o.values(), 0..) |k, item, i| {
++                if (i > 0) try out.appendSlice(a, ", ");
++                try string(a, out, k);
++                try out.appendSlice(a, ": ");
++                try write(a, out, item);
++            }
++            try out.append(a, '}');
++        },
++    }
++}
++
++/// A JSON string: quote, backslash and the C0 controls escaped, everything else as it is.
++pub fn string(a: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
++    try out.append(a, '"');
++    for (s) |c| switch (c) {
++        '"' => try out.appendSlice(a, "\\\""),
++        '\\' => try out.appendSlice(a, "\\\\"),
++        '\n' => try out.appendSlice(a, "\\n"),
++        '\r' => try out.appendSlice(a, "\\r"),
++        '\t' => try out.appendSlice(a, "\\t"),
++        0x08 => try out.appendSlice(a, "\\b"),
++        0x0c => try out.appendSlice(a, "\\f"),
++        0...0x07, 0x0b, 0x0e...0x1f => try out.print(a, "\\u{x:0>4}", .{c}),
++        else => try out.append(a, c),
++    };
++    try out.append(a, '"');
++}
++
++/// A number kept as its text: an integer as Python's int prints it, anything else as a float.
++fn number(a: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
++    if (std.mem.indexOfAny(u8, s, ".eE") == null) {
++        try out.appendSlice(a, if (std.mem.eql(u8, s, "-0")) "0" else s);
++        return;
++    }
++    try float(a, out, std.fmt.parseFloat(f64, s) catch std.math.nan(f64));
++}
++
++/// Python's `repr(float)`: the shortest round-trip digits, fixed for exponents -4..15, else `d.ddde+XX`.
++pub fn float(a: Allocator, out: *std.ArrayList(u8), f: f64) Allocator.Error!void {
++    if (std.math.isNan(f)) return out.appendSlice(a, "NaN");
++    if (std.math.isInf(f)) return out.appendSlice(a, if (f > 0) "Infinity" else "-Infinity");
++    var buf: [64]u8 = undefined;
++    const sci = std.fmt.bufPrint(&buf, "{e}", .{@abs(f)}) catch unreachable;
++    const e_at = std.mem.indexOfScalar(u8, sci, 'e').?;
++    const exp = std.fmt.parseInt(i32, sci[e_at + 1 ..], 10) catch unreachable;
++    var digits_buf: [32]u8 = undefined;
++    var n: usize = 0;
++    for (sci[0..e_at]) |c| if (c != '.') {
++        digits_buf[n] = c;
++        n += 1;
++    };
++    const digits = digits_buf[0..n];
++    if (std.math.signbit(f)) try out.append(a, '-');
++    if (exp < -4 or exp >= 16) {
++        try out.append(a, digits[0]);
++        if (digits.len > 1) {
++            try out.append(a, '.');
++            try out.appendSlice(a, digits[1..]);
++        }
++        try out.print(a, "e{c}{d:0>2}", .{ @as(u8, if (exp < 0) '-' else '+'), @abs(exp) });
++        return;
++    }
++    const point = exp + 1; // digits before the decimal point
++    if (point <= 0) {
++        try out.appendSlice(a, "0.");
++        try out.appendNTimes(a, '0', @intCast(-point));
++        try out.appendSlice(a, digits);
++    } else if (point < digits.len) {
++        try out.appendSlice(a, digits[0..@intCast(point)]);
++        try out.append(a, '.');
++        try out.appendSlice(a, digits[@intCast(point)..]);
++    } else {
++        try out.appendSlice(a, digits);
++        try out.appendNTimes(a, '0', @as(usize, @intCast(point)) - digits.len);
++        try out.appendSlice(a, ".0");
++    }
++}
++
++test "mistral5 chat json: Python's separators, escapes and float repr" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const src = "{\"a\": [1.0, 2.5, -0.0, 1e20, 0.0001, 1e-5, 3, 12345678901234567890, 1E2, -0, 1e16, 123456789012345.6]," ++
++        " \"s\": \"caf\\u00e9 \\ud83d\\ude00 \\t\\n\\\"\\\\ \\u0001\\u007f\", \"o\": {}, \"l\": [], \"n\": null, \"b\": true}";
++    const v = try std.json.parseFromSliceLeaky(Value, a, src, .{ .parse_numbers = false });
++    try std.testing.expectEqualStrings(
++        "{\"a\": [1.0, 2.5, -0.0, 1e+20, 0.0001, 1e-05, 3, 12345678901234567890, 100.0, 0, 1e+16, 123456789012345.6]," ++
++            " \"s\": \"café 😀 \\t\\n\\\"\\\\ \\u0001\u{7f}\", \"o\": {}, \"l\": [], \"n\": null, \"b\": true}",
++        try dumps(a, v),
++    );
++}
+diff --git a/zig/src/families/mistral5/chat_test.zig b/zig/src/families/mistral5/chat_test.zig
+new file mode 100644
+index 000000000..26b6c15af
+--- /dev/null
++++ b/zig/src/families/mistral5/chat_test.zig
+@@ -0,0 +1,124 @@
++//! Mistral 5's chat prompt against mistral-common: spelled pieces offline, and ids against the recipe's golden file.
++const std = @import("std");
++const chat = @import("chat.zig");
++const Tekken = @import("core").tokenizer.mistral_tekken.Tekken;
++const Value = std.json.Value;
++const testing = std.testing;
++
++const settings: chat.Settings = .{ .efforts = &.{ "low", "high", "max" }, .default_effort = "high", .json_schema = true };
++
++/// The pieces joined, as mistral-common's `Tokenized.text` spells the prompt.
++fn spelled(a: std.mem.Allocator, request: []const u8) ![]const u8 {
++    const req = try std.json.parseFromSliceLeaky(Value, a, request, .{});
++    var why: []const u8 = "";
++    const pieces = try chat.render(a, req.object.get("messages").?, optionsOf(req), &why);
++    var out: std.ArrayList(u8) = .empty;
++    for (pieces) |p| try out.appendSlice(a, p.text);
++    return out.items;
++}
++
++fn optionsOf(req: Value) chat.Options {
++    const o = req.object;
++    const cont = if (o.get("continue_final_message")) |c| c == .bool and c.bool else false;
++    return .{
++        .tools = o.get("tools"),
++        .reasoning_effort = if (o.get("reasoning_effort")) |e| e.string else null,
++        .response_format = o.get("response_format"),
++        .add_generation_prompt = !cont,
++        .settings = settings,
++    };
++}
++
++test "mistral5 chat: system, tools, a call, its result and settings spelled as mistral-common spells them" {
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    try testing.expectEqualStrings(
++        "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]" ++
++            "[INST]Hi[/INST]Hello!</s>[INST]Bye[/INST]",
++        try spelled(a,
++            \\{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"},
++            \\{"role":"assistant","content":"Hello!  "},{"role":"user","content":"Bye"}]}
++        ),
++    );
++    try testing.expectEqualStrings(
++        "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"\", \"parameters\": {}}}]" ++
++            "[/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Go[/INST]" ++
++            "[TOOL_CALLS]ping[ARGS]{\"n\": 1.0}[TOOL_CALLS]ping[ARGS]\"x\"</s>[TOOL_RESULTS]a[/TOOL_RESULTS][TOOL_RESULTS]b[/TOOL_RESULTS]",
++        try spelled(a,
++            \\{"tools":[{"type":"function","function":{"name":"ping"}}],"reasoning_effort":"low","messages":[
++            \\{"role":"user","content":"Go"},{"role":"assistant","content":null,"tool_calls":[
++            \\{"id":"one","function":{"name":"ping","arguments":"{\"n\":1.0}"}},{"id":"two","function":{"name":"ping","arguments":"x"}}]},
++            \\{"role":"tool","tool_call_id":"two","content":"b"},{"role":"tool","tool_call_id":"one","content":"a"}]}
++        ),
++    );
++    try testing.expectEqualStrings(
++        "<s>[MODEL_SETTINGS]{\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}, \"reasoning_effort\": \"high\"}" ++
++            "[/MODEL_SETTINGS][INST]A\n\nB[/INST][THINK]r[/THINK]x </s>[INST]C[/INST]",
++        try spelled(a,
++            \\{"response_format":{"type":"json_object"},"messages":[{"role":"user","content":"A"},{"role":"user","content":"B"},
++            \\{"role":"assistant","content":"x ","reasoning_content":"r"},{"role":"user","content":"C"}]}
++        ),
++    );
++}
++
++test "mistral5 chat: refusals follow mistral-common's validator" {
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const bad = [_][]const u8{
++        \\{"messages":[{"role":"user","content":"a"},{"role":"tool","tool_call_id":"x","content":"r"}]}
++        ,
++        \\{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"system","content":"s"}]}
++        ,
++        \\{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]}
++        ,
++        \\{"messages":[{"role":"user","content":"a"}],"reasoning_effort":"none"}
++        ,
++        \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}
++        ,
++    };
++    for (bad) |text| try testing.expectError(error.Refused, spelled(a, text));
++    try testing.expectEqualStrings(
++        "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]a[/INST]b",
++        try spelled(a,
++            \\{"continue_final_message":true,"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]}
++        ),
++    );
++}
++
++// TF_M5_SNAPSHOT names the checkpoint (its tekken.json), TF_M5_CHAT_GOLDEN the file tools/chat_golden.py wrote.
++test "mistral5 chat: every golden conversation's ids equal mistral-common's" {
++    const dir = testing.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    const golden = testing.environ.getPosix("TF_M5_CHAT_GOLDEN") orelse return error.SkipZigTest;
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const io = testing.io;
++    var tk = try Tekken.load(io, a, dir);
++    defer tk.deinit();
++    const tekken_path = try std.fs.path.join(a, &.{ dir, "tekken.json" });
++    const root = try std.json.parseFromSliceLeaky(Value, a, try std.Io.Dir.cwd().readFileAlloc(io, tekken_path, a, .limited(256 << 20)), .{});
++    try testing.expectEqualDeep(settings, try chat.Settings.read(a, root));
++    const doc = try std.json.parseFromSliceLeaky(Value, a, try std.Io.Dir.cwd().readFileAlloc(io, golden, a, .limited(64 << 20)), .{});
++    const cases = doc.object.get("cases").?.array.items;
++    try testing.expect(cases.len >= 20);
++    for (cases) |c| {
++        const req = c.object.get("request").?;
++        var why: []const u8 = "";
++        const pieces = chat.render(a, req.object.get("messages").?, optionsOf(req), &why) catch |e| {
++            std.debug.print("{s}: {s}\n", .{ c.object.get("name").?.string, why });
++            return e;
++        };
++        var ids: std.ArrayList(u32) = .empty;
++        for (pieces) |p| {
++            if (p.special) try ids.append(a, tk.specialId(p.text).?) else try ids.appendSlice(a, try tk.encode(p.text, false));
++        }
++        const want = try a.alloc(u32, c.object.get("ids").?.array.items.len);
++        for (want, c.object.get("ids").?.array.items) |*w, v| w.* = @intCast(v.integer);
++        testing.expectEqualSlices(u32, want, ids.items) catch |e| {
++            std.debug.print("case: {s}\n", .{c.object.get("name").?.string});
++            return e;
++        };
++    }
++}
+diff --git a/zig/src/families/mistral5/mistral5.zig b/zig/src/families/mistral5/mistral5.zig
+index 75c7c085f..a921770d6 100644
+--- a/zig/src/families/mistral5/mistral5.zig
++++ b/zig/src/families/mistral5/mistral5.zig
+@@ -2,6 +2,8 @@
+ pub const config = @import("config.zig");
+ pub const weights = @import("weights.zig");
+ pub const info = @import("info.zig");
++/// The chat prompt as mistral-common builds it, for the server's Tekken text (server/mistral_text.zig).
++pub const chat = @import("chat.zig");
+ /// NemoChonk-Nano's own params.json, for admission tests.
+ pub const fixture = @import("config_test.zig").fixture;
+ 
+@@ -9,4 +11,6 @@ test {
+     _ = info;
+     _ = @import("config_test.zig");
+     _ = @import("weights_test.zig");
++    _ = @import("chat_json.zig");
++    _ = @import("chat_test.zig");
+ }

@@ -1,0 +1,408 @@
+From 309cc352e60efb396bde0a27ae177e75c7f963bb Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:52:03 +1100
+Subject: [PATCH 16/47] mistral5: serve on Metal through the lane host
+
+- metal_lane.zig: a slot (state, forward scratch) a stream; prompt in steps of up to 16 rows
+- greedy from the GPU's argmax, sampled by the shared keyed sampler; one-row windows, no drafts
+- native/mistral5.zig: --context (default 32768, at most params.json's), streams default 4
+- main.zig: the mistral5 pre-open refusal is gone; info names text-only serving
+---
+ zig/src/families/mistral5/info.zig       |   2 +-
+ zig/src/families/mistral5/metal_lane.zig | 213 +++++++++++++++++++++++
+ zig/src/families/mistral5/mistral5.zig   |   4 +
+ zig/src/native/mistral5.zig              |  94 ++++++++--
+ zig/src/server/main.zig                  |   4 -
+ 5 files changed, 295 insertions(+), 22 deletions(-)
+ create mode 100644 zig/src/families/mistral5/metal_lane.zig
+
+diff --git a/zig/src/families/mistral5/info.zig b/zig/src/families/mistral5/info.zig
+index 27d0e9ebd..a1b9d2487 100644
+--- a/zig/src/families/mistral5/info.zig
++++ b/zig/src/families/mistral5/info.zig
+@@ -28,7 +28,7 @@ pub fn report(a: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, dir: []cons
+     try out.print("weights: {d} tensors in {d} shards, {d:.2} GiB, mapped and checked; {d} with FP8 block scales\n", .{
+         w.tensors, w.ck.files.items.len, @as(f64, @floatFromInt(bytes)) / (1 << 30), w.qscales,
+     });
+-    try out.writeAll("serve: refused until the Metal forward lands\n");
++    try out.writeAll("serve: Metal, text only (images refused)\n");
+     return 0;
+ }
+ 
+diff --git a/zig/src/families/mistral5/metal_lane.zig b/zig/src/families/mistral5/metal_lane.zig
+new file mode 100644
+index 000000000..b3f97124f
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_lane.zig
+@@ -0,0 +1,213 @@
++//! Mistral 5 behind the lane core: a slot (state and forward scratch) a stream, prompt rows run 16 at most a call.
++const std = @import("std");
++const lanes = @import("lanes");
++const model = @import("metal_model.zig");
++const fwd = @import("metal_forward.zig");
++const State = @import("metal_state.zig").State;
++const be = lanes.backend;
++const Stream = lanes.Stream;
++
++/// One stream's state and forward scratch; `rows` is its last call's, whose last row gives the next draw.
++const Slot = struct {
++    st: State,
++    f: fwd.Forward,
++    stream: ?*Stream = null,
++    at: usize = 0,
++    rows: u32 = 0,
++};
++
++pub const Lanes = struct {
++    gpa: std.mem.Allocator,
++    m: *const model.Model,
++    slots: []Slot,
++    capacity: u32,
++    /// The sampler's candidates, the whole vocabulary (engine thread only).
++    values: []f64,
++    ids: []u64,
++
++    /// `streams` slots of `capacity` positions each.
++    pub fn init(gpa: std.mem.Allocator, m: *const model.Model, streams: u32, capacity: u32) !*Lanes {
++        const l = try gpa.create(Lanes);
++        errdefer gpa.destroy(l);
++        l.* = .{ .gpa = gpa, .m = m, .slots = try gpa.alloc(Slot, streams), .capacity = capacity, .values = &.{}, .ids = &.{} };
++        errdefer gpa.free(l.slots);
++        var made: usize = 0;
++        errdefer for (l.slots[0..made]) |*s| {
++            s.f.deinit();
++            s.st.deinit();
++        };
++        for (l.slots) |*s| {
++            s.* = .{ .st = try State.init(m.device, &m.config, capacity), .f = undefined };
++            s.f = fwd.Forward.init(m, &s.st) catch |e| {
++                s.st.deinit();
++                return e;
++            };
++            made += 1;
++        }
++        l.values = try gpa.alloc(f64, m.config.vocab);
++        errdefer gpa.free(l.values);
++        l.ids = try gpa.alloc(u64, m.config.vocab);
++        for (l.ids, 0..) |*id, i| id.* = i;
++        return l;
++    }
++
++    pub fn deinit(l: *Lanes) void {
++        for (l.slots) |*s| {
++            s.f.deinit();
++            s.st.deinit();
++        }
++        l.gpa.free(l.slots);
++        l.gpa.free(l.values);
++        l.gpa.free(l.ids);
++        l.gpa.destroy(l);
++    }
++
++    /// One row a stream a call, each stream its own forward: no drafts, no shared windows, every row exact.
++    pub fn facts(l: *const Lanes) lanes.Model {
++        return .{
++            .limit_shared_drafts = true,
++            .exact_width = 1,
++            .copy_drafts = false,
++            .hidden_rows = false,
++            .batch_rows = fwd.max_rows,
++            .max_streams = @intCast(l.slots.len),
++            .streams_exact = true,
++            .plain_guard = true,
++        };
++    }
++
++    pub fn backend(l: *Lanes) be.Backend {
++        return .{ .ptr = l, .vtable = &.{
++            .prefill = prefill,
++            .prefill_step = prefillStep,
++            .reports_fill = true,
++            .first = first,
++            .queue = queue,
++            .read = read,
++            .verify = verify,
++            .keep = keep,
++            .draft = draft,
++            .release = release,
++        } };
++    }
++
++    fn cast(ptr: *anyopaque) *Lanes {
++        return @ptrCast(@alignCast(ptr));
++    }
++
++    fn slotOf(l: *Lanes, s: *Stream) !*Slot {
++        for (l.slots) |*slot| if (slot.stream == s) return slot;
++        return error.UnknownMistral5Stream;
++    }
++
++    /// A free slot for `s`, its state emptied: conv and recurrent states zeroed; caches are read only below `pos`.
++    fn open(l: *Lanes, s: *Stream) !*Slot {
++        const ids = s.prompt();
++        if (ids.len == 0) return error.EmptyPrompt;
++        if (ids.len + s.max_new + 1 > l.capacity) return error.Mistral5ContextFull;
++        for (ids) |id| if (id >= l.m.config.vocab) return error.TokenOutsideVocabulary;
++        for (l.slots) |*slot| if (slot.stream == null) {
++            for ([_]@TypeOf(slot.st.conv){ slot.st.conv, slot.st.rec }) |b| @memset(b.contents()[0..b.length()], 0);
++            slot.st.pos = 0;
++            slot.stream = s;
++            slot.at = 0;
++            slot.rows = 0;
++            s.cached = 0;
++            s.fill_at.store(0, .monotonic);
++            return slot;
++        };
++        return error.NoFreeMistral5Slot;
++    }
++
++    fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
++        while (!try prefillStep(ptr, s, 0)) {}
++    }
++
++    /// One call of the prompt pass: up to 16 rows, fewer when the host caps them; true once the prompt is in.
++    fn prefillStep(ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool {
++        const l = cast(ptr);
++        const slot = l.slotOf(s) catch try l.open(s);
++        errdefer release(ptr, s);
++        if (s.isCancelled()) return error.Cancelled;
++        const ids = s.prompt();
++        const cap: usize = if (max_rows == 0) fwd.max_rows else @min(max_rows, fwd.max_rows);
++        const n = @min(cap, ids.len - slot.at);
++        _ = try slot.f.step(ids[slot.at..][0..n]);
++        slot.at += n;
++        slot.rows = @intCast(n);
++        s.fill_at.store(@intCast(slot.at), .monotonic);
++        return slot.at == ids.len;
++    }
++
++    fn first(ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64 {
++        const l = cast(ptr);
++        const slot = try l.slotOf(s);
++        if (position != slot.st.pos) return error.InvalidMistral5Position;
++        return l.draw(slot, s.sampling, position);
++    }
++
++    fn queue(ptr: *anyopaque, s: *Stream, feed: be.Feed, position: u64) anyerror!u64 {
++        const l = cast(ptr);
++        const slot = try l.slotOf(s);
++        if (position != slot.st.pos + 1) return error.InvalidMistral5Position;
++        const token: u32 = switch (feed) {
++            .value => |v| v,
++            .handle => |h| @intCast(h),
++        };
++        _ = try slot.f.step(&.{token});
++        slot.rows = 1;
++        return l.draw(slot, s.sampling, position);
++    }
++
++    /// A drawn token's handle is the token itself.
++    fn read(ptr: *anyopaque, handle: u64) anyerror!u32 {
++        if (handle >= cast(ptr).m.config.vocab) return error.InvalidMistral5Token;
++        return @intCast(handle);
++    }
++
++    /// Each stream's one-row window on its own forward, drawn at its position.
++    fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
++        const l = cast(ptr);
++        if (windows.len != out.len) return error.InvalidMistral5Windows;
++        for (windows, out) |w, o| {
++            if (w.rows() != 1 or w.parents != null or w.masks.len != 0) return error.UnsupportedMistral5Window;
++            const slot = try l.slotOf(w.stream);
++            if (w.positions.len != 1 or w.positions[0] != slot.st.pos + 1) return error.InvalidMistral5Position;
++            if (o.sampled.len != 1 or o.drafts.len != 0) return error.InvalidMistral5Outputs;
++            _ = try slot.f.step(&.{w.pending});
++            slot.rows = 1;
++            o.sampled[0] = @intCast(try l.draw(slot, w.stream.sampling, w.positions[0]));
++        }
++    }
++
++    /// One-row windows keep their row: nothing rolls back.
++    fn keep(_: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
++        for (windows, paths) |w, path| if (w.rows() != 1 or path.len != 1 or path[0] != 0) return error.UnsupportedMistral5Window;
++    }
++
++    fn draft(_: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
++        for (requests) |r| if (r.depth != 0) return error.Mistral5HasNoDraftHead;
++    }
++
++    fn release(ptr: *anyopaque, s: *Stream) void {
++        const l = cast(ptr);
++        const slot = l.slotOf(s) catch return;
++        slot.stream = null;
++        slot.at = 0;
++        slot.rows = 0;
++    }
++
++    /// The next token from the slot's last row: the GPU's greedy pick, else the shared keyed sampler on its logits.
++    fn draw(l: *Lanes, slot: *Slot, sampling: ?lanes.Sampling, position: u64) !u64 {
++        const row = slot.rows - 1;
++        const greedy = slot.f.host(u32, .out_ids)[row];
++        const s = sampling orelse return greedy;
++        if (s.temperature <= 0) return greedy;
++        const vocab = l.m.config.vocab;
++        for (l.values, slot.f.host(f32, .logits)[row * vocab ..][0..vocab]) |*v, x| {
++            if (!std.math.isFinite(x)) return error.NonfiniteMistral5Logits;
++            v.* = x;
++        }
++        return lanes.sampling.choose(l.gpa, l.values, l.ids, position, s);
++    }
++};
+diff --git a/zig/src/families/mistral5/mistral5.zig b/zig/src/families/mistral5/mistral5.zig
+index 75c7c085f..a6d84b07a 100644
+--- a/zig/src/families/mistral5/mistral5.zig
++++ b/zig/src/families/mistral5/mistral5.zig
+@@ -2,6 +2,10 @@
+ pub const config = @import("config.zig");
+ pub const weights = @import("weights.zig");
+ pub const info = @import("info.zig");
++/// The Metal forward and its lane backend, for the native server (zig/src/native/mistral5.zig).
++pub const metal_model = @import("metal_model.zig");
++pub const metal_forward = @import("metal_forward.zig");
++pub const metal_lane = @import("metal_lane.zig");
+ /// NemoChonk-Nano's own params.json, for admission tests.
+ pub const fixture = @import("config_test.zig").fixture;
+ 
+diff --git a/zig/src/native/mistral5.zig b/zig/src/native/mistral5.zig
+index f4b510735..0df028f89 100644
+--- a/zig/src/native/mistral5.zig
++++ b/zig/src/native/mistral5.zig
+@@ -1,32 +1,90 @@
+-//! Mistral 5 (NemoChonk-Nano) on Metal: params.json is admitted, serving refuses until the forward lands.
++//! Mistral 5 (NemoChonk-Nano) on Metal, served by the lane host: one slot a stream over the family's forward.
+ const std = @import("std");
+ const api = @import("engine_api");
+ const tf = @import("tensorfold");
++const m5 = tf.mistral5;
++const lanes = tf.lanes;
+ 
+ pub const vision_refusal = "mistral5: image input needs the Pixtral tower, not built on Metal yet: serve without --vision";
+-pub const forward_refusal = "mistral5: the Metal forward is not built yet: `tensorfold info` reads this checkpoint, serving waits on the forward";
+ 
+-/// Refuses every start: images first, then params.json the family is not built for, then the missing forward.
++/// Positions a stream holds when --context is not given.
++const default_context = 32768;
++/// Streams served when --parallel does not name a count.
++const default_lanes = 4;
++
++const Host = struct {
++    gpa: std.mem.Allocator,
++    model: *m5.metal_model.Model,
++    back: *m5.metal_lane.Lanes,
++    config: lanes.Config,
++    clock: lanes.backend.WallClock,
++    core: lanes.Engine,
++    host: api.LaneHost,
++
++    fn close(ctx: *anyopaque) void {
++        const h: *Host = @ptrCast(@alignCast(ctx));
++        h.host.stop();
++        h.core.deinit();
++        h.config.deinit(h.gpa);
++        h.back.deinit();
++        h.model.close();
++        h.gpa.destroy(h);
++    }
++};
++
++/// Refuses images, params.json the family is not built for and a context it cannot hold; else loads and serves.
+ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+-    _ = gpa;
+     if (o.vision != null) {
+         problem.* = vision_refusal;
+         return null;
+     }
++    if (try o.slideRefusal(a, "Macs")) |why| {
++        problem.* = why;
++        return null;
++    }
+     var why: []const u8 = "";
+-    _ = tf.mistral5.config.Config.read(a, io, o.dir, &why) catch |e| switch (e) {
+-        error.OutOfMemory => return e,
+-        error.FileNotFound => {}, // a pack with config.json alone: nothing more to check yet
+-        else => {
+-            problem.* = if (why.len > 0) why else try std.fmt.allocPrint(a, "mistral5: cannot read {s}/params.json ({s})", .{ o.dir, @errorName(e) });
+-            return null;
+-        },
++    const c = m5.config.Config.read(a, io, o.dir, &why) catch |e| {
++        if (e == error.OutOfMemory) return e;
++        problem.* = if (why.len > 0) why else try std.fmt.allocPrint(a, "mistral5: cannot read {s}/params.json ({s})", .{ o.dir, @errorName(e) });
++        return null;
++    };
++    const window: i64 = o.context orelse default_context;
++    if (window < 1 or window > c.max_positions) {
++        problem.* = try std.fmt.allocPrint(a, "--context {d} is outside NemoChonk-Nano's 1 to {d} tokens", .{ window, c.max_positions });
++        return null;
++    }
++    const streams: u32 = if (o.lanes_fixed) @max(o.lanes, 1) else @min(@max(o.lanes, 1), default_lanes);
++    const model = m5.metal_model.Model.open(gpa, io, o.dir, &why) catch |e| {
++        if (e == error.OutOfMemory) return e;
++        problem.* = if (why.len > 0) why else try std.fmt.allocPrint(a, "mistral5: cannot load {s} ({s})", .{ o.dir, @errorName(e) });
++        return null;
+     };
+-    problem.* = forward_refusal;
+-    return null;
++    errdefer model.close();
++    const h = try gpa.create(Host);
++    errdefer gpa.destroy(h);
++    h.gpa = gpa;
++    h.model = model;
++    h.back = try m5.metal_lane.Lanes.init(gpa, model, streams, @intCast(window));
++    errdefer h.back.deinit();
++    h.config = try lanes.Config.init(gpa, h.back.facts(), m5.metal_forward.max_rows, m5.metal_forward.max_rows - 1);
++    errdefer h.config.deinit(gpa);
++    h.clock = .{ .io = io };
++    h.core = lanes.Engine.init(gpa, &h.config, h.back.backend(), h.clock.clock());
++    errdefer h.core.deinit();
++    h.host = api.LaneHost.init(gpa, io, &h.core, .{
++        .name = "mistral5-metal",
++        .lanes = streams,
++        .context_window = @intCast(window),
++        .prefill_step = m5.metal_forward.max_rows,
++        .decode_share = o.decode_share,
++        .reasoning_optional = true,
++    });
++    try h.host.start();
++    std.log.info("mistral5: {d} streams of {d} positions", .{ streams, window });
++    return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h };
+ }
+ 
+-test "mistral5: serve refuses images, then params.json it is not built for, then the missing forward" {
++test "mistral5: serve refuses images, params.json it is not built for, a context past it, and missing weights" {
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+@@ -34,13 +92,15 @@ test "mistral5: serve refuses images, then params.json it is not built for, then
+     var tmp = std.testing.tmpDir(.{});
+     defer tmp.cleanup();
+     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+-    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = tf.mistral5.fixture });
++    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = m5.fixture });
+     var why: []const u8 = "";
+     try std.testing.expect((try open(a, a, io, .{ .dir = dir, .model_type = "mistral5", .vision = .{} }, &why)) == null);
+     try std.testing.expectEqualStrings(vision_refusal, why);
++    try std.testing.expect((try open(a, a, io, .{ .dir = dir, .model_type = "mistral5", .context = 1 << 21 }, &why)) == null);
++    try std.testing.expectEqualStrings("--context 2097152 is outside NemoChonk-Nano's 1 to 1048576 tokens", why);
+     try std.testing.expect((try open(a, a, io, .{ .dir = dir, .model_type = "mistral5" }, &why)) == null);
+-    try std.testing.expectEqualStrings(forward_refusal, why);
+-    const wide = try std.mem.replaceOwned(u8, a, tf.mistral5.fixture, "\"dim\":3072", "\"dim\":4096");
++    try std.testing.expect(why.len > 0);
++    const wide = try std.mem.replaceOwned(u8, a, m5.fixture, "\"dim\":3072", "\"dim\":4096");
+     try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = wide });
+     try std.testing.expect((try open(a, a, io, .{ .dir = dir, .model_type = "mistral5" }, &why)) == null);
+     try std.testing.expectEqualStrings("mistral5: params.json dim is 4096; the Metal family is built for 3072", why);
+diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
+index a1ad8d268..1d1088aaf 100644
+--- a/zig/src/server/main.zig
++++ b/zig/src/server/main.zig
+@@ -228,10 +228,6 @@ pub fn main(init: std.process.Init) !u8 {
+     if (try @import("auto_fit_cli.zig").gate(a, io, dir, &args)) |why| return fail(why); // only under --auto-fit
+     // a current device profile's certain facts refuse a model this machine cannot run at all; otherwise nothing changes
+     if (device_cli.serveRefusal(a, io, init.environ_map, model_type)) |why| return fail(why);
+-    if (std.mem.eql(u8, model_type, "mistral5")) { // its text (tekken.json) loads nowhere yet: the engine's refusal first
+-        const opened = try openEngine(a, gpa, io, dir, model_type, &args, draft.automatic, &problem) orelse return fail(problem);
+-        opened.close(opened.ctx);
+-    }
+     // the model folder held while this process reads it, so a rollback refuses it: exclusive with --slide, else shared
+     var unheld: []const u8 = "";
+     const held = api.originals.serving(a, dir, args.slide, &unheld) catch |e| switch (e) {

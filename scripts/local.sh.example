@@ -1,0 +1,7 @@
+# Copy to scripts/local.sh (gitignored) for settings that belong to this machine only.
+# Host names, addresses and personal paths live here and nowhere else in the repo.
+# scripts/config.sh sources this file first, so any default there can be set here.
+# MODELS_ROOT=/Volumes/models             # where packs live, if not $HOME/models
+# ENGINE_DIR=/Volumes/build/engine        # a second build tree, e.g. to test the shipped path from a clean copy
+# SHAPE=agents                            # make four streams of 256K this machine's default
+# HOST=0.0.0.0                            # open the API to the network

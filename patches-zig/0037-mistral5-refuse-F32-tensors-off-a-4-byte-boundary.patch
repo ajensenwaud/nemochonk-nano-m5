@@ -1,0 +1,32 @@
+From 0bb36b094777427826b2c83a473dc3503eacabca Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 05:17:47 +1100
+Subject: [PATCH 37/47] mistral5: refuse F32 tensors off a 4-byte boundary
+
+- A pack with router biases at 2-byte offsets loaded and gave wrong logits
+- Now it refuses with MisalignedTensor
+---
+ zig/src/families/mistral5/metal_model.zig | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/mistral5/metal_model.zig b/zig/src/families/mistral5/metal_model.zig
+index 7b4d793a6..3ba6401cb 100644
+--- a/zig/src/families/mistral5/metal_model.zig
++++ b/zig/src/families/mistral5/metal_model.zig
+@@ -120,13 +120,14 @@ pub const Model = struct {
+         return .{ .shard = p.shardOf(e.shard), .descs = e.buf.?, .experts = moe.experts };
+     }
+ 
+-    /// The shard buffer and offset holding `t`; kernels take 2-byte aligned BF16 and expert tensors.
++    /// The shard buffer and offset holding `t`; kernels read F32 4-byte aligned, everything else 2-byte aligned.
+     pub fn ref(m: *const Model, t: weights.Tensor) !Ref {
+         const at = @intFromPtr(t.bytes.ptr);
+         for (m.w.ck.files.items, m.shards) |f, b| {
+             const base = @intFromPtr(f.map.memory.ptr);
+             if (at < base or at + t.bytes.len > base + f.map.memory.len) continue;
+-            if ((at - base) % 2 != 0) return error.MisalignedTensor;
++            const want: usize = if (t.dtype == .f32) 4 else 2;
++            if ((at - base) % want != 0) return error.MisalignedTensor;
+             return .{ .buf = b, .off = at - base };
+         }
+         return error.TensorOutsideShards;

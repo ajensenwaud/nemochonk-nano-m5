@@ -1,0 +1,2725 @@
+From 7556b071dc96338dba1620b2f4fbcf6688f2a751 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 04:52:37 +1100
+Subject: [PATCH 41/47] mistral5: prompt chunks on GEMMs and grouped experts
+
+- TF_M5_PROMPT_CHUNK (off by default): prompt calls past 16 rows run in chunks on the tensor units
+- BF16 GEMM (55-62 TFLOP/s at 4096x18528x3072), TFP6 A8 prefill, router GEMM to fp32
+- MXFP4 experts sorted by expert, NAX up/down with the clamped squared ReLU; TFP6 bucket + batched with a clamp up
+- indexer scores on NAX in row blocks (TF_M5_PROMPT_SCORES_MIB, 256 MiB), existing top-k, NAX sparse attention
+- GDP recurrence over a chunk, 8 lanes a value row, inputs staged ahead
+- MTP head absorbs every prompt row into its caches (k, v, ki only)
+- tf-mistral5-run: --prompt, --ids-file, --profile-prompt; positions dumps through the prompt path
+- 8K prompt on pack-d40-emx: 1527 tok/s against about 44 tok/s on 16-row calls
+---
+ docs/environment-names/runtime-a.md           |   2 +
+ docs/environment.md                           |   2 +
+ zig/kernels/metal/mistral5/prompt.metal       | 269 ++++++++++
+ zig/kernels/metal/mistral5/prompt_attn.metal  | 213 ++++++++
+ zig/kernels/metal/mistral5/prompt_gdp.metal   | 114 ++++
+ zig/kernels/metal/mistral5/prompt_tfq.metal   |  57 ++
+ zig/kernels/metal/sources.zig                 |   4 +
+ zig/src/families/mistral5/metal.zig           |   1 +
+ zig/src/families/mistral5/metal_forward.zig   |   4 +-
+ zig/src/families/mistral5/metal_lane.zig      |  50 +-
+ zig/src/families/mistral5/metal_mqa.zig       |   4 +-
+ zig/src/families/mistral5/metal_prompt.zig    | 487 ++++++++++++++++++
+ .../mistral5/metal_prompt_kernels.zig         | 177 +++++++
+ .../mistral5/metal_prompt_model_test.zig      | 202 ++++++++
+ .../families/mistral5/metal_prompt_test.zig   | 480 +++++++++++++++++
+ .../families/mistral5/metal_prompt_tfq.zig    | 184 +++++++
+ zig/src/families/mistral5/metal_tests.zig     |   2 +
+ zig/src/platform/environment.zig              |   2 +-
+ .../platform/environment_mistral5_rules.zig   |  21 +
+ zig/src/platform/environment_valid_cases.zig  |   2 +-
+ zig/tools/mistral5_positions.zig              |   8 +-
+ zig/tools/mistral5_run.zig                    |  56 +-
+ 22 files changed, 2324 insertions(+), 17 deletions(-)
+ create mode 100644 zig/kernels/metal/mistral5/prompt.metal
+ create mode 100644 zig/kernels/metal/mistral5/prompt_attn.metal
+ create mode 100644 zig/kernels/metal/mistral5/prompt_gdp.metal
+ create mode 100644 zig/kernels/metal/mistral5/prompt_tfq.metal
+ create mode 100644 zig/src/families/mistral5/metal_prompt.zig
+ create mode 100644 zig/src/families/mistral5/metal_prompt_kernels.zig
+ create mode 100644 zig/src/families/mistral5/metal_prompt_model_test.zig
+ create mode 100644 zig/src/families/mistral5/metal_prompt_test.zig
+ create mode 100644 zig/src/families/mistral5/metal_prompt_tfq.zig
+ create mode 100644 zig/src/platform/environment_mistral5_rules.zig
+
+diff --git a/docs/environment-names/runtime-a.md b/docs/environment-names/runtime-a.md
+index 771c91537..c2ccad5d5 100644
+--- a/docs/environment-names/runtime-a.md
++++ b/docs/environment-names/runtime-a.md
+@@ -311,6 +311,8 @@ See the [inventory](../environment-names.md) for scopes and auditing.
+ | `TF_LORA_CACHE_MIB` | release, tool, test | other |
+ | `TF_LORA_DIR` | release, tool, test | loads |
+ | `TF_LORA_ZERO_SKIP` | release, tool, test | other |
++| `TF_M5_PROMPT_CHUNK` | release, tool, test | other |
++| `TF_M5_PROMPT_SCORES_MIB` | release, tool, test | other |
+ | `TF_METAL4` | release, tool, test | other |
+ | `TF_METAL4_SPIN_US` | release, tool, test | other |
+ | `TF_METAL4_TIMELINE` | release, tool, test | logs |
+diff --git a/docs/environment.md b/docs/environment.md
+index 2bac97bbb..11ec6b11a 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -296,6 +296,8 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_Q27_MTP_GPU_PICK` | Qwen3.8-27B with `--mtp-drafts` on Metal: exactly `0` or `1`; `1` runs each MTP absorb on one command buffer and picks drafts on the GPU; unset or blank is `0` |
+ | `TF_Q27_IDLE_RELEASE` | Qwen3.8-27B on Metal: whole seconds from 0 through 86400; default 0. After that quiet interval, target weights prepared by TensorFold are serialized once under `$HOME/.cache/tensorfold/qwen27/idle-*`, removed from wired residency and marked OS-purgeable; a request verifies and restores their exact bytes before admission. Checkpoint shards, KV, task state and MTP/ANE tensors stay resident; snapshot writes need disk space equal to the prepared extents |
+ | `TF_QWEN27_JOIN` | Qwen3.8-27B on Metal before M5: exactly `0` or `1`; `1` runs a window's rows in pairs over the keys below it in the decode tail attention (same replies); unset or blank is `1` |
++| `TF_M5_PROMPT_CHUNK` | Mistral 5 on Metal: a whole row count up to 8192; unset, blank or 16 and below keeps prompts on 16-row decode calls. Above 16, prompt calls run in chunks of that many rows on GEMMs and experts grouped by expert (not bit-exact with the default; replies can change) |
++| `TF_M5_PROMPT_SCORES_MIB` | Mistral 5 prompt chunks: a positive whole MiB count, default 256; the indexer score scratch, which sets how many rows a scoring pass takes at the stream capacity |
+ | `TF_QWEN_BYTEHINGE_EMBED` | Dense Qwen3.8-27B ModelOpt NVFP4 on CUDA. Unset or `0` uses the original storage. `1` packs a device-resident untied BF16 input embedding at load and verifies every row on the GPU. For reproducible OFF/ON measurements, use `--embedding-residency device` in both arms. Explicit host residency is incompatible. |
+ | `TF_QWEN27_TIED_HEAD` | Dense Qwen on Metal: exactly `0` or `1`; `1` lets a checkpoint with a tied head load on the 27B engine, its head read from the embedding (one Mac, no draft head, qualified shapes only); unset or blank is `0` |
+ | `TF_MTP_PLAIN_GUARD` | SenseNova-Loop MTP on Metal: exactly `0` or `1`; `1` runs a plain-round fallback alongside MTP when verification rejects the drafted chain; unset or blank is `1` |
+diff --git a/zig/kernels/metal/mistral5/prompt.metal b/zig/kernels/metal/mistral5/prompt.metal
+new file mode 100644
+index 000000000..ba4e27832
+--- /dev/null
++++ b/zig/kernels/metal/mistral5/prompt.metal
+@@ -0,0 +1,269 @@
++// Mistral 5 prompt chunks (256-4096 rows) on the M5 tensor units: dense GEMMs and the routed experts by expert.
++#include <metal_stdlib>
++#include <metal_tensor>
++#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
++using namespace metal;
++using namespace mpp::tensor_ops;
++
++// Rows and columns of a GEMM tile; 4 simdgroups a threadgroup.
++constant constexpr int GM = 64;
++constant constexpr int GN = 128;
++
++// y[r, col + c] (row stride ldy) = x[r] . W[c] over k; x contiguous [rows, k], W [n, k] (2-byte aligned is fine).
++struct m5p_gemm_args { uint rows, n, k, ldy, col; };
++
++// Groups along x walk N inside bands of 8 M tiles, so a band's W slices stay in cache.
++inline uint2 m5p_swizzle(uint2 tg, uint2 tgs) {
++  const uint lin = tg.y * tgs.x + tg.x;
++  const uint band_tiles = 8u * tgs.x;
++  const uint band = lin / band_tiles;
++  const uint m_start = band * 8u;
++  const uint gm = min(8u, tgs.y - m_start);
++  const uint rem = lin - band * band_tiles;
++  return uint2(rem / gm, m_start + rem % gm);
++}
++
++template <typename T>
++inline void m5p_gemm(const device bfloat* X, const device bfloat* W, device T* Y, constant m5p_gemm_args& a, uint2 tg_in,
++                     uint2 tgs) {
++  const uint2 tg = m5p_swizzle(tg_in, tgs);
++  const uint m0 = tg.y * GM, n0 = tg.x * GN;
++  if (m0 >= a.rows || n0 >= a.n) return;
++  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA(const_cast<device bfloat*>(X), dextents<int32_t, 2>(int(a.k), int(a.rows)));
++  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tB(const_cast<device bfloat*>(W), dextents<int32_t, 2>(int(a.k), int(a.n)));
++  constexpr auto desc = matmul2d_descriptor(GM, GN, dynamic_length_v<int>, false, true, false, matmul2d_descriptor::mode::multiply);
++  matmul2d<desc, execution_simdgroups<4>> op;
++  auto sA = tA.slice(0, int(m0));
++  auto sB = tB.slice(0, int(n0));
++  auto acc = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
++  op.run(sA, sB, acc);
++  for (ushort i = 0; i < acc.get_capacity(); ++i) {
++    if (!acc.is_valid_element(i)) continue;
++    const auto at = acc.get_multidimensional_index(i);
++    const uint r = m0 + uint(at[1]), c = n0 + uint(at[0]);
++    if (r < a.rows && c < a.n) Y[ulong(r) * a.ldy + a.col + c] = T(acc[i]);
++  }
++}
++
++[[kernel, max_total_threads_per_threadgroup(128)]] void m5p_gemm_bf16(
++    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]], device bfloat* Y [[buffer(2)]],
++    constant m5p_gemm_args& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]]) {
++  m5p_gemm<bfloat>(X, W, Y, a, tg, tgs);
++}
++
++[[kernel, max_total_threads_per_threadgroup(128)]] void m5p_gemm_f32(
++    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]], device float* Y [[buffer(2)]],
++    constant m5p_gemm_args& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]]) {
++  m5p_gemm<float>(X, W, Y, a, tg, tgs);
++}
++
++// ---- Routed experts (MODEL_SPEC 8, E2-E6) grouped by expert: pick, sort, gather, up, down, combine ----
++
++// Experts, picks a row, latent and expert hidden widths; pairs a tile (one expert's sorted picks).
++constant constexpr uint NE = 512;
++constant constexpr uint TOPK = 10;
++constant constexpr uint LAT = 768;
++constant constexpr uint HID = 4096;
++constant constexpr uint XT = 64;
++// K columns a step stages in threadgroup memory as bf16.
++constant constexpr uint XK = 64;
++
++struct m5p_moe_args { uint rows; float f; };
++
++// E2, E3 as m5_moe_select: a threadgroup a row, a thread an expert; ten rounds take the largest sigmoid + bias.
++[[kernel]] void m5p_select(const device float* logits [[buffer(0)]], const device float* bias [[buffer(1)]],
++                           device uint* ids [[buffer(2)]], device float* weights [[buffer(3)]],
++                           constant m5p_moe_args& p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
++                           uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++                           uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float score[NE], best_key[NE / 32];
++  threadgroup uint best_id[NE / 32], top[TOPK];
++  const float s = 1.0f / (1.0f + metal::precise::exp(-logits[ulong(row) * NE + t]));
++  score[t] = s;
++  float key = s + bias[t];
++  for (uint k = 0; k < TOPK; k++) {
++    const float m = simd_max(key);
++    const uint id = simd_min(key == m ? t : 0xFFFFFFFFu);
++    if (lane == 0) {
++      best_key[sg] = m;
++      best_id[sg] = id;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    uint win = best_id[0];
++    float win_key = best_key[0];
++    for (uint i = 1; i < NE / 32; i++) {
++      if (best_key[i] > win_key) {
++        win_key = best_key[i];
++        win = best_id[i];
++      }
++    }
++    if (t == win) key = -INFINITY;
++    if (t == 0) top[k] = win;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++  if (t == 0) {
++    float sum = 0.0f;
++    for (uint k = 0; k < TOPK; k++) sum += score[top[k]];
++    for (uint k = 0; k < TOPK; k++) {
++      ids[ulong(row) * TOPK + k] = top[k];
++      weights[ulong(row) * TOPK + k] = score[top[k]] / sum * p.f;
++    }
++  }
++}
++
++// Exclusive prefix sum over a 512-thread threadgroup; `total` gets the sum.
++inline uint m5p_scan512(uint v, threadgroup uint* tmp, uint t, thread uint& total) {
++  const uint pre = simd_prefix_exclusive_sum(v);
++  const uint sum = simd_sum(v);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (t % 32 == 0) tmp[t / 32] = sum;
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  uint base = 0;
++  total = 0;
++  for (uint i = 0; i < NE / 32; ++i) {
++    if (i < t / 32) base += tmp[i];
++    total += tmp[i];
++  }
++  return base + pre;
++}
++
++// One threadgroup, a thread an expert: each expert's first sorted pick, and tiles {expert, first, picks}, unused 0.
++struct m5p_plan_args { uint pairs, max_tiles; };
++[[kernel]] void m5p_sort_plan(const device uint* ids [[buffer(0)]], device uint* starts [[buffer(1)]],
++                              device uint4* tiles [[buffer(2)]], constant m5p_plan_args& a [[buffer(3)]],
++                              uint t [[thread_index_in_threadgroup]]) {
++  threadgroup atomic_uint count[NE];
++  threadgroup uint tmp[NE / 32];
++  atomic_store_explicit(&count[t], 0u, memory_order_relaxed);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  for (uint p = t; p < a.pairs; p += NE) atomic_fetch_add_explicit(&count[ids[p]], 1u, memory_order_relaxed);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  const uint c = atomic_load_explicit(&count[t], memory_order_relaxed);
++  uint total, tiles_total;
++  const uint start = m5p_scan512(c, tmp, t, total);
++  const uint first = m5p_scan512((c + XT - 1) / XT, tmp, t, tiles_total);
++  starts[t] = start;
++  for (uint j = 0; j * XT < c; ++j) tiles[first + j] = uint4(t, start + j * XT, min(XT, c - j * XT), 0u);
++  for (uint i = tiles_total + t; i < a.max_tiles; i += NE) tiles[i] = uint4(0u);
++}
++
++// A threadgroup an expert: sorted[starts[e] + rank] = each pair p picking e, in ascending p.
++[[kernel]] void m5p_sort_place(const device uint* ids [[buffer(0)]], const device uint* starts [[buffer(1)]],
++                               device uint* sorted [[buffer(2)]], constant m5p_plan_args& a [[buffer(3)]],
++                               uint e [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
++  threadgroup uint tmp[NE / 32];
++  uint at = starts[e];
++  for (uint base = 0; base < a.pairs; base += NE) {
++    const uint p = base + t;
++    const bool hit = p < a.pairs && ids[p] == e;
++    uint total;
++    const uint rank = m5p_scan512(hit ? 1u : 0u, tmp, t, total);
++    if (hit) sorted[at + rank] = p;
++    at += total;
++  }
++}
++
++// xg[i] = r[sorted[i] / TOPK]: each sorted pick's latent row, bf16 [pairs, LAT].
++[[kernel]] void m5p_gather(const device bfloat* r [[buffer(0)]], const device uint* sorted [[buffer(1)]],
++                           device bfloat* xg [[buffer(2)]], uint2 at [[thread_position_in_grid]]) {
++  xg[ulong(at.y) * LAT + at.x] = r[ulong(sorted[at.y] / TOPK) * LAT + at.x];
++}
++
++// One expert's tensors by GPU address, as moe.metal's m5_expert: codes [n, k/2] and E8M0 scales [n, k/32].
++struct m5p_expert {
++  const device uchar* w1;
++  const device uchar* w1s;
++  const device uchar* w2;
++  const device uchar* w2s;
++};
++
++// Two E2M1 codes of a byte, low nibble first, as half bits: the value times 2^-14.
++inline float2 m5p_fp4_pair(uint b) {
++  const uint mags = ((b & 0x77u) * 0x00200200u) & 0x0E000E00u;
++  const uint signs = ((b & 0x88u) * 0x01001000u) & 0x80008000u;
++  return float2(as_type<half2>(mags | signs));
++}
++
++// W [n, K] MXFP4 rows n0..+128, columns k0..+XK, into sb [128, XK] as exact bf16; a thread 2 code bytes a step.
++inline void m5p_dequant(const device uchar* codes, const device uchar* scales, uint K, uint n0, uint k0,
++                        threadgroup bfloat* sb, uint t) {
++  for (uint i = 0; i < 128 * XK / 4 / 128; ++i) {
++    const uint u = i * 128 + t;
++    const uint r = u / (XK / 4), c = (u % (XK / 4)) * 4;
++    const ulong at = ulong(n0 + r) * (K / 2) + (k0 + c) / 2;
++    const uint w = *(const device ushort*)(codes + at);
++    const float scale = 16384.0f * as_type<float>(uint(scales[ulong(n0 + r) * (K / 32) + (k0 + c) / 32]) << 23);
++    const float2 lo = m5p_fp4_pair(w & 0xFFu) * scale, hi = m5p_fp4_pair(w >> 8) * scale;
++    *(threadgroup bfloat4*)(sb + r * XK + c) = bfloat4(bfloat(lo.x), bfloat(lo.y), bfloat(hi.x), bfloat(hi.y));
++  }
++}
++
++// out tile [picks, 128] of a tile's sorted rows of a [*, K] against expert rows n0..n0 + 128 of W [N, K] (MXFP4).
++inline auto m5p_expert_tile(const device bfloat* a, uint K, const device uchar* codes, const device uchar* scales,
++                            uint n0, uint picks, threadgroup bfloat* sb, uint t) {
++  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA(const_cast<device bfloat*>(a), dextents<int32_t, 2>(int(K), int(XT)));
++  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tB(sb, dextents<int32_t, 2>(int(XK), 128));
++  constexpr auto desc = matmul2d_descriptor(int(XT), 128, int(XK), false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
++  matmul2d<desc, execution_simdgroups<4>> op;
++  auto s0 = tA.slice<XK, XT>(0, 0);
++  auto acc = op.template get_destination_cooperative_tensor<decltype(s0), decltype(tB), float>();
++  for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
++  for (uint k0 = 0; k0 < K; k0 += XK) {
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    m5p_dequant(codes, scales, K, n0, k0, sb, t);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    auto sA = tA.slice<XK, XT>(int(k0), 0);
++    op.run(sA, tB, acc);
++  }
++  (void)picks;
++  return acc;
++}
++
++// E5 up, a tile by 128 units: act[i] = bf16(relu(c tanh(h / c))^2), h = xg[i] . W1_e[n]; xg, act padded XT rows.
++[[kernel, max_total_threads_per_threadgroup(128)]] void m5p_xm_up(
++    const device bfloat* xg [[buffer(0)]], const device uint4* tiles [[buffer(1)]],
++    const device m5p_expert* table [[buffer(2)]], device bfloat* act [[buffer(3)]], constant m5p_moe_args& p [[buffer(4)]],
++    uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
++  threadgroup bfloat sb[128 * XK];
++  const uint4 tl = tiles[tg.y];
++  if (tl.z == 0) return;
++  const m5p_expert x = table[tl.x];
++  const uint n0 = tg.x * 128;
++  auto acc = m5p_expert_tile(xg + ulong(tl.y) * LAT, LAT, x.w1, x.w1s, n0, tl.z, sb, t);
++  for (ushort i = 0; i < acc.get_capacity(); ++i) {
++    if (!acc.is_valid_element(i)) continue;
++    const auto at = acc.get_multidimensional_index(i);
++    if (uint(at[1]) >= tl.z) continue;
++    const float a = max(p.f * metal::precise::tanh(acc[i] / p.f), 0.0f);
++    act[ulong(tl.y + uint(at[1])) * HID + n0 + uint(at[0])] = bfloat(a * a);
++  }
++}
++
++// E5 down for one tile and 128 latent columns: y[pair] = act[sorted i] . W2_e[n] in fp32, pair = sorted[i].
++[[kernel, max_total_threads_per_threadgroup(128)]] void m5p_xm_down(
++    const device bfloat* act [[buffer(0)]], const device uint4* tiles [[buffer(1)]],
++    const device m5p_expert* table [[buffer(2)]], const device uint* sorted [[buffer(3)]], device float* y [[buffer(4)]],
++    uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
++  threadgroup bfloat sb[128 * XK];
++  const uint4 tl = tiles[tg.y];
++  if (tl.z == 0) return;
++  const m5p_expert x = table[tl.x];
++  const uint n0 = tg.x * 128;
++  auto acc = m5p_expert_tile(act + ulong(tl.y) * HID, HID, x.w2, x.w2s, n0, tl.z, sb, t);
++  for (ushort i = 0; i < acc.get_capacity(); ++i) {
++    if (!acc.is_valid_element(i)) continue;
++    const auto at = acc.get_multidimensional_index(i);
++    if (uint(at[1]) >= tl.z) continue;
++    y[ulong(sorted[tl.y + uint(at[1])]) * LAT + n0 + uint(at[0])] = acc[i];
++  }
++}
++
++// E6: out[row, c] = bf16(sum over slots, in slot order, of weights[row, slot] * y[row * TOPK + slot, c]).
++[[kernel]] void m5p_combine(const device float* y [[buffer(0)]], const device float* weights [[buffer(1)]],
++                            device bfloat* out [[buffer(2)]], uint2 at [[thread_position_in_grid]]) {
++  const uint c = at.x;
++  const ulong row = at.y;
++  float acc = 0.0f;
++  for (uint k = 0; k < TOPK; k++) acc = fma(weights[row * TOPK + k], y[(row * TOPK + k) * LAT + c], acc);
++  out[row * LAT + c] = bfloat(acc);
++}
+diff --git a/zig/kernels/metal/mistral5/prompt_attn.metal b/zig/kernels/metal/mistral5/prompt_attn.metal
+new file mode 100644
+index 000000000..34c19efbe
+--- /dev/null
++++ b/zig/kernels/metal/mistral5/prompt_attn.metal
+@@ -0,0 +1,213 @@
++// Mistral 5 prompt chunks: indexer scores and sparse attention on the tensor units (after prompt.metal).
++
++// ---- Indexer scores (MODEL_SPEC 5, I6) for a block of rows on the tensor units ----
++
++// Indexer heads and width; the weight scale 128^-0.5 * 4^-0.5 (I5 without the FP8 q scale), as mqa.metal.
++constant constexpr uint IH = 4;
++constant constexpr uint ID = 128;
++constant constexpr float IDX_SCALE = 0.044194173824159216f;
++// Rows and keys a score tile covers: IH * SR query rows of qi against SK keys.
++constant constexpr uint SR = 16;
++constant constexpr uint SK = 64;
++
++struct m5p_score_args { uint pos, rows, w_ld; };
++
++// scores[r, s] = sum_h w[r, h] scale relu(qi[r, h] . ki[s]), s <= pos + r; tiles past the causal edge skipped.
++[[kernel, max_total_threads_per_threadgroup(128)]] void m5p_ix_scores(
++    const device bfloat* qi [[buffer(0)]], const device bfloat* w [[buffer(1)]], const device bfloat* kic [[buffer(2)]],
++    device float* scores [[buffer(3)]], constant m5p_score_args& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
++    uint t [[thread_index_in_threadgroup]]) {
++  threadgroup float dots[IH * SR * SK];
++  const uint n = a.pos + a.rows;
++  const uint r0 = tg.y * SR, s0 = tg.x * SK;
++  if (r0 >= a.rows || s0 >= n || s0 > a.pos + r0 + SR - 1) return;
++  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA(const_cast<device bfloat*>(qi), dextents<int32_t, 2>(int(ID), int(a.rows * IH)));
++  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tB(const_cast<device bfloat*>(kic), dextents<int32_t, 2>(int(ID), int(n)));
++  constexpr auto desc = matmul2d_descriptor(int(IH * SR), int(SK), int(ID), false, true, false, matmul2d_descriptor::mode::multiply);
++  matmul2d<desc, execution_simdgroups<4>> op;
++  auto sA = tA.slice<ID, IH * SR>(0, int(r0 * IH));
++  auto sB = tB.slice<ID, SK>(0, int(s0));
++  auto acc = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
++  op.run(sA, sB, acc);
++  for (ushort i = 0; i < acc.get_capacity(); ++i) {
++    if (!acc.is_valid_element(i)) continue;
++    const auto at = acc.get_multidimensional_index(i);
++    dots[uint(at[1]) * SK + uint(at[0])] = max(acc[i], 0.0f);
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  for (uint e = t; e < SR * SK; e += 128) {
++    const uint r = r0 + e / SK, s = s0 + e % SK;
++    if (r >= a.rows || s > a.pos + r) continue;
++    const device bfloat* wr = w + ulong(r) * a.w_ld;
++    float score = 0.0f;
++    for (uint h = 0; h < IH; ++h) score += float(wr[h]) * IDX_SCALE * dots[((e / SK) * IH + h) * SK + e % SK];
++    scores[ulong(r) * n + s] = score;
++  }
++}
++
++// ---- Sparse attention (MODEL_SPEC 5, A4) for a chunk's rows on the tensor units ----
++
++// Query heads over the one KV head, its width; keys a step; the attention scale 256^-0.5.
++constant constexpr uint AH = 16;
++constant constexpr uint AD = 256;
++constant constexpr uint BK = 32;
++constant constexpr float ATTN_SCALE = 0.0625f;
++
++// A lane's place in a 16x16 by 16x32 simdgroup product: column hx..hx + 3, row hy (and hy + 8).
++inline short2 m5p_home(ushort l) {
++  return short2(short((l & 8) + ((l & 1) << 2)), short(((l & 16) >> 2) | ((l >> 1) & 3)));
++}
++
++struct m5p_attend_args { uint q_ld; };
++
++// o[row, h] = softmax(q_h . K[idx] / 16) V[idx], online softmax; a threadgroup a row, simdgroup sg dims 64 sg..+64.
++[[kernel, max_total_threads_per_threadgroup(128)]] void m5p_attend(
++    const device bfloat* q [[buffer(0)]], const device bfloat* kc [[buffer(1)]], const device bfloat* vc [[buffer(2)]],
++    const device uint* idx [[buffer(3)]], const device uint* count [[buffer(4)]], device bfloat* o [[buffer(5)]],
++    constant m5p_attend_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  constexpr uint LD_P = 36;
++  const uint row = tg.y;
++  const uint d0 = sg * 64;
++  const short2 hm = m5p_home(ushort(lane));
++  const uint hy = uint(hm.y), hx = uint(hm.x);
++  const uint n = count[row];
++  const device uint* ids = idx + ulong(row) * 2048;
++
++  threadgroup float part[4 * AH * BK];
++  threadgroup half ps[AH * LD_P];
++  threadgroup float alpha[AH];
++  threadgroup float inv_l[AH];
++
++  // Heads hy and hy + 8, this simdgroup's 64 key dims, in 4 steps of 16.
++  const device bfloat* q0 = q + ulong(row) * a.q_ld + hy * AD + d0 + hx;
++  const device bfloat* q1 = q0 + 8 * AD;
++  bfloat4 qa[4], qb[4];
++  for (uint i = 0; i < 4; ++i) {
++    qa[i] = *(const device bfloat4*)(q0 + i * 16);
++    qb[i] = *(const device bfloat4*)(q1 + i * 16);
++  }
++  constexpr auto shape_qk = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
++  constexpr auto shape_pv = matmul2d_descriptor(16, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
++  matmul2d<shape_qk, execution_simdgroup> op_qk;
++  matmul2d<shape_pv, execution_simdgroup> op_pv;
++  auto lq = op_qk.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
++  auto rk = op_qk.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
++  auto lp = op_pv.template get_left_input_cooperative_tensor<half, half, float>();
++  auto rv = op_pv.template get_right_input_cooperative_tensor<half, half, float>();
++  auto o0 = op_pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(lp)>, metal::remove_addrspace_t<decltype(rv)>, float>();
++  auto o1 = op_pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(lp)>, metal::remove_addrspace_t<decltype(rv)>, float>();
++  for (short e = 0; e < 16; ++e) {
++    o0[e] = 0.0f;
++    o1[e] = 0.0f;
++  }
++  // Softmax state of heads 4 sg..4 sg + 3, one per step of the loop below, kept by every lane.
++  float m_h[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
++  float l_h[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++  const bfloat4 zb = bfloat4(bfloat(0.0f));
++  const half4 zh = half4(0.0h);
++
++  for (uint k0 = 0; k0 < n; k0 += BK) {
++    bool ok[4];
++    ulong off[4];
++    for (uint i = 0; i < 4; ++i) {
++      const uint j = k0 + hy + 8 * i;
++      ok[i] = j < n;
++      off[i] = ok[i] ? ulong(ids[j]) * AD + d0 + hx : 0ul;
++    }
++    // 1. Partial scores over this simdgroup's dims: S[h, key] for 16 heads by 32 keys.
++    auto s = op_qk.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(lq)>, metal::remove_addrspace_t<decltype(rk)>, float>();
++    for (short e = 0; e < 16; ++e) s[e] = 0.0f;
++    for (uint i = 0; i < 4; ++i) {
++      for (short e = 0; e < 4; ++e) {
++        lq[e] = qa[i][e];
++        lq[4 + e] = qb[i][e];
++      }
++      for (uint c = 0; c < 4; ++c) {
++        const bfloat4 kv = ok[c] ? *(const device bfloat4*)(kc + off[c] + i * 16) : zb;
++        for (short e = 0; e < 4; ++e) rk[4 * c + e] = kv[e];
++      }
++      op_qk.run(lq, rk, s);
++    }
++    threadgroup float* sp = part + sg * AH * BK;
++    for (short e = 0; e < 4; ++e) {
++      sp[hy * BK + hx + e] = s[e];
++      sp[(hy + 8) * BK + hx + e] = s[4 + e];
++      sp[hy * BK + 16 + hx + e] = s[8 + e];
++      sp[(hy + 8) * BK + 16 + hx + e] = s[12 + e];
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    // 2. Online softmax: simdgroup sg owns heads 4 sg..+3, a lane a key.
++    const bool live = k0 + lane < n;
++    for (uint i = 0; i < 4; ++i) {
++      const uint h = 4 * sg + i;
++      const uint at = h * BK + lane;
++      const float x = part[at] + part[AH * BK + at] + part[2 * AH * BK + at] + part[3 * AH * BK + at];
++      const float sc = live ? x * ATTN_SCALE : -INFINITY;
++      const float mn = max(m_h[i], simd_max(sc));
++      const float al = m_h[i] == -INFINITY ? 0.0f : metal::precise::exp(m_h[i] - mn);
++      const float w = live ? metal::precise::exp(sc - mn) : 0.0f;
++      l_h[i] = l_h[i] * al + simd_sum(w);
++      m_h[i] = mn;
++      ps[h * LD_P + lane] = half(w);
++      if (lane == 0) alpha[h] = al;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    // 3. Rescale O, then O += P V over this simdgroup's 64 output dims.
++    const float sa = alpha[hy], sb = alpha[hy + 8];
++    for (short e = 0; e < 4; ++e) {
++      o0[e] *= sa;
++      o0[8 + e] *= sa;
++      o1[e] *= sa;
++      o1[8 + e] *= sa;
++      o0[4 + e] *= sb;
++      o0[12 + e] *= sb;
++      o1[4 + e] *= sb;
++      o1[12 + e] *= sb;
++    }
++    for (uint pk = 0; pk < BK; pk += 16) {
++      const uint c0 = pk / 8;
++      const half4 pa = *(const threadgroup half4*)(ps + hy * LD_P + pk + hx);
++      const half4 pb = *(const threadgroup half4*)(ps + (hy + 8) * LD_P + pk + hx);
++      for (short e = 0; e < 4; ++e) {
++        lp[e] = pa[e];
++        lp[4 + e] = pb[e];
++      }
++      for (uint half_d = 0; half_d < 2; ++half_d) {
++        const uint dc = half_d * 32;
++        const device bfloat* va = vc + off[c0] + dc;
++        const device bfloat* vb = vc + off[c0 + 1] + dc;
++        const half4 a0 = ok[c0] ? half4(*(const device bfloat4*)va) : zh;
++        const half4 a1 = ok[c0 + 1] ? half4(*(const device bfloat4*)vb) : zh;
++        const half4 b0 = ok[c0] ? half4(*(const device bfloat4*)(va + 16)) : zh;
++        const half4 b1 = ok[c0 + 1] ? half4(*(const device bfloat4*)(vb + 16)) : zh;
++        for (short e = 0; e < 4; ++e) {
++          rv[e] = a0[e];
++          rv[4 + e] = a1[e];
++          rv[8 + e] = b0[e];
++          rv[12 + e] = b1[e];
++        }
++        if (half_d == 0) op_pv.run(lp, rv, o0);
++        else op_pv.run(lp, rv, o1);
++      }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++  if (lane == 0) {
++    for (uint i = 0; i < 4; ++i) inv_l[4 * sg + i] = l_h[i] == 0.0f ? 0.0f : 1.0f / l_h[i];
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  const float ia = inv_l[hy], ib = inv_l[hy + 8];
++  device bfloat* ya = o + (ulong(row) * AH + hy) * AD + d0 + hx;
++  device bfloat* yb = ya + 8 * AD;
++  for (short e = 0; e < 4; ++e) {
++    ya[e] = bfloat(o0[e] * ia);
++    ya[16 + e] = bfloat(o0[8 + e] * ia);
++    ya[32 + e] = bfloat(o1[e] * ia);
++    ya[48 + e] = bfloat(o1[8 + e] * ia);
++    yb[e] = bfloat(o0[4 + e] * ib);
++    yb[16 + e] = bfloat(o0[12 + e] * ib);
++    yb[32 + e] = bfloat(o1[4 + e] * ib);
++    yb[48 + e] = bfloat(o1[12 + e] * ib);
++  }
++}
+diff --git a/zig/kernels/metal/mistral5/prompt_gdp.metal b/zig/kernels/metal/mistral5/prompt_gdp.metal
+new file mode 100644
+index 000000000..0c5781401
+--- /dev/null
++++ b/zig/kernels/metal/mistral5/prompt_gdp.metal
+@@ -0,0 +1,114 @@
++// Mistral 5 prompt chunks: the GDP recurrence over a chunk (after prompt.metal).
++
++// ---- GDP recurrence (MODEL_SPEC 4, G7) over a chunk, the next row's inputs fetched while a row computes ----
++
++// Heads, key and value widths, Householder steps; the conv's q, k, v channel offsets and width, as gdp.metal.
++constant constexpr uint GH = 24;
++constant constexpr uint GDK = 128;
++constant constexpr uint GDV = 64;
++constant constexpr uint GNH = 3;
++constant constexpr uint GQW = GH * GDK;
++constant constexpr uint GKW = GH * GNH * GDK;
++constant constexpr uint GC = GQW + GKW + GH * GNH * GDV;
++// Value rows a recurrence threadgroup owns; 4 lanes share a value row, 32 key columns each.
++constant constexpr uint GVT = 32;
++
++// kq [rows, GH, 4, GDK] f32: each row's 3 keys, then its query times 128^-0.5, at unit length, as m5_gdp_recur.
++[[kernel]] void m5p_gdp_norm(const device bfloat* qkv [[buffer(0)]], device float* kq [[buffer(1)]],
++                             uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
++                             uint lane [[thread_index_in_simdgroup]]) {
++  const uint r = tg.x, head = tg.y;
++  const device bfloat* row = qkv + ulong(r) * GC;
++  const device bfloat* src = sg < GNH ? row + GQW + (head * GNH + sg) * GDK : row + head * GDK;
++  float x[4], ss = 0.0f;
++  for (uint i = 0; i < 4; i++) {
++    x[i] = float(src[lane + 32 * i]);
++    ss += x[i] * x[i];
++  }
++  const float n = metal::precise::sqrt(simd_sum(ss) + 1e-6f);
++  const float q_scale = 1.0f / metal::precise::sqrt(float(GDK));
++  device float* dst = kq + ((ulong(r) * GH + head) * 4 + sg) * GDK;
++  for (uint i = 0; i < 4; i++) dst[lane + 32 * i] = sg < GNH ? x[i] / n : (x[i] / n) * q_scale;
++}
++
++// Lanes a value row takes (a power of two up to 32), and the key columns each lane holds.
++constant constexpr uint GLP = 8;
++constant constexpr uint GCW = GDK / GLP;
++constant constexpr uint GTT = GVT * GLP;
++
++// sum of a[c] * b[c] over a lane's columns in 4 interleaved chains, so the multiply-adds overlap.
++inline float m5p_dot(thread const float (&a)[GCW], thread const float (&b)[GCW]) {
++  float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++  for (uint c = 0; c < GCW; c += 4)
++    for (uint i = 0; i < 4; i++) p[i] = fma(a[c + i], b[c + i], p[i]);
++  return (p[0] + p[1]) + (p[2] + p[3]);
++}
++
++// The sum over a value row's GLP lanes, every one of them getting it.
++inline float m5p_row_sum(float x) {
++  for (uint m = 1; m < GLP; m <<= 1) x += simd_shuffle_xor(x, m);
++  return x;
++}
++
++// A lane's GCW columns of vector v (of 4 staged GDK vectors) out of threadgroup memory.
++inline void m5p_cols(const threadgroup float4* vecs, uint v, uint part, thread float (&out)[GCW]) {
++  const threadgroup float4* src = vecs + (v * GDK + part * GCW) / 4;
++  for (uint c = 0; c < GCW / 4; c++) {
++    const float4 x = src[c];
++    out[4 * c] = x.x, out[4 * c + 1] = x.y, out[4 * c + 2] = x.z, out[4 * c + 3] = x.w;
++  }
++}
++
++// G7 over a chunk: threadgroup (x, head) runs value rows GVT x..+GVT, GLP lanes a row; inputs staged a row ahead.
++[[kernel, max_total_threads_per_threadgroup(GTT)]] void m5p_gdp_recur(
++    const device bfloat* qkv [[buffer(0)]], const device float* kq [[buffer(1)]], const device float* g [[buffer(2)]],
++    const device float* b [[buffer(3)]], device float* state [[buffer(4)]], device bfloat* o [[buffer(5)]],
++    constant uint& rows [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
++  threadgroup float4 vecs[2][GDK];
++  threadgroup float vals[2][GNH * GVT];
++  threadgroup float gb[2][1 + GNH];
++  const uint head = tg.y, vr = tg.x * GVT + t / GLP, part = t % GLP;
++  device float* s = state + (ulong(head) * GDV + vr) * GDK + part * GCW;
++  float st[GCW];
++  for (uint c = 0; c < GCW; c++) st[c] = s[c];
++  // Threads stage a row's keys and query (float4s), values, decay and betas; fetched two rows ahead into registers.
++  struct Fetched { float4 kq; float v; float gb; };
++  auto fetch = [&](uint r) {
++    Fetched x = {float4(0.0f), 0.0f, 0.0f};
++    if (r >= rows) return x;
++    if (t < GDK) x.kq = ((const device float4*)(kq + (ulong(r) * GH + head) * 4 * GDK))[t];
++    if (t < GNH * GVT) x.v = float(qkv[ulong(r) * GC + GQW + GKW + (head * GNH + t / GVT) * GDV + tg.x * GVT + t % GVT]);
++    if (t == 0) x.gb = g[r * GH + head];
++    else if (t <= GNH) x.gb = b[r * GH * GNH + head * GNH + t - 1];
++    return x;
++  };
++  auto stage = [&](thread const Fetched& x, uint at) {
++    if (t < GDK) vecs[at][t] = x.kq;
++    if (t < GNH * GVT) vals[at][t] = x.v;
++    if (t <= GNH) gb[at][t] = x.gb;
++  };
++  stage(fetch(0), 0);
++  Fetched ahead = fetch(1);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  for (uint r = 0; r < rows; r++) {
++    const uint at = r & 1;
++    const Fetched later = fetch(r + 2);
++    const float decay = metal::precise::exp(gb[at][0]);
++    for (uint c = 0; c < GCW; c++) st[c] *= decay;
++    for (uint j = 0; j < GNH; j++) {
++      float k[GCW];
++      m5p_cols(vecs[at], j, part, k);
++      const float dot = m5p_row_sum(m5p_dot(st, k));
++      const float delta = gb[at][1 + j] * (vals[at][j * GVT + t / GLP] - dot);
++      for (uint c = 0; c < GCW; c++) st[c] += delta * k[c];
++    }
++    float q[GCW];
++    m5p_cols(vecs[at], GNH, part, q);
++    const float dot = m5p_row_sum(m5p_dot(st, q));
++    if (part == 0) o[ulong(r) * GH * GDV + head * GDV + vr] = bfloat(dot);
++    if (r + 1 < rows) stage(ahead, at ^ 1);
++    ahead = later;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++  for (uint c = 0; c < GCW; c++) s[c] = st[c];
++}
+diff --git a/zig/kernels/metal/mistral5/prompt_tfq.metal b/zig/kernels/metal/mistral5/prompt_tfq.metal
+new file mode 100644
+index 000000000..ee0de7eb2
+--- /dev/null
++++ b/zig/kernels/metal/mistral5/prompt_tfq.metal
+@@ -0,0 +1,57 @@
++// Mistral 5 prompt chunks on a TFQ pack's TFP6 experts: the batched A8 up with the clamped squared ReLU.
++
++// tfq6_moe_up_relu2_batched_a8 with act = relu(c tanh(h / c))^2, c = P.eps (MODEL_SPEC 8, E5).
++kernel void m5p_moe_up_clamp_batched_a8(
++    const device uint* W               [[buffer(0)]],
++    const device half* scales          [[buffer(1)]],
++    const device half* su_sv           [[buffer(2)]],
++    const device uchar* rb_rates       [[buffer(3)]],
++    const device ulong* rb_woffs       [[buffer(4)]],
++    const device Tfq6ExpertDesc* descs [[buffer(5)]],
++    const device bfloat* X             [[buffer(6)]],
++    const device Tfq6MoeTile* tiles    [[buffer(7)]],
++    const device uint* bucket_slots    [[buffer(8)]],
++    device bfloat* ACT_OUT             [[buffer(9)]],
++    constant Tfq6MoeParams& P          [[buffer(10)]],
++    uint2 gid                          [[threadgroup_position_in_grid]],
++    ushort tid                         [[thread_index_in_threadgroup]],
++    ushort sg                          [[simdgroup_index_in_threadgroup]],
++    ushort lane                        [[thread_index_in_simdgroup]]
++) {
++    uint rb = gid.y;
++    uint r0 = rb * 128u;
++    if (r0 >= P.n) return;
++    Tfq6MoeTile tl = tiles[gid.x];
++    if (tl.nb == 0u) return;
++
++    Tfq6ExpertDesc desc = descs[tl.expert];
++    uint n_bc = P.k >> 7;
++    uint r2 = 6u;
++    const device uint* W_rb = tfq6_resolve_expert_rb(W, rb_rates, rb_woffs, desc, rb, n_bc, r2);
++    const device half* sc_row = scales + ulong(desc.sc_off) + ulong(rb) * n_bc;
++    bool has_su = ((desc.flags & TFQ6_FLAG_HAS_SU) != 0u) && (desc.su_off != TFQ6_NO_VEC);
++    bool has_sv = ((desc.flags & TFQ6_FLAG_HAS_SV) != 0u) && (desc.sv_off != TFQ6_NO_VEC);
++    const device half* su_ptr = has_su ? (su_sv + desc.su_off) : su_sv;
++    const device half* sv_ptr = has_sv ? (su_sv + desc.sv_off) : su_sv;
++
++    threadgroup Tfq6MoeA8Tg16 tg;
++    threadgroup int8_t sm_a[TFQ6_MOE_TILE_BM * 128u];
++    threadgroup float  sm_xsc[TFQ6_MOE_TILE_BM];
++    threadgroup uint   sm_slots[TFQ6_MOE_TILE_BM];
++    if (uint(tid) < tl.nb) sm_slots[tid] = bucket_slots[tl.off + uint(tid)];
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    tfq6_moe_a8_proj_pass(W_rb, sc_row, su_ptr, has_su, r2, X, true, sm_slots, tg, sm_a, sm_xsc, tg.out_gu[0], P, tl.nb, sg, lane);
++
++    const float c = P.eps;
++    for (uint rl = uint(sg); rl < tl.nb; rl += 8u) {
++        const threadgroup float* ys = tg.out_gu[0] + rl * 128u;
++        float4 v = float4(ys[lane], ys[lane + 32u], ys[lane + 64u], ys[lane + 96u]);
++        tfq6_fwht128_simd4(v, lane);
++        if (has_sv) {
++            v *= float4(float(sv_ptr[r0 + lane]), float(sv_ptr[r0 + lane + 32u]), float(sv_ptr[r0 + lane + 64u]), float(sv_ptr[r0 + lane + 96u]));
++        }
++        float4 a = max(c * metal::precise::tanh(v / c), float4(0.0f));
++        tfq6_store4_padded(ACT_OUT + ulong(sm_slots[rl]) * P.orig_n, r0, P.orig_n, lane, a * a, 0u);
++    }
++}
+diff --git a/zig/kernels/metal/sources.zig b/zig/kernels/metal/sources.zig
+index 1b368cf68..4c223fab5 100644
+--- a/zig/kernels/metal/sources.zig
++++ b/zig/kernels/metal/sources.zig
+@@ -69,11 +69,15 @@ pub const nemotron_prompt_masked = @import("nemotron/prompt_masked.zig");
+ pub const mistral5_gdp = @embedFile("mistral5/gdp.metal");
+ pub const mistral5_mqa = @embedFile("mistral5/mqa.metal");
+ pub const mistral5_moe = @embedFile("mistral5/moe.metal");
++/// Mistral 5 prompt chunks on the tensor units (families/mistral5/metal_prompt_kernels.zig).
++pub const mistral5_prompt = @embedFile("mistral5/prompt.metal") ++ @embedFile("mistral5/prompt_attn.metal") ++ @embedFile("mistral5/prompt_gdp.metal");
+ pub const mistral5_glue = @embedFile("core/bf16_matvec.metal") ++ @embedFile("mistral5/glue.metal");
+ /// Mistral 5's vision glue; its tower reuses mistral_contrastive's ops, GEMM and attention sources.
+ pub const mistral5_vision = @embedFile("mistral5/vision.metal");
+ /// Mistral 5's TFQ pack: the shared TFP6 kernels (tfq6/), then its own dense matvec and routed experts over them.
+ pub const mistral5_tfq = tfq6 ++ @embedFile("mistral5/tfq_mv.metal") ++ @embedFile("mistral5/tfq_moe.metal");
++/// Mistral 5 prompt chunks on a TFQ pack: the shared TFP6 prefill kernels and the clamped expert up.
++pub const mistral5_prompt_tfq = tfq6 ++ @embedFile("mistral5/prompt_tfq.metal");
+ 
+ /// TFQ v6 (TFP6) shared kernels: dense matvecs, MoE projections and their activation transforms.
+ pub const tfq6 = @embedFile("tfq6/tfq6.metal") ++ @embedFile("tfq6/tfq6_part1.metal") ++ @embedFile("tfq6/tfq6_part2.metal") ++
+diff --git a/zig/src/families/mistral5/metal.zig b/zig/src/families/mistral5/metal.zig
+index 705cfd215..e71e9330b 100644
+--- a/zig/src/families/mistral5/metal.zig
++++ b/zig/src/families/mistral5/metal.zig
+@@ -4,3 +4,4 @@ pub const model = @import("metal_model.zig");
+ pub const state = @import("metal_state.zig");
+ pub const forward = @import("metal_forward.zig");
+ pub const mtp = @import("metal_mtp.zig");
++pub const prompt = @import("metal_prompt.zig");
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+index 01b869c6c..c851a0f6a 100644
+--- a/zig/src/families/mistral5/metal_forward.zig
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -181,6 +181,8 @@ pub const Forward = struct {
+     framing: bool = false,
+     /// The stream's image rows, put in place of its [IMG] token rows after the embedding.
+     images: ?*const ImageRows = null,
++    /// Serial encoders, each dispatch after the last (the prompt path, metal_prompt.zig, encodes no barriers).
++    serial: bool = false,
+ 
+     pub fn init(m: *const model.Model, st: *State) !Forward {
+         var f: Forward = .{ .m = m, .st = st, .bufs = undefined };
+@@ -297,7 +299,7 @@ pub const Forward = struct {
+     pub fn begin(f: *Forward) void {
+         f.cb = f.m.queue.commandBuffer();
+         f.st.encodeRestore(f.cb);
+-        f.enc = f.cb.compute(.concurrent);
++        f.enc = f.cb.compute(if (f.serial) .serial else .concurrent);
+         moe.useWeights(f.enc, f.m.shards);
+     }
+ 
+diff --git a/zig/src/families/mistral5/metal_lane.zig b/zig/src/families/mistral5/metal_lane.zig
+index c51e44485..e558a370c 100644
+--- a/zig/src/families/mistral5/metal_lane.zig
++++ b/zig/src/families/mistral5/metal_lane.zig
+@@ -4,6 +4,7 @@ const lanes = @import("lanes");
+ const model = @import("metal_model.zig");
+ const fwd = @import("metal_forward.zig");
+ const mtp = @import("metal_mtp.zig");
++const wide_prompt = @import("metal_prompt.zig");
+ const state = @import("metal_state.zig");
+ const vision = @import("metal_vision.zig");
+ const image_rows = @import("metal_vision_rows.zig");
+@@ -57,6 +58,8 @@ pub const Lanes = struct {
+     head_ms: f64 = 0,
+     /// The vision tower when served with --vision; a stream with images needs it.
+     tower: ?*vision.Tower = null,
++    /// Prompt chunks past 16 rows (TF_M5_PROMPT_CHUNK); one scratch the slots take in turn. Null: decode-sized calls.
++    wide: ?*Wide = null,
+ 
+     /// `streams` slots of `capacity` positions each; `drafts` loads the MTP head when the checkpoint has one.
+     pub fn init(gpa: std.mem.Allocator, m: *const model.Model, streams: u32, capacity: u32, drafts: bool) !*Lanes {
+@@ -82,11 +85,17 @@ pub const Lanes = struct {
+         l.values = try gpa.alloc(f64, m.config.vocab);
+         errdefer gpa.free(l.values);
+         l.ids = try gpa.alloc(u64, m.config.vocab);
++        errdefer gpa.free(l.ids);
+         for (l.ids, 0..) |*id, i| id.* = i;
++        const env = @import("sys").environment;
++        const chunk = try env.read(u32, "TF_M5_PROMPT_CHUNK", 0);
++        const mib = try env.read(usize, "TF_M5_PROMPT_SCORES_MIB", 256);
++        if (chunk > fwd.max_rows) l.wide = try Wide.init(gpa, m, chunk, capacity, mib << 20);
+         return l;
+     }
+ 
+     pub fn deinit(l: *Lanes) void {
++        if (l.wide) |w| w.deinit(l.gpa);
+         for (l.slots) |*s| s.deinit();
+         l.gpa.free(l.slots);
+         l.gpa.free(l.values);
+@@ -187,8 +196,22 @@ pub const Lanes = struct {
+         errdefer release(ptr, s);
+         if (s.isCancelled()) return error.Cancelled;
+         const ids = s.prompt();
++        const left = ids.len - slot.at;
++        // a prompt chunk when more than 16 rows go in this call; its last row's results sit in row 0
++        const w = l.wide;
++        const wide_n = if (w) |x| @min(left, if (max_rows == 0) x.p.chunk else @min(max_rows, x.p.chunk)) else 0;
++        if (wide_n > fwd.max_rows) {
++            const n = wide_n;
++            const known = if (slot.at + n == ids.len) n - 1 else n;
++            const head: ?*mtp.Head = if (slot.head) |*h| h else null;
++            try w.?.p.step(&slot.f, ids[slot.at..][0..n], ids[slot.at + 1 ..][0..known], head, .last);
++            slot.at += n;
++            slot.rows = 1;
++            s.fill_at.store(@intCast(slot.at), .monotonic);
++            return slot.at == ids.len;
++        }
+         const cap: usize = if (max_rows == 0) fwd.max_rows else @min(max_rows, fwd.max_rows);
+-        const n = @min(cap, ids.len - slot.at);
++        const n = @min(cap, left);
+         _ = try slot.f.step(ids[slot.at..][0..n]);
+         if (slot.head) |*h| {
+             const known = if (slot.at + n == ids.len) n - 1 else n;
+@@ -374,6 +397,31 @@ pub const Lanes = struct {
+     }
+ };
+ 
++/// The prompt kernels and one chunk scratch, shared by the slots (prompts run one at a time on the engine thread).
++const Wide = struct {
++    k: wide_prompt.Kernels,
++    p: wide_prompt.Prompt,
++
++    /// Null when the GPU has no tensor units: prompts then stay on decode-sized calls.
++    fn init(gpa: std.mem.Allocator, m: *const model.Model, chunk: u32, capacity: u32, score_bytes: usize) !?*Wide {
++        const w = try gpa.create(Wide);
++        errdefer gpa.destroy(w);
++        w.k = try wide_prompt.Kernels.load(m) orelse {
++            gpa.destroy(w);
++            return null;
++        };
++        errdefer w.k.deinit();
++        w.p = try wide_prompt.Prompt.init(m, &w.k, chunk, capacity, score_bytes);
++        return w;
++    }
++
++    fn deinit(w: *Wide, gpa: std.mem.Allocator) void {
++        w.p.deinit();
++        w.k.deinit();
++        gpa.destroy(w);
++    }
++};
++
+ /// The keyed sampler drawing a stream's drafts: draft j at the position its window row is drawn at.
+ const Keyed = struct {
+     l: *Lanes,
+diff --git a/zig/src/families/mistral5/metal_mqa.zig b/zig/src/families/mistral5/metal_mqa.zig
+index 112a41adb..f4baa051e 100644
+--- a/zig/src/families/mistral5/metal_mqa.zig
++++ b/zig/src/families/mistral5/metal_mqa.zig
+@@ -11,7 +11,7 @@ pub const idx_heads = 4;
+ pub const idx_dim = 128;
+ pub const topk = 2048;
+ pub const idx_eps: f32 = 1e-6;
+-/// Rows a call takes at most (decode sizes).
++/// Rows a decode call takes at most; prompt chunks (metal_prompt.zig) pass more.
+ pub const max_rows = 16;
+ 
+ const threads = 256;
+@@ -59,7 +59,7 @@ pub const Pipelines = struct {
+ };
+ 
+ fn checkRows(rows: u32) void {
+-    std.debug.assert(rows >= 1 and rows <= max_rows);
++    std.debug.assert(rows >= 1);
+ }
+ 
+ /// LayerNorm with weight and bias, eps 1e-6 (I1 at width 3072, I4 at 128).
+diff --git a/zig/src/families/mistral5/metal_prompt.zig b/zig/src/families/mistral5/metal_prompt.zig
+new file mode 100644
+index 000000000..5277e6f01
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_prompt.zig
+@@ -0,0 +1,487 @@
++//! Mistral 5 prompts on Metal: rows past the decode forward's 16 in chunks, by GEMMs and experts grouped by expert.
++const std = @import("std");
++const mtl = @import("metal");
++const weights = @import("weights.zig");
++const model = @import("metal_model.zig");
++const fwd = @import("metal_forward.zig");
++const mtp = @import("metal_mtp.zig");
++const gdp = @import("metal_gdp.zig");
++const mqa = @import("metal_mqa.zig");
++const glue = @import("metal_glue.zig");
++const state = @import("metal_state.zig");
++const pk = @import("metal_prompt_kernels.zig");
++const pt = @import("metal_prompt_tfq.zig");
++
++const Ref = model.Ref;
++const as = model.as;
++const D = glue.dim;
++
++// The GDP projection row (G1, G2) and the MQA rows, as metal_forward.zig lays them out.
++const gdp_k = gdp.q_width;
++const gdp_v = gdp_k + gdp.k_width;
++const gdp_gate = gdp.channels;
++const gdp_decay = gdp_gate + gdp.out_width;
++const gdp_beta = gdp_decay + gdp.heads;
++const gdp_ld = gdp_beta + gdp.betas;
++const mqa_q = mqa.heads * mqa.head_dim;
++const mqa_ld = mqa_q + 2 * mqa.head_dim;
++const kiw_ld = mqa.idx_dim + mqa.idx_heads;
++
++/// The prompt kernels, loaded once a model; null when the GPU has no tensor units.
++pub const Kernels = struct {
++    p: pk.Pipelines,
++    t: ?pt.Pipelines,
++
++    pub fn load(m: *const model.Model) !?Kernels {
++        var p = try pk.Pipelines.load(m.device) orelse return null;
++        errdefer p.deinit();
++        return .{ .p = p, .t = if (m.pack != null) try pt.Pipelines.load(m.device) else null };
++    }
++
++    pub fn deinit(k: *Kernels) void {
++        if (k.t) |*t| t.deinit();
++        k.p.deinit();
++    }
++};
++
++/// Chunk scratch, each buffer sized for `chunk` rows unless noted.
++pub const Buf = enum {
++    /// Token ids [rows] and the tokens after them [rows] u32; the wide residual S [rows, 3, dim] bf16.
++    ids,
++    next,
++    s,
++    /// Normed reads and updates [rows, dim] bf16, as the forward's buffers of the same names.
++    x,
++    xs,
++    xf,
++    head_y,
++    u,
++    u_shared,
++    /// GDP [rows, gdp_ld] projections, conv out, unit keys and query [rows, 24, 4, 128] f32, g and b f32, o, y.
++    proj,
++    conv,
++    kq,
++    g,
++    b,
++    o,
++    y,
++    /// MQA: q|k|v, indexer q_in, qi, ki|w, normed ki; scores [block, capacity] f32; picks [rows, 2048] and counts.
++    qkv,
++    q_in,
++    qi,
++    kiw,
++    ki,
++    scores,
++    idx,
++    count,
++    /// MoE: router logits f32, picks, latent r, routed sum and its norm; the sorted picks and expert scratch.
++    router,
++    pick_ids,
++    pick_w,
++    r,
++    routed,
++    rn,
++    starts,
++    tiles,
++    order,
++    xg,
++    act,
++    ey,
++    /// FFN hidden before and after the activation [rows, hidden].
++    h,
++    a,
++    /// TFP6 inputs as int8 [rows, widest input] and their 128-block scales f32.
++    xq,
++    xqs,
++    /// MTP head absorb: its normed [embedding; hidden] [rows, 2 dim] and x0 [rows, dim].
++    cat,
++    x0,
++};
++const buf_count = @typeInfo(Buf).@"enum".field_names.len;
++
++/// Bytes buffer `b` takes for `rows` chunk rows, `block` score rows over `capacity` keys, TFP6 inputs `xk` wide.
++fn bytes(b: Buf, rows: usize, block: usize, capacity: usize, hidden: usize, xk: usize) usize {
++    const pairs = rows * pk.topk;
++    const pad = pairs + pk.tile;
++    const tiles = @max(pk.maxTiles(@intCast(rows)), pt.maxTiles(@intCast(pairs), pk.experts));
++    return switch (b) {
++        .ids, .next, .count => rows * 4,
++        .s => rows * glue.streams * D * 2,
++        .x, .xs, .xf, .head_y, .u, .u_shared, .q_in, .x0 => rows * D * 2,
++        .proj => rows * gdp_ld * 2,
++        .conv => rows * gdp.channels * 2,
++        .kq => rows * gdp.heads * 4 * gdp.qk_dim * 4,
++        .g => rows * gdp.heads * 4,
++        .b => rows * gdp.betas * 4,
++        .o => rows * mqa_q * 2,
++        .y => rows * gdp.out_width * 2,
++        .qkv => rows * mqa_ld * 2,
++        .qi => rows * mqa.idx_heads * mqa.idx_dim * 2,
++        .kiw => rows * kiw_ld * 2,
++        .ki => rows * mqa.idx_dim * 2,
++        .scores => block * capacity * 4,
++        .idx => rows * mqa.topk * 4,
++        .router => rows * pk.experts * 4,
++        .pick_ids, .pick_w => pairs * 4,
++        .r, .routed, .rn => rows * pk.latent * 2,
++        .starts => pk.experts * 4,
++        .tiles => tiles * 16,
++        .order => pairs * 4,
++        .xg => pad * pk.latent * 2,
++        .act => pad * pk.hidden * 2,
++        .ey => pairs * pk.latent * 4,
++        .h, .a => rows * hidden * 2,
++        .xq => rows * xk,
++        .xqs => rows * (xk / 128) * 4,
++        .cat => rows * 2 * D * 2,
++    };
++}
++
++/// What a chunk's last row gives: its logits and greedy id in row 0 of the forward's `.logits` and `.out_ids`.
++pub const Logits = union(enum) { last, all: Ref };
++
++pub const Prompt = struct {
++    m: *const model.Model,
++    k: *const Kernels,
++    bufs: [buf_count]mtl.Buffer,
++    chunk: u32,
++    /// Rows the indexer scores a pass; the scores buffer holds `block` rows of `capacity` keys.
++    block: u32,
++    capacity: u32,
++    /// The slot's forward a call runs on (state, decode scratch, profile).
++    f: *fwd.Forward = undefined,
++    /// Every row's fp32 logits [chunk, vocab], made on the first `stepAll` (teacher-forced dumps only).
++    all: ?mtl.Buffer = null,
++
++    /// Scratch for chunks of `chunk` rows on streams of up to `capacity` positions; scores held to `score_bytes`.
++    pub fn init(m: *const model.Model, k: *const Kernels, chunk: u32, capacity: u32, score_bytes: usize) !Prompt {
++        const per_row = @as(usize, capacity) * 4;
++        const fit: u32 = @intCast(@min(chunk, @max(16, score_bytes / per_row)));
++        const block = @max(16, fit / 16 * 16);
++        const hidden = @max(m.config.hidden_dim, m.config.moe.hidden);
++        var xk: usize = 128;
++        if (m.pack) |pack| for (pack.dense.items) |d| {
++            xk = @max(xk, d.meta.c);
++        };
++        var p: Prompt = .{ .m = m, .k = k, .bufs = undefined, .chunk = chunk, .block = @min(block, chunk), .capacity = capacity };
++        var made: usize = 0;
++        errdefer for (p.bufs[0..made]) |x| x.deinit();
++        for (&p.bufs, 0..) |*x, i| {
++            const n = bytes(@fromBackingInt(@intCast(i)), chunk, p.block, capacity, hidden, xk);
++            x.* = try m.device.buffer(@max(n, 16), mtl.ResourceOptions.shared);
++            made += 1;
++        }
++        return p;
++    }
++
++    pub fn deinit(p: *Prompt) void {
++        if (p.all) |b| b.deinit();
++        for (p.bufs) |x| x.deinit();
++        p.* = undefined;
++    }
++
++    pub fn ref(p: *const Prompt, b: Buf) Ref {
++        return .{ .buf = p.bufs[@backingInt(b)] };
++    }
++
++    fn row(p: *const Prompt, b: Buf, r: u32, width: usize) Ref {
++        return .{ .buf = p.bufs[@backingInt(b)], .off = @as(usize, r) * width };
++    }
++
++    /// Runs `ids` (up to `chunk`) after `f`'s stream; the head absorbs rows with their `next` tokens; logits: Logits.
++    pub fn step(p: *Prompt, f: *fwd.Forward, ids: []const u32, next: []const u32, head: ?*mtp.Head, logits: Logits) !void {
++        const rows: u32 = @intCast(ids.len);
++        if (rows < 1 or rows > p.chunk) return error.Mistral5Rows;
++        if (@as(u64, f.st.pos) + rows > @min(f.st.capacity, p.capacity)) return error.Mistral5ContextFull;
++        if (next.len > rows) return error.Mistral5Rows;
++        p.f = f;
++        f.st.last = null;
++        f.serial = true;
++        defer f.serial = false;
++        @memcpy(p.bufs[@backingInt(Buf.ids)].slice(u32, rows), ids);
++        @memcpy(p.bufs[@backingInt(Buf.next)].slice(u32, rows)[0..next.len], next);
++        const m = p.m;
++        f.begin();
++        {
++            errdefer f.enc.end();
++            glue.encodeEmbed(&m.p.glue, f.enc, try m.ref(m.w.embed), p.ref(.ids), p.ref(.s), rows);
++            // image rows in place of their [IMG] rows, as Forward.step
++            if (f.images) |r| r.encodeStreams(f.enc, p.ref(.s), f.st.pos, rows);
++            _ = try f.stage("embed");
++            try p.encodeRange(rows, 0, p.m.w.sublayers.len);
++            try p.encodeHead(rows, logits);
++            _ = try f.stage("head");
++            if (head) |h| if (next.len > 0) {
++                try p.absorb(h, @intCast(next.len));
++                _ = try f.stage("mtp.absorb");
++            };
++        }
++        try fwd.Forward.finish(f.cb, f.enc);
++        f.st.pos += rows;
++        if (head) |h| h.pos += @intCast(next.len);
++    }
++
++    /// `step` without a head, every row's fp32 logits returned [rows, vocab]; valid until the next call.
++    pub fn stepAll(p: *Prompt, f: *fwd.Forward, ids: []const u32) ![]const f32 {
++        const vocab: usize = p.m.config.vocab;
++        if (p.all == null) p.all = try p.m.device.buffer(@as(usize, p.chunk) * vocab * 4, mtl.ResourceOptions.shared);
++        try p.step(f, ids, &.{}, null, .{ .all = .{ .buf = p.all.? } });
++        return p.all.?.slice(f32, ids.len * vocab);
++    }
++
++    /// H1 on every row into head_y; H2 on the last row into the forward's row 0, or on all rows into `all`.
++    fn encodeHead(p: *Prompt, rows: u32, logits: Logits) !void {
++        const m = p.m;
++        const f = p.f;
++        const g = &m.p.glue;
++        const readout = try m.ref(m.w.readout);
++        const norm = try m.ref(m.w.norm);
++        glue.encodeRead(g, f.enc, p.ref(.s), readout, norm, p.ref(.head_y), rows);
++        // the last row's y in the forward's head_y row 0, where the lane's first draft reads it
++        const last = p.row(.s, rows - 1, glue.streams * D * 2);
++        glue.encodeRead(g, f.enc, last, readout, norm, f.ref(.head_y), 1);
++        switch (logits) {
++            .last => try f.encodeLogits(f.enc, f.ref(.head_y), f.ref(.logits), f.ref(.out_ids), 1),
++            .all => |out| {
++                var r: u32 = 0;
++                while (r < rows) : (r += fwd.max_rows) {
++                    const n = @min(fwd.max_rows, rows - r);
++                    var lg = out;
++                    lg.off += @as(usize, r) * m.config.vocab * 4;
++                    var ids = p.ref(.count);
++                    ids.off += @as(usize, r) * 4;
++                    try f.encodeLogits(f.enc, p.row(.head_y, r, D * 2), lg, ids, n);
++                }
++            },
++        }
++    }
++
++    /// Sublayers [from, to) over the streams already in the chunk's S at `f`'s position, as Forward.part (tests).
++    pub fn part(p: *Prompt, f: *fwd.Forward, rows: u32, from: usize, to: usize) !void {
++        p.f = f;
++        f.serial = true;
++        defer f.serial = false;
++        f.begin();
++        {
++            errdefer f.enc.end();
++            try p.encodeRange(rows, from, to);
++        }
++        try fwd.Forward.finish(f.cb, f.enc);
++    }
++
++    /// MODEL_SPEC section 3 over sublayers [from, to), as Forward.encodeRange.
++    fn encodeRange(p: *Prompt, rows: u32, from: usize, to: usize) !void {
++        const f = p.f;
++        const subs = p.m.w.sublayers;
++        var gi: usize = 0;
++        var ai: usize = 0;
++        for (subs[0..from]) |s| switch (s.part) {
++            .gdp => gi += 1,
++            .attention => ai += 1,
++            else => {},
++        };
++        for (subs[from..to], from..) |*s, i| switch (s.part) {
++            .gdp, .attention => {
++                try p.read(s.link.read, s.norm, .x, rows);
++                if (i + 1 < subs.len and subs[i + 1].part == .moe) {
++                    const e = &subs[i + 1].part.moe;
++                    try p.read(e.shortcut.?, e.pre_norm, .xs, rows);
++                }
++                _ = try f.stage("read");
++                switch (s.part) {
++                    .gdp => |*g| try p.gdpMixer(g, gi, rows),
++                    .attention => |*a| try p.mqaMixer(a, f.st.caches(ai), f.st.pos, .u, rows),
++                    else => unreachable,
++                }
++                gi += @intFromBool(s.part == .gdp);
++                ai += @intFromBool(s.part == .attention);
++                try p.write(s.link, false, rows);
++                _ = try f.stage("write");
++            },
++            .moe => |*e| {
++                try p.read(s.link.read, s.norm, .xf, rows);
++                _ = try f.stage("read");
++                try p.routed(e, p.m.tables[i], rows);
++                try p.ffn(e.shared_up, e.shared_down, p.m.config.moe.hidden, .u_shared, rows);
++                _ = try f.stage("moe.shared");
++                try p.write(s.link, true, rows);
++                _ = try f.stage("write");
++            },
++            .dense => |*d| {
++                try p.read(s.link.read, s.norm, .xf, rows);
++                _ = try f.stage("read");
++                try p.ffn(d.up, d.down, p.m.config.hidden_dim, .u, rows);
++                _ = try f.stage("dense.ffn");
++                try p.write(s.link, false, rows);
++                _ = try f.stage("write");
++            },
++        };
++    }
++
++    fn read(p: *Prompt, logit: weights.Tensor, norm: weights.Tensor, out: Buf, rows: u32) !void {
++        const m = p.m;
++        glue.encodeRead(&m.p.glue, p.f.enc, p.ref(.s), try m.ref(logit), try m.ref(norm), p.ref(out), rows);
++    }
++
++    fn write(p: *Prompt, link: weights.Link, both: bool, rows: u32) !void {
++        const m = p.m;
++        const extra: ?Ref = if (both) p.ref(.u_shared) else null;
++        glue.encodeWrite(&m.p.glue, p.f.enc, p.ref(.s), p.ref(.u), extra, try m.ref(link.write), try m.ref(link.retention), rows);
++    }
++
++    /// y[:, col..col + n] (row stride ld) = x [rows, k] W^T: BF16 by GEMM, the pack's TFP6 by its prefill kernels.
++    fn linear(p: *Prompt, x: Buf, w: weights.Linear, y: Buf, col: usize, ld: u32, rows: u32, k: u32) !void {
++        const n: u32 = @intCast(w.weight.shape[0]);
++        std.debug.assert(w.weight.shape[1] == k and col + n <= ld);
++        const enc = p.f.enc;
++        if (w.tfp6) |i| {
++            const d = p.m.dense(i);
++            var out = p.ref(y);
++            out.off += col * 2;
++            const b: pt.Linear = .{ .x = as(pt.Ref, p.ref(x)), .ldx = k, .xq = as(pt.Ref, p.ref(.xq)), .xs = as(pt.Ref, p.ref(.xqs)), .y = as(pt.Ref, out), .ldy = ld, .out = .bf16 };
++            return pt.encodeLinear(&p.k.t.?, enc, d.shard, d.meta, b, rows);
++        }
++        pk.encodeGemm(&p.k.p, enc, as(pk.Ref, p.ref(x)), as(pk.Ref, try p.m.ref(w.weight)), as(pk.Ref, p.ref(y)), .bf16, rows, n, k, ld, @intCast(col));
++    }
++
++    /// Section 4 as Forward.gdpMixer: G1, G2 by GEMM, G3-G8 by the GDP kernels over the chunk, G9 into u.
++    fn gdpMixer(p: *Prompt, g: *const weights.Gdp, gi: usize, rows: u32) !void {
++        const m = p.m;
++        const f = p.f;
++        const gp = &m.p.gdp;
++        const parts = [_]struct { weights.Linear, usize }{
++            .{ g.q, 0 }, .{ g.k, gdp_k }, .{ g.v, gdp_v }, .{ g.gate, gdp_gate }, .{ g.decay, gdp_decay }, .{ g.beta, gdp_beta },
++        };
++        for (parts) |x| try p.linear(.x, x[0], .proj, x[1], gdp_ld, rows, D);
++        var enc = try f.stage("gdp.proj");
++        const proj = p.ref(.proj);
++        const at = struct {
++            fn col(r: Ref, c: usize) gdp.At {
++                return .{ .buf = r.buf, .off = r.off + c * 2 };
++            }
++        }.col;
++        const conv: gdp.ConvWeights = .{ .q = as(gdp.At, try m.ref(g.q_conv)), .k = as(gdp.At, try m.ref(g.k_conv)), .v = as(gdp.At, try m.ref(g.v_conv)) };
++        gdp.encodeConv(gp, enc, at(proj, 0), gdp_ld, conv, as(gdp.At, f.st.convAt(gi)), as(gdp.At, p.ref(.conv)), rows, null);
++        const gb = .{ as(gdp.At, p.ref(.g)), as(gdp.At, p.ref(.b)) };
++        gdp.encodePrep(gp, enc, at(proj, gdp_decay), gdp_ld, at(proj, gdp_beta), gdp_ld, as(gdp.At, try m.ref(g.a_log)), as(gdp.At, try m.ref(g.dt_bias)), gb[0], gb[1], rows);
++        const P = pk.Ref;
++        pk.encodeRecur(&p.k.p, enc, as(P, p.ref(.conv)), as(P, p.ref(.kq)), as(P, p.ref(.g)), as(P, p.ref(.b)), as(P, f.st.recAt(gi)), as(P, p.ref(.o)), rows);
++        gdp.encodeGatedNorm(gp, enc, as(gdp.At, p.ref(.o)), at(proj, gdp_gate), gdp_ld, as(gdp.At, try m.ref(g.out_norm)), as(gdp.At, p.ref(.y)), rows);
++        enc = try f.stage("gdp.core");
++        try p.linear(.y, g.out, .u, 0, D, rows, gdp.out_width);
++        _ = try f.stage("gdp.out");
++    }
++
++    /// Section 5 from x into `out`, the rows written into caches `c` at `pos`; scores and top-k a row block at a time.
++    fn mqaMixer(p: *Prompt, a: *const weights.Attention, c: state.Caches, pos: u32, out: Buf, rows: u32) !void {
++        const m = p.m;
++        const f = p.f;
++        const mp = &m.p.mqa;
++        const ix = &a.indexer;
++        const R5 = mqa.Ref;
++        try p.linear(.x, a.q, .qkv, 0, mqa_ld, rows, D);
++        try p.linear(.x, a.k, .qkv, mqa_q, mqa_ld, rows, D);
++        try p.linear(.x, a.v, .qkv, mqa_q + mqa.head_dim, mqa_ld, rows, D);
++        var enc = f.enc;
++        mqa.encodeLayerNorm(mp, enc, as(R5, p.ref(.x)), D, as(R5, try m.ref(ix.q_norm)), as(R5, try m.ref(ix.q_norm_bias)), as(R5, p.ref(.q_in)), rows, D);
++        try p.linear(.q_in, ix.q, .qi, 0, mqa.idx_heads * mqa.idx_dim, rows, D);
++        try p.linear(.x, ix.k, .kiw, 0, kiw_ld, rows, D);
++        try p.linear(.x, ix.weights, .kiw, mqa.idx_dim, kiw_ld, rows, D);
++        mqa.encodeLayerNorm(mp, enc, as(R5, p.ref(.kiw)), kiw_ld, as(R5, try m.ref(ix.k_norm)), as(R5, try m.ref(ix.k_norm_bias)), as(R5, p.ref(.ki)), rows, mqa.idx_dim);
++        enc = try f.stage("mqa.proj");
++        const qkv = p.ref(.qkv);
++        const k: R5 = .{ .buf = qkv.buf, .off = mqa_q * 2 };
++        const v: R5 = .{ .buf = qkv.buf, .off = (mqa_q + mqa.head_dim) * 2 };
++        mqa.encodeCacheWrite(mp, enc, k, v, mqa_ld, as(R5, p.ref(.ki)), as(R5, c.k), as(R5, c.v), as(R5, c.ki), pos, rows);
++        var r0: u32 = 0;
++        while (r0 < rows) : (r0 += p.block) {
++            const n = @min(p.block, rows - r0);
++            const qi = as(R5, p.row(.qi, r0, mqa.idx_heads * mqa.idx_dim * 2));
++            const w: R5 = .{ .buf = p.ref(.kiw).buf, .off = (@as(usize, r0) * kiw_ld + mqa.idx_dim) * 2 };
++            pk.encodeScores(&p.k.p, enc, .{ .buf = qi.buf, .off = qi.off }, .{ .buf = w.buf, .off = w.off }, kiw_ld, .{ .buf = c.ki.buf, .off = c.ki.off }, as(pk.Ref, p.ref(.scores)), pos + r0, n);
++            mqa.encodeTopK(mp, enc, as(R5, p.ref(.scores)), as(R5, p.row(.idx, r0, mqa.topk * 4)), as(R5, p.row(.count, r0, 4)), pos + r0, n);
++        }
++        enc = try f.stage("mqa.index");
++        pk.encodeAttend(&p.k.p, enc, as(pk.Ref, qkv), mqa_ld, as(pk.Ref, c.k), as(pk.Ref, c.v), as(pk.Ref, p.ref(.idx)), as(pk.Ref, p.ref(.count)), as(pk.Ref, p.ref(.o)), rows);
++        _ = try f.stage("mqa.attend");
++        try p.linear(.o, a.out, out, 0, D, rows, mqa_q);
++        _ = try f.stage("mqa.out");
++    }
++
++    /// Section 8, E1-E8, from xs into u: router GEMM, picks, experts grouped by expert, the latent norm and up.
++    fn routed(p: *Prompt, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32) !void {
++        const m = p.m;
++        const f = p.f;
++        const kp = &p.k.p;
++        const P = pk.Ref;
++        const logits = as(P, p.ref(.router));
++        pk.encodeGemm(kp, f.enc, as(P, p.ref(.xs)), as(P, try m.ref(e.router.weight)), logits, .f32, rows, pk.experts, D, pk.experts, 0);
++        const picks = .{ as(P, p.ref(.pick_ids)), as(P, p.ref(.pick_w)) };
++        pk.encodeSelect(kp, f.enc, logits, as(P, try m.ref(e.bias)), picks[0], picks[1], rows, m.config.moe.routed_scale);
++        try p.linear(.xs, e.down, .r, 0, pk.latent, rows, D);
++        var enc = try f.stage("moe.route");
++        if (e.tfp6) |i| {
++            const b: pt.Experts = .{
++                .r = as(pt.Ref, p.ref(.r)),
++                .ids = as(pt.Ref, p.ref(.pick_ids)),
++                .tiles = as(pt.Ref, p.ref(.tiles)),
++                .slots = as(pt.Ref, p.ref(.order)),
++                .act = as(pt.Ref, p.ref(.act)),
++                .y = as(pt.Ref, p.ref(.ey)),
++            };
++            pt.encodeExperts(&p.k.t.?, enc, m.packedExperts(i), b, rows, pk.topk, pk.hidden, pk.latent, m.config.clamp);
++            pk.encodeCombine(kp, enc, as(P, p.ref(.ey)), picks[1], as(P, p.ref(.routed)), rows);
++        } else {
++            const sorted: pk.Sorted = .{ .starts = as(P, p.ref(.starts)), .tiles = as(P, p.ref(.tiles)), .order = as(P, p.ref(.order)) };
++            pk.encodeSort(kp, enc, picks[0], sorted, rows);
++            const g: pk.Grouped = .{
++                .r = as(P, p.ref(.r)),
++                .out = as(P, p.ref(.routed)),
++                .weights = picks[1],
++                .table = .{ .buf = table orelse return error.Mistral5NoExpertTable },
++                .sorted = sorted,
++                .xg = as(P, p.ref(.xg)),
++                .act = as(P, p.ref(.act)),
++                .y = as(P, p.ref(.ey)),
++            };
++            pk.encodeGrouped(kp, enc, g, rows, m.config.clamp);
++        }
++        enc = try f.stage("moe.experts");
++        glue.encodeRmsNorm(&m.p.glue, enc, p.ref(.routed), try m.ref(e.latent_norm), p.ref(.rn), rows, pk.latent, m.config.norm_eps);
++        try p.linear(.rn, e.up, .u, 0, D, rows, pk.latent);
++        _ = try f.stage("moe.up");
++    }
++
++    /// Section 7 on xf: h = xf W1^T, a = relu(16 tanh(h / 16))^2, out = a W2^T.
++    fn ffn(p: *Prompt, up: weights.Linear, down: weights.Linear, hidden: u32, out: Buf, rows: u32) !void {
++        try p.linear(.xf, up, .h, 0, hidden, rows, D);
++        glue.encodeRelu2(&p.m.p.glue, p.f.enc, p.ref(.h), p.ref(.a), rows, hidden);
++        try p.linear(.a, down, out, 0, D, rows, hidden);
++    }
++
++    /// M1-M3, A1, I3: the head caches the first `rows` rows (head_y, next) at h.pos; no output, so no attention or MoE.
++    fn absorb(p: *Prompt, h: *mtp.Head, rows: u32) !void {
++        const m = p.m;
++        const f = p.f;
++        const w = h.w;
++        const a = &w.attention;
++        const g = &m.p.glue;
++        const eps = m.config.norm_eps;
++        const R5 = mqa.Ref;
++        if (h.pos + rows > h.capacity) return error.Mistral5ContextFull;
++        glue.encodeMtpIn(g, f.enc, try m.ref(m.w.embed), p.ref(.next), p.ref(.head_y), D, try m.ref(w.norm_e), try m.ref(w.norm_h), p.ref(.cat), rows, eps);
++        // row r's next token sits at h.pos + 1 + r: an image row there takes its place, as Head.encodePass
++        if (f.images) |r| r.encodeCat(f.enc, p.ref(.cat), try m.ref(w.norm_e), eps, h.pos + 1, rows);
++        try p.linear(.cat, w.linear, .x0, 0, D, rows, 2 * D);
++        glue.encodeRmsNorm(g, f.enc, p.ref(.x0), try m.ref(w.attention_norm), p.ref(.x), rows, D, eps);
++        try p.linear(.x, a.k, .qkv, mqa_q, mqa_ld, rows, D);
++        try p.linear(.x, a.v, .qkv, mqa_q + mqa.head_dim, mqa_ld, rows, D);
++        try p.linear(.x, a.indexer.k, .kiw, 0, kiw_ld, rows, D);
++        const kn = .{ as(R5, try m.ref(a.indexer.k_norm)), as(R5, try m.ref(a.indexer.k_norm_bias)) };
++        mqa.encodeLayerNorm(&m.p.mqa, f.enc, as(R5, p.ref(.kiw)), kiw_ld, kn[0], kn[1], as(R5, p.ref(.ki)), rows, mqa.idx_dim);
++        const qkv = p.ref(.qkv);
++        const k: R5 = .{ .buf = qkv.buf, .off = mqa_q * 2 };
++        const v: R5 = .{ .buf = qkv.buf, .off = (mqa_q + mqa.head_dim) * 2 };
++        mqa.encodeCacheWrite(&m.p.mqa, f.enc, k, v, mqa_ld, as(R5, p.ref(.ki)), .{ .buf = h.k }, .{ .buf = h.v }, .{ .buf = h.ki }, h.pos, rows);
++    }
++};
+diff --git a/zig/src/families/mistral5/metal_prompt_kernels.zig b/zig/src/families/mistral5/metal_prompt_kernels.zig
+new file mode 100644
+index 000000000..70f69d313
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_prompt_kernels.zig
+@@ -0,0 +1,177 @@
++//! Mistral 5 prompt-chunk kernels (prompt.metal): GEMMs and routed experts grouped by expert, on the tensor units.
++const std = @import("std");
++const mtl = @import("metal");
++const sources = @import("kernel_sources");
++
++/// A buffer and a byte offset into it.
++pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
++
++const Kernel = enum { gemm_bf16, gemm_f32, select, sort_plan, sort_place, gather, xm_up, xm_down, combine, ix_scores, attend, gdp_norm, gdp_recur };
++const kernel_names = @typeInfo(Kernel).@"enum".field_names;
++
++const GemmArgs = extern struct { rows: u32, n: u32, k: u32, ldy: u32, col: u32 };
++const MoeArgs = extern struct { rows: u32, f: f32 };
++const PlanArgs = extern struct { pairs: u32, max_tiles: u32 };
++const ScoreArgs = extern struct { pos: u32, rows: u32, w_ld: u32 };
++
++/// The routed-expert geometry prompt.metal hard-codes, and the picks a tile takes.
++pub const experts = 512;
++pub const topk = 10;
++pub const latent = 768;
++pub const hidden = 4096;
++pub const tile = 64;
++
++/// Tiles a call over `rows` rows can need: whole tiles of every pick, plus one partial tile an expert.
++pub fn maxTiles(rows: u32) u32 {
++    return (rows * topk + tile - 1) / tile + experts;
++}
++
++pub const Pipelines = struct {
++    list: [kernel_names.len]mtl.Pipeline,
++
++    /// Null when this GPU or OS has no tensor units (Metal 4); the prompt path then stays off.
++    pub fn load(device: mtl.Device) !?Pipelines {
++        if (!device.tensorUnits()) return null;
++        const lib = try mtl.Library.fromSource(device, sources.mistral5_prompt, mtl.CompileOptions.mlx());
++        defer lib.deinit();
++        var out: Pipelines = undefined;
++        var made: usize = 0;
++        errdefer for (out.list[0..made]) |p| p.deinit();
++        inline for (kernel_names, 0..) |name, i| {
++            out.list[i] = try mtl.Pipeline.init(device, lib, "m5p_" ++ name, false);
++            made += 1;
++            if (out.list[i].maxThreads() < 128) return error.Mistral5PromptThreadgroupTooSmall;
++        }
++        return out;
++    }
++
++    pub fn deinit(p: *Pipelines) void {
++        for (p.list) |x| x.deinit();
++    }
++
++    fn get(p: *const Pipelines, k: Kernel) mtl.Pipeline {
++        return p.list[@backingInt(k)];
++    }
++};
++
++fn bind(enc: mtl.ComputeEncoder, refs: []const Ref) void {
++    for (refs, 0..) |r, i| enc.setBuffer(r.buf, r.off, i);
++}
++
++pub const Out = enum { bf16, f32 };
++
++/// y[:, col..col + n] (row stride ldy) = x [rows, k] W^T; x contiguous bf16, W [n, k] bf16, y bf16 or f32.
++pub fn encodeGemm(p: *const Pipelines, enc: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, out: Out, rows: u32, n: u32, k: u32, ldy: u32, col: u32) void {
++    std.debug.assert(col + n <= ldy and k % 8 == 0);
++    enc.setPipeline(p.get(if (out == .bf16) .gemm_bf16 else .gemm_f32));
++    bind(enc, &.{ x, w, y });
++    enc.setValue(GemmArgs{ .rows = rows, .n = n, .k = k, .ldy = ldy, .col = col }, 3);
++    enc.dispatchGroups(mtl.Size.of((n + 127) / 128, (rows + 63) / 64, 1), mtl.Size.of(128, 1, 1));
++}
++
++/// E2, E3 for any rows: logits [rows, 512] f32, biases [512] f32 -> ids, weights [rows, 10]; as moe.encodeSelect.
++pub fn encodeSelect(p: *const Pipelines, enc: mtl.ComputeEncoder, logits: Ref, biases: Ref, ids: Ref, weights: Ref, rows: u32, scale: f32) void {
++    enc.setPipeline(p.get(.select));
++    bind(enc, &.{ logits, biases, ids, weights });
++    enc.setValue(MoeArgs{ .rows = rows, .f = scale }, 4);
++    enc.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(experts, 1, 1));
++}
++
++/// A call's picks sorted by expert, and its tiles; the buffers are the caller's, sized for `rows`.
++pub const Sorted = struct {
++    /// [experts] u32 first sorted position of each expert.
++    starts: Ref,
++    /// [maxTiles(rows)] {expert, first sorted position, picks, 0} u32.
++    tiles: Ref,
++    /// [rows * topk] u32 pair (row * topk + slot) at each sorted position.
++    order: Ref,
++};
++
++/// Sorts the picks ids [rows, 10] by expert, ascending pair within an expert.
++pub fn encodeSort(p: *const Pipelines, enc: mtl.ComputeEncoder, ids: Ref, s: Sorted, rows: u32) void {
++    const a: PlanArgs = .{ .pairs = rows * topk, .max_tiles = maxTiles(rows) };
++    enc.setPipeline(p.get(.sort_plan));
++    bind(enc, &.{ ids, s.starts, s.tiles });
++    enc.setValue(a, 3);
++    enc.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(experts, 1, 1));
++    enc.barrier();
++    enc.setPipeline(p.get(.sort_place));
++    bind(enc, &.{ ids, s.starts, s.order });
++    enc.setValue(a, 3);
++    enc.dispatchGroups(mtl.Size.of(experts, 1, 1), mtl.Size.of(experts, 1, 1));
++}
++
++/// One MoE call's buffers for the MXFP4 experts; xg and act carry `tile` rows of padding past the picks.
++pub const Grouped = struct {
++    /// r [rows, 768] bf16 in; out [rows, 768] bf16 (E6's sum).
++    r: Ref,
++    out: Ref,
++    weights: Ref,
++    table: Ref,
++    sorted: Sorted,
++    /// [rows * 10 + tile, 768] bf16, [rows * 10 + tile, 4096] bf16, [rows * 10, 768] f32.
++    xg: Ref,
++    act: Ref,
++    y: Ref,
++};
++
++/// E5, E6 over the sorted picks: out[row] = bf16(sum of weight * W2_e bf16(relu(c tanh(W1_e r / c))^2)).
++pub fn encodeGrouped(p: *const Pipelines, enc: mtl.ComputeEncoder, g: Grouped, rows: u32, clamp: f32) void {
++    const pairs = rows * topk;
++    const tiles = maxTiles(rows);
++    enc.setPipeline(p.get(.gather));
++    bind(enc, &.{ g.r, g.sorted.order, g.xg });
++    enc.dispatchThreads(mtl.Size.of(latent, pairs, 1), mtl.Size.of(256, 1, 1));
++    enc.barrier();
++    enc.setPipeline(p.get(.xm_up));
++    bind(enc, &.{ g.xg, g.sorted.tiles, g.table, g.act });
++    enc.setValue(MoeArgs{ .rows = rows, .f = clamp }, 4);
++    enc.dispatchGroups(mtl.Size.of(hidden / 128, tiles, 1), mtl.Size.of(128, 1, 1));
++    enc.barrier();
++    enc.setPipeline(p.get(.xm_down));
++    bind(enc, &.{ g.act, g.sorted.tiles, g.table, g.sorted.order, g.y });
++    enc.dispatchGroups(mtl.Size.of(latent / 128, tiles, 1), mtl.Size.of(128, 1, 1));
++    enc.barrier();
++    encodeCombine(p, enc, g.y, g.weights, g.out, rows);
++}
++
++/// E6: out [rows, 768] bf16 = bf16(sum over a row's picks in slot order of weight * y), y [rows * 10, 768] f32.
++pub fn encodeCombine(p: *const Pipelines, enc: mtl.ComputeEncoder, y: Ref, weights: Ref, out: Ref, rows: u32) void {
++    enc.setPipeline(p.get(.combine));
++    bind(enc, &.{ y, weights, out });
++    enc.dispatchThreads(mtl.Size.of(latent, rows, 1), mtl.Size.of(256, 1, 1));
++}
++
++/// Indexer scores (I6) as mqa.encodeIndexScore on the tensor units; past a row's causal edge left unwritten.
++pub fn encodeScores(p: *const Pipelines, enc: mtl.ComputeEncoder, qi: Ref, w: Ref, w_ld: u32, kic: Ref, scores: Ref, pos: u32, rows: u32) void {
++    // qi [rows, 4, 128], w [rows, w_ld] (4 used), kic [keys, 128] bf16; scores [rows, pos + rows] f32.
++    enc.setPipeline(p.get(.ix_scores));
++    bind(enc, &.{ qi, w, kic, scores });
++    enc.setValue(ScoreArgs{ .pos = pos, .rows = rows, .w_ld = w_ld }, 4);
++    enc.dispatchGroups(mtl.Size.of((@as(usize, pos) + rows + 63) / 64, (rows + 15) / 16, 1), mtl.Size.of(128, 1, 1));
++}
++
++/// Sparse attention (A4) as mqa.encodeAttend: 16 heads over each row's selected keys, on the tensor units.
++pub fn encodeAttend(p: *const Pipelines, enc: mtl.ComputeEncoder, q: Ref, q_ld: u32, kc: Ref, vc: Ref, idx: Ref, count: Ref, o: Ref, rows: u32) void {
++    // q [rows, q_ld] (4096 used), kc, vc [capacity, 256], o [rows, 16, 256] bf16; idx [rows, 2048], count [rows] u32.
++    enc.setPipeline(p.get(.attend));
++    bind(enc, &.{ q, kc, vc, idx, count, o });
++    enc.setValue(q_ld, 6);
++    enc.dispatchGroups(mtl.Size.of(1, rows, 1), mtl.Size.of(128, 1, 1));
++}
++
++/// G7 as gdp.encodeRecur without frames; kq [rows, 24, 4, 128] f32 scratch holds the unit keys and query.
++pub fn encodeRecur(p: *const Pipelines, enc: mtl.ComputeEncoder, qkv: Ref, kq: Ref, g: Ref, b: Ref, state: Ref, o: Ref, rows: u32) void {
++    enc.setPipeline(p.get(.gdp_norm));
++    bind(enc, &.{ qkv, kq });
++    enc.dispatchGroups(mtl.Size.of(rows, 24, 1), mtl.Size.of(128, 1, 1));
++    enc.barrier();
++    enc.setPipeline(p.get(.gdp_recur));
++    bind(enc, &.{ qkv, kq, g, b, state, o });
++    enc.setValue(rows, 6);
++    enc.dispatchGroups(mtl.Size.of(64 / recur_rows, 24, 1), mtl.Size.of(recur_rows * recur_lanes, 1, 1));
++}
++
++/// prompt.metal's GVT and GLP: value rows a recurrence threadgroup runs, lanes a value row.
++const recur_rows = 32;
++const recur_lanes = 8;
+diff --git a/zig/src/families/mistral5/metal_prompt_model_test.zig b/zig/src/families/mistral5/metal_prompt_model_test.zig
+new file mode 100644
+index 000000000..8ba8e47e4
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_prompt_model_test.zig
+@@ -0,0 +1,202 @@
++//! Prompt chunks on the checkpoint or pack TF_M5_SNAPSHOT names, against decode-sized calls of the same rows.
++const std = @import("std");
++const forward = @import("metal_forward.zig");
++const Model = @import("metal_model.zig").Model;
++const State = @import("metal_state.zig").State;
++const mtp = @import("metal_mtp.zig");
++const prompt = @import("metal_prompt.zig");
++
++const testing = std.testing;
++/// The first ids of the quality gate's wiki row 0 (results/g2/quality/rows.jsonl), so greedy picks are not near-ties.
++const text = [_]u32{
++    1,     1266,  1354,   23387,  4526,  35989, 1354,  6552,  2733,  23387, 4526, 35989, 1460,  1351,   12938, 8114,
++    2668,  47724, 1413,   114102, 34049, 2003,  3401,  3828,  1263,  36973, 2238, 1045,  1064,  197855, 8992,  1517,
++    1327,  47724, 11794,  1879,   27855, 1320,  1032,  1050,  1860,  2003,  3055, 2117,  21218, 1834,   1263,  197855,
++    8992,  1320,  1327,   5044,   7454,  3001,  13762, 1834,  42966, 94929, 1673, 2668,  2667,  2117,   19241, 1320,
++    1032,  1050,  4076,   1722,   1327,  31696, 23149, 55287, 2003,  3401,  3828, 1263,  36973, 8992,   1320,  1327,
++    47724, 11794, 100034, 10594,  1994,  1321,  1320,  1032,  1050,  5430,  2003,
++};
++const rows = 90;
++const steps = 8;
++const capacity = 256;
++
++/// A stream on its own state, forward and head.
++const Lane = struct {
++    s: State,
++    f: forward.Forward,
++    h: ?mtp.Head,
++
++    fn init(l: *Lane, m: *Model) !void {
++        l.s = try State.init(m.device, &m.config, capacity);
++        errdefer l.s.deinit();
++        l.f = try forward.Forward.init(m, &l.s);
++        errdefer l.f.deinit();
++        l.h = if (m.w.mtp != null) try mtp.Head.init(&l.f) else null;
++    }
++
++    fn deinit(l: *Lane) void {
++        if (l.h) |*h| h.deinit();
++        l.f.deinit();
++        l.s.deinit();
++    }
++
++    fn head(l: *Lane) ?*mtp.Head {
++        return if (l.h) |*h| h else null;
++    }
++};
++
++/// Root-mean-square difference relative to the reference's root-mean-square, over two equal-length slices.
++fn relative(comptime T: type, want: []const T, got: []const T) f32 {
++    var ref: f64 = 1e-30;
++    var diff: f64 = 0;
++    for (want, got) |w, g| {
++        const a = value(T, w);
++        ref += a * a;
++        diff += (a - value(T, g)) * (a - value(T, g));
++    }
++    return @floatCast(@sqrt(diff / ref));
++}
++
++fn value(comptime T: type, x: T) f32 {
++    return if (T == u16) @bitCast(@as(u32, x) << 16) else x;
++}
++
++fn argmax(x: []const f32) u32 {
++    var best: usize = 0;
++    for (x, 0..) |v, i| if (v > x[best]) {
++        best = i;
++    };
++    return @intCast(best);
++}
++
++// Unset TF_M5_SNAPSHOT skips. Not bit-exact (GEMM order): greedy ids equal; logits, states, caches near (RMS).
++test "mistral5 metal prompt: chunks match decode-sized calls" {
++    const dir = testing.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    var why: []const u8 = "";
++    const m = Model.open(testing.allocator, testing.io, dir, &why) catch |e| {
++        std.debug.print("open {s}: {s}\n", .{ dir, why });
++        return e;
++    };
++    defer m.close();
++    var k = try prompt.Kernels.load(m) orelse return error.SkipZigTest;
++    defer k.deinit();
++    const ids = text;
++    const vocab = m.config.vocab;
++    const a = testing.allocator;
++
++    // Plain: 16-row calls, the head absorbing each row with its next token, then greedy steps.
++    var plain: Lane = undefined;
++    try plain.init(m);
++    defer plain.deinit();
++    var at: usize = 0;
++    while (at < rows) : (at += forward.max_rows) {
++        const n = @min(forward.max_rows, rows - at);
++        _ = try plain.f.step(ids[at..][0..n]);
++        if (plain.head()) |h| try h.draft(plain.f.ref(.head_y), ids[at + 1 ..][0..n], &.{}, null);
++    }
++    const want = try a.dupe(f32, plain.f.host(f32, .logits)[((rows - 1) % forward.max_rows) * vocab ..][0..vocab]);
++    defer a.free(want);
++    const state_n = 24 * 64 * 128;
++    // the last decode call's rows 80..89: their final hidden y
++    const want_y = try a.dupe(u16, plain.f.host(u16, .head_y)[0 .. 10 * 3072]);
++    defer a.free(want_y);
++    const want_rec = try a.dupe(f32, plain.s.rec.slice(f32, state_n));
++    defer a.free(want_rec);
++    var want_ids: [steps]u32 = undefined;
++    var next = argmax(want);
++    for (&want_ids) |*t| {
++        t.* = next;
++        next = (try plain.f.step(&.{next})).ids[0];
++    }
++
++    // Prompt chunks of 32 and 64 rows: the same rows, the head absorbing them, then the same greedy steps.
++    for ([_]u32{ 32, 64 }) |chunk| {
++        var p = try prompt.Prompt.init(m, &k, chunk, capacity, 1 << 20);
++        defer p.deinit();
++        var wide: Lane = undefined;
++        try wide.init(m);
++        defer wide.deinit();
++        at = 0;
++        while (at < rows) {
++            const n = @min(chunk, rows - at);
++            if (n > forward.max_rows) {
++                try p.step(&wide.f, ids[at..][0..n], ids[at + 1 ..][0..n], wide.head(), .last);
++            } else {
++                _ = try wide.f.step(ids[at..][0..n]);
++                if (wide.head()) |h| try h.draft(wide.f.ref(.head_y), ids[at + 1 ..][0..n], &.{}, null);
++            }
++            at += n;
++        }
++        const last: usize = if ((rows % chunk) > forward.max_rows or rows % chunk == 0) 0 else (rows % chunk - 1);
++        const got = wide.f.host(f32, .logits)[last * vocab ..][0..vocab];
++        const err = relative(f32, want, got);
++        // the states each path leaves: GDP block 0's recurrent state, MQA block 0's keys, the head's keys
++        const rec = relative(f32, want_rec, wide.s.rec.slice(f32, state_n));
++        const kc = relative(u16, plain.s.k.slice(u16, rows * 256), wide.s.k.slice(u16, rows * 256));
++        const yrow: usize = 80 - (rows / chunk) * chunk;
++        const y = relative(u16, want_y, p.bufs[@backingInt(prompt.Buf.head_y)].slice(u16, rows * 3072)[yrow * 3072 ..][0 .. 10 * 3072]);
++        const hk = if (plain.h) |h| relative(u16, h.k.slice(u16, rows * 256), wide.h.?.k.slice(u16, rows * 256)) else 0;
++        std.debug.print("prompt chunk {d}: logits {e:.2}, final y {e:.2}, GDP state {e:.2}, keys {e:.2}, head keys {e:.2}\n", .{ chunk, err, y, rec, kc, hk });
++        try testing.expect(err < 0.05 and y < 0.1 and rec < 0.05 and kc < 0.05 and hk < 0.1);
++        try testing.expectEqual(argmax(want), argmax(got));
++        next = argmax(got);
++        for (want_ids) |w| {
++            try testing.expectEqual(w, next);
++            next = (try wide.f.step(&.{next})).ids[0];
++        }
++        if (wide.h) |h| try testing.expectEqual(plain.h.?.pos, h.pos);
++    }
++}
++
++// Unset TF_M5_SNAPSHOT skips. Each sublayer from the decode path's S on both paths: its updates' RMS error each.
++test "mistral5 metal prompt: sublayer by sublayer against decode-sized calls" {
++    const dir = testing.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    var why: []const u8 = "";
++    const m = Model.open(testing.allocator, testing.io, dir, &why) catch |e| {
++        std.debug.print("open {s}: {s}\n", .{ dir, why });
++        return e;
++    };
++    defer m.close();
++    var k = try prompt.Kernels.load(m) orelse return error.SkipZigTest;
++    defer k.deinit();
++    const a = testing.allocator;
++    const n = 16;
++    const ids = text[0..n];
++    var plain: Lane = undefined;
++    try plain.init(m);
++    defer plain.deinit();
++    var wide: Lane = undefined;
++    try wide.init(m);
++    defer wide.deinit();
++    var p = try prompt.Prompt.init(m, &k, 32, capacity, 1 << 20);
++    defer p.deinit();
++    const width = n * 3 * 3072;
++    const s_plain = plain.f.host(u16, .s)[0..width];
++    const s_wide = p.bufs[@backingInt(prompt.Buf.s)].slice(u16, width);
++    const before = try a.alloc(u16, width);
++    defer a.free(before);
++    // S after the embedding: rows of each token's embedding in all 3 streams
++    const emb = m.w.embed.bytes;
++    for (0..n) |r| for (0..3) |st| @memcpy(s_plain[(r * 3 + st) * 3072 ..][0..3072], std.mem.bytesAsSlice(u16, emb[ids[r] * 3072 * 2 ..][0 .. 3072 * 2]));
++    var worst: f32 = 0;
++    for (m.w.sublayers, 0..) |s, i| {
++        @memcpy(before, s_plain);
++        @memcpy(s_wide, s_plain);
++        try plain.f.part(n, i, i + 1);
++        try p.part(&wide.f, n, i, i + 1);
++        var upd: f64 = 1e-30;
++        var diff: f64 = 0;
++        for (before, s_plain, s_wide) |b, x, y| {
++            const u = value(u16, x) - value(u16, b);
++            upd += u * u;
++            diff += (value(u16, x) - value(u16, y)) * (value(u16, x) - value(u16, y));
++        }
++        const u = relative(u16, plain.f.host(u16, .u)[0 .. n * 3072], p.bufs[@backingInt(prompt.Buf.u)].slice(u16, n * 3072));
++        const us = relative(u16, plain.f.host(u16, .u_shared)[0 .. n * 3072], p.bufs[@backingInt(prompt.Buf.u_shared)].slice(u16, n * 3072));
++        const shared = s.part == .moe;
++        worst = @max(worst, @max(@as(f32, @floatCast(@sqrt(diff / upd))), @max(u, if (shared) us else 0)));
++        if (worst > 0.05) std.debug.print("sublayer {d} {s}: S update {e:.2}, u {e:.2}, u_shared {e:.2}\n", .{ i, @tagName(s.part), @sqrt(diff / upd), u, us });
++    }
++    std.debug.print("sublayers: worst update error {e:.2}\n", .{worst});
++    try testing.expect(worst < 0.05);
++}
+diff --git a/zig/src/families/mistral5/metal_prompt_test.zig b/zig/src/families/mistral5/metal_prompt_test.zig
+new file mode 100644
+index 000000000..60930d3f3
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_prompt_test.zig
+@@ -0,0 +1,480 @@
++//! Mistral 5 prompt-chunk kernels on the GPU against host fp32 references.
++const std = @import("std");
++const mtl = @import("metal");
++const core = @import("core");
++const pk = @import("metal_prompt_kernels.zig");
++
++const testing = std.testing;
++const shared = mtl.ResourceOptions.shared;
++
++pub const Rig = struct {
++    device: mtl.Device,
++    queue: mtl.Queue,
++    p: pk.Pipelines,
++
++    pub fn init() !Rig {
++        const device = mtl.Device.init() catch return error.SkipZigTest;
++        errdefer device.deinit();
++        const queue = try device.queue();
++        errdefer queue.deinit();
++        const p = try pk.Pipelines.load(device) orelse return error.SkipZigTest;
++        return .{ .device = device, .queue = queue, .p = p };
++    }
++
++    pub fn deinit(r: *Rig) void {
++        r.p.deinit();
++        r.queue.deinit();
++        r.device.deinit();
++    }
++
++    /// A zeroed shared buffer of n T.
++    pub fn buffer(r: *Rig, comptime T: type, n: usize) !mtl.Buffer {
++        const b = try r.device.buffer(@max(n * @sizeOf(T), 16), shared);
++        @memset(b.slice(u8, n * @sizeOf(T)), 0);
++        return b;
++    }
++
++    /// Runs `body(enc)` in one command buffer and waits; returns its GPU seconds.
++    pub fn run(r: *Rig, ctx: anytype, comptime body: fn (@TypeOf(ctx), mtl.ComputeEncoder) void) !f64 {
++        const cb = r.queue.commandBuffer();
++        const enc = cb.compute(.serial);
++        body(ctx, enc);
++        enc.end();
++        cb.commit();
++        cb.wait();
++        if (cb.failure()) |_| return error.GpuFailed;
++        return cb.gpuSeconds();
++    }
++};
++
++pub fn bf16(v: f32) u16 {
++    const u: u32 = @bitCast(v);
++    return @truncate((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
++}
++
++pub fn float(b: u16) f32 {
++    return @bitCast(@as(u32, b) << 16);
++}
++
++/// Random bf16 values in about [-1, 1).
++pub fn fill(seed: u64, out: []u16) void {
++    var prng = std.Random.DefaultPrng.init(seed);
++    const rnd = prng.random();
++    for (out) |*v| v.* = bf16(rnd.float(f32) * 2 - 1);
++}
++
++/// Every value within `tol` of the reference, relative to the reference's largest magnitude.
++pub fn expectClose(want: []const f32, got: anytype, tol: f32) !void {
++    var big: f32 = 1e-30;
++    for (want) |w| big = @max(big, @abs(w));
++    var worst: f32 = 0;
++    for (want, 0..) |w, i| {
++        const g: f32 = switch (@TypeOf(got)) {
++            []const u16, []u16 => float(got[i]),
++            else => got[i],
++        };
++        worst = @max(worst, @abs(g - w) / big);
++    }
++    if (worst > tol) {
++        std.debug.print("worst relative error {e} over {d} values (tol {e})\n", .{ worst, want.len, tol });
++        return error.TestExpectedApproxEq;
++    }
++}
++
++const Gemm = struct { x: mtl.Buffer, w: mtl.Buffer, y: mtl.Buffer, w_off: usize, out: pk.Out, rows: u32, n: u32, k: u32, ldy: u32, col: u32, p: *const pk.Pipelines };
++
++fn encodeGemm(g: *const Gemm, enc: mtl.ComputeEncoder) void {
++    pk.encodeGemm(g.p, enc, .{ .buf = g.x }, .{ .buf = g.w, .off = g.w_off }, .{ .buf = g.y }, g.out, g.rows, g.n, g.k, g.ldy, g.col);
++}
++
++test "prompt GEMM matches fp32 for odd shapes, 2-byte aligned weights and both outputs" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const rows = 157;
++    const n = 300;
++    const k = 1544;
++    const ldy = n + 40;
++    const col = 24;
++    const x = try r.buffer(u16, rows * k);
++    defer x.deinit();
++    const w = try r.buffer(u16, n * k + 8);
++    defer w.deinit();
++    fill(1, x.slice(u16, rows * k));
++    fill(2, w.slice(u16, n * k + 8));
++    const xs = x.slice(u16, rows * k);
++    for ([_]usize{ 0, 2, 6 }) |w_off| for ([_]pk.Out{ .bf16, .f32 }) |out| {
++        const ws = w.slice(u16, n * k + 8)[w_off / 2 ..];
++        const y = try r.buffer(f32, rows * ldy);
++        defer y.deinit();
++        const g: Gemm = .{ .x = x, .w = w, .y = y, .w_off = w_off, .out = out, .rows = rows, .n = n, .k = k, .ldy = ldy, .col = col, .p = &r.p };
++        _ = try r.run(&g, encodeGemm);
++        const want = try testing.allocator.alloc(f32, rows * n);
++        defer testing.allocator.free(want);
++        for (0..rows) |i| for (0..n) |j| {
++            var s: f32 = 0;
++            for (0..k) |c| s += float(xs[i * k + c]) * float(ws[j * k + c]);
++            want[i * n + j] = s;
++        };
++        const got = try testing.allocator.alloc(f32, rows * n);
++        defer testing.allocator.free(got);
++        for (0..rows) |i| for (0..n) |j| {
++            got[i * n + j] = if (out == .f32) y.slice(f32, rows * ldy)[i * ldy + col + j] else float(y.slice(u16, rows * ldy * 2)[i * ldy + col + j]);
++        };
++        try expectClose(want, @as([]const f32, got), if (out == .f32) 1e-5 else 5e-3);
++    };
++}
++
++test "prompt GEMM speed at a 4096-row chunk (printed)" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const rows = 4096;
++    const n = 18528;
++    const k = 3072;
++    const x = try r.buffer(u16, rows * k);
++    defer x.deinit();
++    const w = try r.buffer(u16, n * k + 8);
++    defer w.deinit();
++    const y = try r.buffer(u16, rows * n);
++    defer y.deinit();
++    fill(3, x.slice(u16, rows * k));
++    fill(4, w.slice(u16, n * k + 8));
++    for ([_]usize{ 0, 2 }) |w_off| {
++        const g: Gemm = .{ .x = x, .w = w, .y = y, .w_off = w_off, .out = .bf16, .rows = rows, .n = n, .k = k, .ldy = n, .col = 0, .p = &r.p };
++        _ = try r.run(&g, encodeGemm);
++        var s: f64 = 0;
++        for (0..5) |_| s += try r.run(&g, encodeGemm) / 5;
++        std.debug.print("gemm {d}x{d}x{d} w_off {d}: {d:.2} ms, {d:.1} TFLOP/s\n", .{ rows, n, k, w_off, s * 1e3, 2.0 * rows * n * k / s / 1e12 });
++    }
++}
++
++/// E2M1 code to its value.
++fn fp4(c: u8) f32 {
++    const mags = [8]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
++    const v = mags[c & 7];
++    return if (c & 8 != 0) -v else v;
++}
++
++/// Row n of an MXFP4 matrix [*, k] dequantized: codes [*, k/2] (low nibble first), E8M0 scales [*, k/32].
++fn mxRow(codes: []const u8, scales: []const u8, k: usize, n: usize, out: []f32) void {
++    for (0..k) |c| {
++        const b = codes[n * k / 2 + c / 2];
++        const code: u8 = if (c % 2 == 0) b & 15 else b >> 4;
++        out[c] = fp4(code) * std.math.pow(f32, 2, @as(f32, @floatFromInt(scales[n * k / 32 + c / 32])) - 127);
++    }
++}
++
++const MoeCall = struct { p: *const pk.Pipelines, g: pk.Grouped, ids: pk.Ref, rows: u32, weights: []const mtl.Buffer };
++
++fn encodeMoe(c: *const MoeCall, enc: mtl.ComputeEncoder) void {
++    for (c.weights) |b| enc.useResource(b, mtl.ResourceUsage.read);
++    pk.encodeSort(c.p, enc, c.ids, c.g.sorted, c.rows);
++    enc.barrier();
++    pk.encodeGrouped(c.p, enc, c.g, c.rows, 16);
++}
++
++test "prompt MXFP4 experts grouped by expert match an fp32 reference" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const a = testing.allocator;
++    const rows = 70;
++    const pairs = rows * pk.topk;
++    const L = pk.latent;
++    const H = pk.hidden;
++    var prng = std.Random.DefaultPrng.init(7);
++    const rnd = prng.random();
++    // Three distinct experts' weights; expert e uses set e % 3.
++    const sets = 3;
++    var w: [sets][4]mtl.Buffer = undefined;
++    const sizes = [4]usize{ H * L / 2, H * L / 32, L * H / 2, L * H / 32 };
++    for (&w) |*set| for (set, sizes, 0..) |*b, n, i| {
++        b.* = try r.buffer(u8, n + 2);
++        const s = b.slice(u8, n + 2)[2..];
++        for (s) |*x| x.* = if (i % 2 == 0) rnd.int(u8) else 120 + rnd.uintLessThan(u8, 8);
++    };
++    defer for (w) |set| for (set) |b| b.deinit();
++    const table = try r.buffer(u64, 4 * pk.experts);
++    defer table.deinit();
++    for (table.slice(u64, 4 * pk.experts), 0..) |*x, i| x.* = w[(i / 4) % sets][i % 4].gpuAddress() + 2;
++    // Each row picks 10 distinct experts from the first 24, so tiles hold many picks; weights sum to 1.
++    const ids = try r.buffer(u32, pairs);
++    defer ids.deinit();
++    const wts = try r.buffer(f32, pairs);
++    defer wts.deinit();
++    for (0..rows) |i| {
++        var used: [24]bool = @splat(false);
++        for (0..pk.topk) |k| {
++            var e = rnd.uintLessThan(u32, 24);
++            while (used[e]) e = (e + 1) % 24;
++            used[e] = true;
++            ids.slice(u32, pairs)[i * pk.topk + k] = e;
++            wts.slice(f32, pairs)[i * pk.topk + k] = 0.1;
++        }
++    }
++    const rin = try r.buffer(u16, rows * L);
++    defer rin.deinit();
++    fill(8, rin.slice(u16, rows * L));
++    const tiles = pk.maxTiles(rows);
++    var bufs: [7]mtl.Buffer = undefined;
++    const lens = [7]usize{ pk.experts * 4, tiles * 16, pairs * 4, (pairs + pk.tile) * L * 2, (pairs + pk.tile) * H * 2, pairs * L * 4, rows * L * 2 };
++    for (&bufs, lens) |*b, n| b.* = try r.buffer(u8, n);
++    defer for (bufs) |b| b.deinit();
++    const g: pk.Grouped = .{
++        .r = .{ .buf = rin },
++        .out = .{ .buf = bufs[6] },
++        .weights = .{ .buf = wts },
++        .table = .{ .buf = table },
++        .sorted = .{ .starts = .{ .buf = bufs[0] }, .tiles = .{ .buf = bufs[1] }, .order = .{ .buf = bufs[2] } },
++        .xg = .{ .buf = bufs[3] },
++        .act = .{ .buf = bufs[4] },
++        .y = .{ .buf = bufs[5] },
++    };
++    const ctx: MoeCall = .{ .p = &r.p, .g = g, .ids = .{ .buf = ids }, .rows = rows, .weights = @ptrCast(&w) };
++    _ = try r.run(&ctx, encodeMoe);
++    // Host: dequantized sets, then each pair's act (bf16) and y, then the weighted sum.
++    var deq: [sets][2][]f32 = undefined;
++    for (&deq, w) |*d, set| {
++        d[0] = try a.alloc(f32, H * L);
++        d[1] = try a.alloc(f32, L * H);
++        for (0..H) |n| mxRow(set[0].slice(u8, sizes[0] + 2)[2..], set[1].slice(u8, sizes[1] + 2)[2..], L, n, d[0][n * L ..][0..L]);
++        for (0..L) |n| mxRow(set[2].slice(u8, sizes[2] + 2)[2..], set[3].slice(u8, sizes[3] + 2)[2..], H, n, d[1][n * H ..][0..H]);
++    }
++    defer for (deq) |d| for (d) |x| a.free(x);
++    const want = try a.alloc(f32, rows * L);
++    defer a.free(want);
++    @memset(want, 0);
++    const act = try a.alloc(f32, H);
++    defer a.free(act);
++    const xs = rin.slice(u16, rows * L);
++    for (0..pairs) |q| {
++        const row = q / pk.topk;
++        const d = deq[ids.slice(u32, pairs)[q] % sets];
++        for (0..H) |n| {
++            var h: f32 = 0;
++            for (0..L) |c| h += float(xs[row * L + c]) * d[0][n * L + c];
++            const v = @max(16 * std.math.tanh(h / 16), 0);
++            act[n] = float(bf16(v * v));
++        }
++        for (0..L) |n| {
++            var y: f32 = 0;
++            for (0..H) |c| y += act[c] * d[1][n * H + c];
++            want[row * L + n] += 0.1 * y;
++        }
++    }
++    try expectClose(want, @as([]const u16, bufs[6].slice(u16, rows * L)), 1e-2);
++}
++
++const ScoreCall = struct { p: *const pk.Pipelines, qi: mtl.Buffer, w: mtl.Buffer, kic: mtl.Buffer, scores: mtl.Buffer, pos: u32, rows: u32 };
++
++fn encodeScores(c: *const ScoreCall, enc: mtl.ComputeEncoder) void {
++    pk.encodeScores(c.p, enc, .{ .buf = c.qi }, .{ .buf = c.w, .off = 128 * 2 }, 132, .{ .buf = c.kic }, .{ .buf = c.scores }, c.pos, c.rows);
++}
++
++test "prompt indexer scores match an fp32 reference below each row's causal edge" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const pos = 300;
++    const rows = 50;
++    const n = pos + rows;
++    const qi = try r.buffer(u16, rows * 512);
++    defer qi.deinit();
++    const w = try r.buffer(u16, rows * 132);
++    defer w.deinit();
++    const kic = try r.buffer(u16, (n + 64) * 128);
++    defer kic.deinit();
++    const scores = try r.buffer(f32, rows * n);
++    defer scores.deinit();
++    fill(11, qi.slice(u16, rows * 512));
++    fill(12, w.slice(u16, rows * 132));
++    fill(13, kic.slice(u16, (n + 64) * 128));
++    const c: ScoreCall = .{ .p = &r.p, .qi = qi, .w = w, .kic = kic, .scores = scores, .pos = pos, .rows = rows };
++    _ = try r.run(&c, encodeScores);
++    const q = qi.slice(u16, rows * 512);
++    const wv = w.slice(u16, rows * 132);
++    const k = kic.slice(u16, n * 128);
++    var worst: f32 = 0;
++    for (0..rows) |i| for (0..pos + i + 1) |s| {
++        var want: f32 = 0;
++        for (0..4) |h| {
++            var dot: f32 = 0;
++            for (0..128) |d| dot += float(q[i * 512 + h * 128 + d]) * float(k[s * 128 + d]);
++            want += float(wv[i * 132 + 128 + h]) * 0.044194173824159216 * @max(dot, 0);
++        }
++        worst = @max(worst, @abs(want - scores.slice(f32, rows * n)[i * n + s]));
++    };
++    try testing.expect(worst < 1e-4);
++}
++
++const AttendCall = struct { p: *const pk.Pipelines, q: mtl.Buffer, k: mtl.Buffer, v: mtl.Buffer, idx: mtl.Buffer, count: mtl.Buffer, o: mtl.Buffer, rows: u32 };
++
++fn encodeAttend(c: *const AttendCall, enc: mtl.ComputeEncoder) void {
++    pk.encodeAttend(c.p, enc, .{ .buf = c.q }, 4608, .{ .buf = c.k }, .{ .buf = c.v }, .{ .buf = c.idx }, .{ .buf = c.count }, .{ .buf = c.o }, c.rows);
++}
++
++test "prompt sparse attention matches an fp32 reference" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const a = testing.allocator;
++    const rows = 5;
++    const keys = 3000;
++    const q = try r.buffer(u16, rows * 4608);
++    defer q.deinit();
++    const k = try r.buffer(u16, keys * 256);
++    defer k.deinit();
++    const v = try r.buffer(u16, keys * 256);
++    defer v.deinit();
++    const idx = try r.buffer(u32, rows * 2048);
++    defer idx.deinit();
++    const count = try r.buffer(u32, rows);
++    defer count.deinit();
++    const o = try r.buffer(u16, rows * 4096);
++    defer o.deinit();
++    fill(21, q.slice(u16, rows * 4608));
++    fill(22, k.slice(u16, keys * 256));
++    fill(23, v.slice(u16, keys * 256));
++    // Rows keep 1, 31, 700, 2048 and 2048 keys: a ragged last step, and spread picks.
++    const counts = [rows]u32{ 1, 31, 700, 2048, 2048 };
++    var prng = std.Random.DefaultPrng.init(24);
++    for (0..rows) |i| {
++        count.slice(u32, rows)[i] = counts[i];
++        for (0..counts[i]) |j| idx.slice(u32, rows * 2048)[i * 2048 + j] = if (i == 4) @intCast(j) else prng.random().uintLessThan(u32, keys);
++    }
++    const c: AttendCall = .{ .p = &r.p, .q = q, .k = k, .v = v, .idx = idx, .count = count, .o = o, .rows = rows };
++    _ = try r.run(&c, encodeAttend);
++    const want = try a.alloc(f32, rows * 4096);
++    defer a.free(want);
++    const p = try a.alloc(f32, 2048);
++    defer a.free(p);
++    const qs = q.slice(u16, rows * 4608);
++    const ks = k.slice(u16, keys * 256);
++    const vs = v.slice(u16, keys * 256);
++    for (0..rows) |i| for (0..16) |h| {
++        const n = counts[i];
++        var best: f32 = -std.math.inf(f32);
++        for (0..n) |j| {
++            const key = idx.slice(u32, rows * 2048)[i * 2048 + j];
++            var dot: f32 = 0;
++            for (0..256) |d| dot += float(qs[i * 4608 + h * 256 + d]) * float(ks[key * 256 + d]);
++            p[j] = dot / 16;
++            best = @max(best, p[j]);
++        }
++        var sum: f32 = 0;
++        for (p[0..n]) |*x| {
++            x.* = @exp(x.* - best);
++            sum += x.*;
++        }
++        for (0..256) |d| {
++            var acc: f32 = 0;
++            for (0..n) |j| acc += p[j] * float(vs[idx.slice(u32, rows * 2048)[i * 2048 + j] * 256 + d]);
++            want[(i * 16 + h) * 256 + d] = acc / sum;
++        }
++    };
++    try expectClose(want, @as([]const u16, o.slice(u16, rows * 4096)), 1e-2);
++}
++
++test "prompt MXFP4 experts speed at a 2048-row chunk (printed)" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const rows = 2048;
++    const pairs = rows * pk.topk;
++    const L = pk.latent;
++    const H = pk.hidden;
++    var prng = std.Random.DefaultPrng.init(9);
++    const rnd = prng.random();
++    // One weight set per expert, as the checkpoint: codes and scales back to back.
++    const per = H * L / 2 + H * L / 32;
++    const wb = try r.buffer(u8, pk.experts * 2 * per);
++    defer wb.deinit();
++    const all = wb.slice(u8, pk.experts * 2 * per);
++    for (all, 0..) |*x, i| x.* = if ((i % per) < H * L / 2) rnd.int(u8) else 124 + rnd.uintLessThan(u8, 4);
++    const table = try r.buffer(u64, 4 * pk.experts);
++    defer table.deinit();
++    for (0..pk.experts) |e| for (0..4) |j| {
++        const base = wb.gpuAddress() + e * 2 * per + (j / 2) * per;
++        table.slice(u64, 4 * pk.experts)[e * 4 + j] = base + if (j % 2 == 1) @as(u64, H * L / 2) else 0;
++    };
++    const ids = try r.buffer(u32, pairs);
++    defer ids.deinit();
++    const wts = try r.buffer(f32, pairs);
++    defer wts.deinit();
++    for (0..rows) |i| {
++        var used: [pk.experts]bool = @splat(false);
++        for (0..pk.topk) |k| {
++            var e = rnd.uintLessThan(u32, pk.experts);
++            while (used[e]) e = (e + 1) % pk.experts;
++            used[e] = true;
++            ids.slice(u32, pairs)[i * pk.topk + k] = e;
++            wts.slice(f32, pairs)[i * pk.topk + k] = 0.1;
++        }
++    }
++    const rin = try r.buffer(u16, rows * L);
++    defer rin.deinit();
++    fill(10, rin.slice(u16, rows * L));
++    const tiles = pk.maxTiles(rows);
++    var bufs: [7]mtl.Buffer = undefined;
++    const lens = [7]usize{ pk.experts * 4, tiles * 16, pairs * 4, (pairs + pk.tile) * L * 2, (pairs + pk.tile) * H * 2, pairs * L * 4, rows * L * 2 };
++    for (&bufs, lens) |*b, n| b.* = try r.buffer(u8, n);
++    defer for (bufs) |b| b.deinit();
++    const g: pk.Grouped = .{
++        .r = .{ .buf = rin },
++        .out = .{ .buf = bufs[6] },
++        .weights = .{ .buf = wts },
++        .table = .{ .buf = table },
++        .sorted = .{ .starts = .{ .buf = bufs[0] }, .tiles = .{ .buf = bufs[1] }, .order = .{ .buf = bufs[2] } },
++        .xg = .{ .buf = bufs[3] },
++        .act = .{ .buf = bufs[4] },
++        .y = .{ .buf = bufs[5] },
++    };
++    const res = [_]mtl.Buffer{wb};
++    const ctx: MoeCall = .{ .p = &r.p, .g = g, .ids = .{ .buf = ids }, .rows = rows, .weights = &res };
++    _ = try r.run(&ctx, encodeMoe);
++    var s: f64 = 0;
++    for (0..5) |_| s += try r.run(&ctx, encodeMoe) / 5;
++    std.debug.print("mxfp4 experts {d} rows: {d:.2} ms, {d:.1} TFLOP/s\n", .{ rows, s * 1e3, 4.0 * pairs * L * H / s / 1e12 });
++}
++
++const gdp = @import("metal_gdp.zig");
++
++const RecurCall = struct { p: *const pk.Pipelines, g: *const gdp.Pipelines, bufs: [5]mtl.Buffer, state: mtl.Buffer, o: mtl.Buffer, rows: u32, prompt: bool };
++
++fn encodeRecur(c: *const RecurCall, enc: mtl.ComputeEncoder) void {
++    const b = c.bufs;
++    if (c.prompt) return pk.encodeRecur(c.p, enc, .{ .buf = b[0] }, .{ .buf = b[4] }, .{ .buf = b[1] }, .{ .buf = b[2] }, .{ .buf = c.state }, .{ .buf = c.o }, c.rows);
++    gdp.encodeRecur(c.g, enc, .{ .buf = b[0] }, .{ .buf = b[1] }, .{ .buf = b[2] }, .{ .buf = c.state }, .{ .buf = c.o }, c.rows, null);
++}
++
++test "prompt GDP recurrence matches the decode kernel within fp32 order" {
++    var r = try Rig.init();
++    defer r.deinit();
++    var gp = try gdp.Pipelines.load(r.device);
++    defer gp.deinit();
++    const rows = 2000;
++    const C = gdp.channels;
++    var prng = std.Random.DefaultPrng.init(31);
++    const rnd = prng.random();
++    var bufs: [5]mtl.Buffer = undefined;
++    bufs[0] = try r.buffer(u16, rows * C);
++    bufs[1] = try r.buffer(f32, rows * 24);
++    bufs[2] = try r.buffer(f32, rows * 72);
++    bufs[3] = try r.buffer(f32, 24 * 64 * 128);
++    bufs[4] = try r.buffer(f32, rows * 24 * 4 * 128);
++    defer for (bufs) |b| b.deinit();
++    fill(32, bufs[0].slice(u16, rows * C));
++    for (bufs[1].slice(f32, rows * 24)) |*x| x.* = -rnd.float(f32) * 0.5;
++    for (bufs[2].slice(f32, rows * 72)) |*x| x.* = rnd.float(f32);
++    for (bufs[3].slice(f32, 24 * 64 * 128)) |*x| x.* = rnd.float(f32) - 0.5;
++    var outs: [2][2]mtl.Buffer = undefined;
++    for (&outs, 0..) |*x, i| {
++        x[0] = try r.buffer(f32, 24 * 64 * 128);
++        @memcpy(x[0].slice(f32, 24 * 64 * 128), bufs[3].slice(f32, 24 * 64 * 128));
++        x[1] = try r.buffer(u16, rows * 1536);
++        const c: RecurCall = .{ .p = &r.p, .g = &gp, .bufs = bufs, .state = x[0], .o = x[1], .rows = rows, .prompt = i == 1 };
++        const s = try r.run(&c, encodeRecur);
++        std.debug.print("gdp recurrence {s}, {d} rows: {d:.3} ms\n", .{ if (i == 1) "prompt" else "decode", rows, s * 1e3 });
++    }
++    defer for (outs) |x| for (x) |b| b.deinit();
++    const want = try testing.allocator.alloc(f32, rows * 1536);
++    defer testing.allocator.free(want);
++    for (want, outs[0][1].slice(u16, rows * 1536)) |*w, x| w.* = float(x);
++    try expectClose(want, @as([]const u16, outs[1][1].slice(u16, rows * 1536)), 2e-2);
++    try expectClose(outs[0][0].slice(f32, 24 * 64 * 128), @as([]const f32, outs[1][0].slice(f32, 24 * 64 * 128)), 1e-4);
++}
+diff --git a/zig/src/families/mistral5/metal_prompt_tfq.zig b/zig/src/families/mistral5/metal_prompt_tfq.zig
+new file mode 100644
+index 000000000..dfa2e0a84
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_prompt_tfq.zig
+@@ -0,0 +1,184 @@
++//! A TFQ pack's TFP6 tensors over prompt chunks: dense projections with A8 inputs, experts bucketed by expert.
++const std = @import("std");
++const mtl = @import("metal");
++const sources = @import("kernel_sources");
++const tfq = @import("metal_tfq.zig");
++const tk = @import("metal_tfq_kernels.zig");
++
++const format = @import("core").tfq6_format;
++const Meta = tfq.Meta;
++const Shard = tfq.Shard;
++
++pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
++
++/// Matches Tfq6Params in tfq6.metal.
++const Params = extern struct {
++    rows: u32,
++    n: u32,
++    k: u32,
++    orig_n: u32,
++    orig_k: u32,
++    ldx: u32,
++    ldo: u32,
++    rate_x2: u32,
++    has_su: u32,
++    has_sv: u32,
++    is_mixed: u32,
++    add_res: u32 = 0,
++    n_experts: u32 = 1,
++    row_off: u32 = 0,
++    k_off: u32 = 0,
++    pad0: u32 = 0,
++};
++
++/// Matches Tfq6MoeParams and Tfq6MoeBucketParams in tfq6.metal; `eps` carries the activation clamp here.
++const MoeParams = extern struct { rows: u32, top_k: u32, n: u32, k: u32, orig_n: u32, orig_k: u32, add_res: u32 = 0, eps: f32 = 0 };
++const BucketParams = extern struct { rows: u32, top_k: u32, n_experts: u32, tile_bm: u32 };
++
++comptime {
++    if (@sizeOf(Params) != 64 or @sizeOf(MoeParams) != 32) @compileError("TFP6 launch ABI changed");
++}
++
++/// Picks a bucketed expert tile holds (TFQ6_MOE_TILE_BM).
++pub const tile = 16;
++
++/// Tiles the bucket writes for `pairs` picks over `experts` experts.
++pub fn maxTiles(pairs: u32, experts: u32) u32 {
++    return (pairs + tile - 1) / tile + experts;
++}
++
++pub const Out = enum { bf16, f32 };
++const rates = [_][]const u8{ "", "_r6", "_r7", "_r8" };
++const fixed = [_][]const u8{ "tfq6_fwht128_x_a8_bf16", "tfq6_moe_bucket_tokens", "m5p_moe_up_clamp_batched_a8", "tfq6_moe_down_batched_a8" };
++/// `fixed`, then the prefill GEMMs by output type and rate build.
++const names = blk: {
++    var out: [fixed.len + 2 * rates.len][]const u8 = undefined;
++    out[0..fixed.len].* = fixed;
++    var i = fixed.len;
++    for ([2][]const u8{ "bf16", "f32" }) |t| for (rates) |rate| {
++        out[i] = "tfq6_prefill_a8_" ++ t ++ rate;
++        i += 1;
++    };
++    break :blk out;
++};
++
++pub const Pipelines = struct {
++    all: [names.len]mtl.Pipeline,
++
++    pub fn load(device: mtl.Device) !Pipelines {
++        const lib = try mtl.Library.fromSource(device, sources.mistral5_prompt_tfq, mtl.CompileOptions.mlx());
++        defer lib.deinit();
++        var p: Pipelines = undefined;
++        var made: usize = 0;
++        errdefer for (p.all[0..made]) |x| x.deinit();
++        for (&p.all, names) |*x, name| {
++            x.* = try mtl.Pipeline.init(device, lib, name, false);
++            made += 1;
++        }
++        return p;
++    }
++
++    pub fn deinit(p: *Pipelines) void {
++        for (p.all) |x| x.deinit();
++    }
++
++    fn get(p: *const Pipelines, comptime name: []const u8) mtl.Pipeline {
++        inline for (fixed, 0..) |n, i| if (comptime std.mem.eql(u8, n, name)) return p.all[i];
++        unreachable;
++    }
++
++    fn dense(p: *const Pipelines, out: Out, rate: usize) mtl.Pipeline {
++        return p.all[fixed.len + @as(usize, @backingInt(out)) * rates.len + rate];
++    }
++};
++
++fn rateBuild(m: Meta) usize {
++    if (m.isMixed()) return 0;
++    return switch (m.rate_x2) {
++        6, 7, 8 => m.rate_x2 - 5,
++        else => 0,
++    };
++}
++
++/// A dense call's buffers: x [rows, ldx] bf16, y [rows, ldy]; scratch xq [rows, k] i8, xs [rows, k / 128] f32.
++pub const Linear = struct { x: Ref, ldx: u32, xq: Ref, xs: Ref, y: Ref, ldy: u32, out: Out };
++
++/// y [rows, n] = x [rows, k] W^T for the TFP6 tensor `m`: x rotated and quantized to int8 a 128-block, then NAX GEMM.
++pub fn encodeLinear(p: *const Pipelines, enc: mtl.ComputeEncoder, shard: *const Shard, m: Meta, b: Linear, rows: u32) void {
++    std.debug.assert(b.ldx >= m.origC() and b.ldy >= m.origR());
++    const h = shard.view.header;
++    const buf = shard.buf.?;
++    const a: Params = .{
++        .rows = rows,
++        .n = m.r,
++        .k = m.c,
++        .orig_n = m.origR(),
++        .orig_k = m.origC(),
++        .ldx = b.ldx,
++        .ldo = b.ldy,
++        .rate_x2 = m.rate_x2,
++        .has_su = @intFromBool(m.hasSu()),
++        .has_sv = @intFromBool(m.hasSv()),
++        .is_mixed = @intFromBool(m.isMixed()),
++    };
++    const su: usize = if (m.hasSu()) @intCast(h.off_su_sv + @as(u64, m.su_off) * 2) else 0;
++    const sv: usize = if (m.hasSv()) @intCast(h.off_su_sv + @as(u64, m.sv_off) * 2) else 0;
++    enc.setPipeline(p.get("tfq6_fwht128_x_a8_bf16"));
++    enc.setBuffer(b.x.buf, b.x.off, 0);
++    enc.setBuffer(buf, su, 1);
++    enc.setBuffer(b.xq.buf, b.xq.off, 2);
++    enc.setBuffer(b.xs.buf, b.xs.off, 3);
++    enc.setValue(a, 4);
++    enc.dispatchGroups(mtl.Size.of(m.c / 128, rows, 1), mtl.Size.of(32, 1, 1));
++    enc.barrier();
++    const rb: usize = if (m.isMixed()) @intCast(m.block_meta_off) else 0;
++    const woffs: usize = if (m.isMixed()) @intCast(m.block_meta_off + format.alignUp8(m.r / 128)) else 0;
++    enc.setPipeline(p.dense(b.out, rateBuild(m)));
++    enc.setBuffer(buf, @intCast(h.off_weights + m.word_off * 4), 0);
++    enc.setBuffer(buf, @intCast(h.off_scales + @as(u64, m.sc_off) * 2), 1);
++    enc.setBuffer(b.xq.buf, b.xq.off, 2);
++    enc.setBuffer(b.xs.buf, b.xs.off, 3);
++    enc.setBuffer(b.y.buf, b.y.off, 4);
++    enc.setBuffer(buf, sv, 5);
++    enc.setBuffer(buf, rb, 6);
++    enc.setBuffer(buf, woffs, 7);
++    enc.setValue(a, 8);
++    enc.dispatchGroups(mtl.Size.of(m.r / 128, (rows + 63) / 64, 1), mtl.Size.of(256, 1, 1));
++}
++
++/// r [rows, latent] bf16, ids [rows, topk]; bucket scratch; act [picks, hidden] bf16, y [picks, latent] f32 by pick.
++pub const Experts = struct { r: Ref, ids: Ref, tiles: Ref, slots: Ref, act: Ref, y: Ref };
++
++/// E5 on the pack's TFP6 experts: y[pick] = W2_e relu(c tanh(W1_e r / c))^2, picks bucketed by expert.
++pub fn encodeExperts(p: *const Pipelines, enc: mtl.ComputeEncoder, e: tk.Experts, b: Experts, rows: u32, topk: u32, hidden: u32, latent: u32, clamp: f32) void {
++    const h = e.shard.view.header;
++    const buf = e.shard.buf.?;
++    const tiles = maxTiles(rows * topk, e.experts);
++    enc.setPipeline(p.get("tfq6_moe_bucket_tokens"));
++    enc.setBuffer(b.ids.buf, b.ids.off, 0);
++    enc.setBuffer(b.tiles.buf, b.tiles.off, 1);
++    enc.setBuffer(b.slots.buf, b.slots.off, 2);
++    enc.setValue(BucketParams{ .rows = rows, .top_k = topk, .n_experts = e.experts, .tile_bm = tile }, 3);
++    enc.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
++    enc.barrier();
++    for ([2]bool{ true, false }) |up| {
++        const n = if (up) hidden else latent;
++        const k = if (up) latent else hidden;
++        if (up) enc.setPipeline(p.get("m5p_moe_up_clamp_batched_a8")) else enc.setPipeline(p.get("tfq6_moe_down_batched_a8"));
++        enc.setBuffer(buf, @intCast(h.off_weights), 0);
++        enc.setBuffer(buf, @intCast(h.off_scales), 1);
++        enc.setBuffer(buf, @intCast(h.off_su_sv), 2);
++        enc.setBuffer(buf, 0, 3);
++        enc.setBuffer(buf, 0, 4);
++        enc.setBuffer(e.descs, if (up) 0 else e.experts * @sizeOf(tfq.ExpertDesc), 5);
++        const x = if (up) b.r else b.act;
++        const y = if (up) b.act else b.y;
++        enc.setBuffer(x.buf, x.off, 6);
++        enc.setBuffer(b.tiles.buf, b.tiles.off, 7);
++        enc.setBuffer(b.slots.buf, b.slots.off, 8);
++        enc.setBuffer(y.buf, y.off, 9);
++        enc.setValue(MoeParams{ .rows = rows, .top_k = topk, .n = n, .k = k, .orig_n = n, .orig_k = k, .eps = clamp }, 10);
++        enc.dispatchGroups(mtl.Size.of(tiles, n / 128, 1), mtl.Size.of(256, 1, 1));
++        enc.barrier();
++    }
++}
+diff --git a/zig/src/families/mistral5/metal_tests.zig b/zig/src/families/mistral5/metal_tests.zig
+index 5c809ccc3..5968d17ff 100644
+--- a/zig/src/families/mistral5/metal_tests.zig
++++ b/zig/src/families/mistral5/metal_tests.zig
+@@ -11,4 +11,6 @@ test {
+     _ = @import("metal_window_test.zig");
+     _ = @import("metal_mtp_test.zig");
+     _ = @import("metal_vision_test.zig");
++    _ = @import("metal_prompt_test.zig");
++    _ = @import("metal_prompt_model_test.zig");
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 05d2a7c18..946500b4d 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -353,7 +353,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_REPEAT", .scope = .flashnext, .kind = .size, .forms = "a whole decode repeat count (default 1)" },
+     .{ .name = "TF_FLASHNEXT_SEED", .scope = .flashnext, .kind = .u64, .blank_default = false, .forms = "a whole unsigned 64-bit sampling seed (unset keeps sampling off)" },
+ } ++ @import("environment_deepseek.zig").rules(Rule) ++ @import("environment_nemotron_rules.zig").rules ++ @import("environment_remote.zig").rules(Rule) ++ @import("environment_qwen4_lazy.zig").rules(Rule) ++ @import("environment_tp_nap.zig").rules(Rule);
+-pub const rules = stock_rules ++ @import("environment_load_direct.zig").rules(Rule) ++ @import("environment_safe_rules.zig").rules ++ @import("environment_dsv41_rules.zig").rules ++ @import("environment_inkling2_rules.zig").rules(Rule) ++ @import("environment_stage_rules.zig").rules ++ @import("environment_flashnext_rules.zig").rules ++ @import("environment_loop_rules.zig").rules ++ @import("environment_ernie5_5_rules.zig").rules ++ @import("environment_adaptive.zig").rules ++ @import("environment_qwen4_exl3_rules.zig").rules ++ @import("environment_path_b_rules.zig").rules ++ @import("environment_vulkan_rules.zig").rules;
++pub const rules = stock_rules ++ @import("environment_load_direct.zig").rules(Rule) ++ @import("environment_safe_rules.zig").rules ++ @import("environment_dsv41_rules.zig").rules ++ @import("environment_inkling2_rules.zig").rules(Rule) ++ @import("environment_stage_rules.zig").rules ++ @import("environment_flashnext_rules.zig").rules ++ @import("environment_loop_rules.zig").rules ++ @import("environment_ernie5_5_rules.zig").rules ++ @import("environment_adaptive.zig").rules ++ @import("environment_qwen4_exl3_rules.zig").rules ++ @import("environment_path_b_rules.zig").rules ++ @import("environment_vulkan_rules.zig").rules ++ @import("environment_mistral5_rules.zig").rules;
+ /// An alias the server refuses at `version` (semantic versions; a pre-release is before its release), else null.
+ pub fn retired(name: []const u8, version: []const u8) ?Rule {
+     for (rules) |r| if (std.mem.eql(u8, name, r.name)) {
+diff --git a/zig/src/platform/environment_mistral5_rules.zig b/zig/src/platform/environment_mistral5_rules.zig
+new file mode 100644
+index 000000000..3140257e8
+--- /dev/null
++++ b/zig/src/platform/environment_mistral5_rules.zig
+@@ -0,0 +1,21 @@
++//! Mistral 5 TF_M5_* registry rows and their valid parse cases, split from environment.zig's 600-line table.
++const Rule = @import("environment.zig").Rule;
++
++pub const rules = [_]Rule{
++    .{ .name = "TF_M5_PROMPT_CHUNK", .scope = .metal, .kind = .size, .max = 8192, .forms = "a whole row count up to 8192 (unset, blank or 16 and below: off): Mistral 5 prompt chunks past 16 rows on GEMMs and grouped experts, not bit-exact with decode-sized calls" },
++    .{ .name = "TF_M5_PROMPT_SCORES_MIB", .scope = .metal, .kind = .mib, .forms = "a positive whole MiB count, or empty for 256 MiB: the indexer score scratch of Mistral 5 prompt chunks" },
++};
++
++pub fn cases(comptime Case: type) @TypeOf(Cases(Case).all) {
++    return Cases(Case).all;
++}
++
++fn Cases(comptime Case: type) type {
++    return struct {
++        const all = [_]Case{
++            .{ .name = "TF_M5_PROMPT_CHUNK", .raw = "0", .n = 0 },
++            .{ .name = "TF_M5_PROMPT_CHUNK", .raw = "2048", .n = 2048 },
++            .{ .name = "TF_M5_PROMPT_SCORES_MIB", .raw = "256", .n = 256 },
++        };
++    };
++}
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index 1b7059c28..19dc32597 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -579,7 +579,7 @@ pub const valid = [_]Case{
+     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "0", .n = 0 },
+     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "4", .n = 4 },
+     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "4294967295", .n = std.math.maxInt(u32) },
+-} ++ @import("environment_exl3_small_m_valid.zig").cases(Case) ++ @import("environment_load_direct.zig").cases(Case) ++ @import("environment_inkling2_valid.zig").cases(Case) ++ @import("environment_glm_kv_valid.zig").cases(Case) ++ @import("environment_copy_cap_valid.zig").cases(Case) ++ @import("environment_qwen4_exl3_valid.zig").cases(Case) ++ @import("environment_switch_valid.zig").cases(Case) ++ @import("environment_lilicorr_valid.zig").cases(Case) ++ @import("environment_xpu_valid.zig").cases(Case) ++ @import("environment_xpu_ctrl_valid.zig").cases(Case) ++ @import("environment_vulkan_valid.zig").cases(Case) ++ @import("environment_cuda_volta_valid.zig").cases(Case) ++ @import("environment_qwen3_one_row_valid.zig").cases(Case) ++ @import("environment_qwen4_fast_valid.zig").cases(Case) ++ @import("environment_dense_rows_valid.zig").cases(Case) ++ @import("environment_stage_valid.zig").cases(Case) ++ @import("environment_qwen27_bytes_valid.zig").cases(Case) ++ @import("environment_cpu_valid.zig").cases(Case) ++ @import("environment_xpu_q4fast_valid.zig").cases(Case) ++ @import("environment_xpu_prefill_valid.zig").cases(Case) ++ @import("environment_recall_valid.zig").cases(Case) ++ @import("environment_remote.zig").validCases(Case) ++ @import("environment_bf16_matvec_valid.zig").cases(Case) ++ @import("environment_inkling2_serial_valid.zig").cases(Case) ++ @import("environment_dsv41_csa2_valid.zig").cases(Case) ++ @import("environment_exl3_fast_valid.zig").cases(Case) ++ @import("environment_qwen4_lazy.zig").cases(Case) ++ @import("environment_qmmf_exact_valid.zig").cases(Case) ++ @import("environment_step5_valid.zig").cases(Case) ++ @import("environment_glm_mtp_chain_valid.zig").cases(Case) ++ @import("environment_qwen27_twins_valid.zig").cases(Case) ++ @import("environment_glm_boundary_valid.zig").cases(Case) ++ @import("environment_round_valid.zig").cases(Case) ++ @import("environment_loop_valid.zig").cases(Case) ++ @import("environment_xpu_df2_valid.zig").cases(Case) ++ @import("environment_nvfp4_prefill_valid.zig").cases(Case) ++ @import("environment_qmmf_sk1_valid.zig").cases(Case) ++ @import("environment_xpu_tp_spin_valid.zig").cases(Case) ++ @import("environment_ernie5_5_valid.zig").cases(Case) ++ @import("environment_pair_valid.zig").cases(Case) ++ @import("environment_prefill_between_valid.zig").cases(Case) ++ @import("environment_adaptive.zig").cases(Case) ++ @import("environment_hip_exl3_valid.zig").cases(Case) ++ @import("environment_draft_vocab_valid.zig").cases(Case) ++ @import("environment_qwen35_tail_valid.zig").cases(Case) ++ @import("environment_qwen35_anchor_valid.zig").cases(Case) ++ @import("environment_path_b_valid.zig").cases(Case) ++ @import("environment_tp_nap.zig").cases(Case) ++ @import("environment_head_screen_valid.zig").cases(Case);
++} ++ @import("environment_exl3_small_m_valid.zig").cases(Case) ++ @import("environment_load_direct.zig").cases(Case) ++ @import("environment_inkling2_valid.zig").cases(Case) ++ @import("environment_glm_kv_valid.zig").cases(Case) ++ @import("environment_copy_cap_valid.zig").cases(Case) ++ @import("environment_qwen4_exl3_valid.zig").cases(Case) ++ @import("environment_switch_valid.zig").cases(Case) ++ @import("environment_lilicorr_valid.zig").cases(Case) ++ @import("environment_xpu_valid.zig").cases(Case) ++ @import("environment_xpu_ctrl_valid.zig").cases(Case) ++ @import("environment_vulkan_valid.zig").cases(Case) ++ @import("environment_mistral5_rules.zig").cases(Case) ++ @import("environment_cuda_volta_valid.zig").cases(Case) ++ @import("environment_qwen3_one_row_valid.zig").cases(Case) ++ @import("environment_qwen4_fast_valid.zig").cases(Case) ++ @import("environment_dense_rows_valid.zig").cases(Case) ++ @import("environment_stage_valid.zig").cases(Case) ++ @import("environment_qwen27_bytes_valid.zig").cases(Case) ++ @import("environment_cpu_valid.zig").cases(Case) ++ @import("environment_xpu_q4fast_valid.zig").cases(Case) ++ @import("environment_xpu_prefill_valid.zig").cases(Case) ++ @import("environment_recall_valid.zig").cases(Case) ++ @import("environment_remote.zig").validCases(Case) ++ @import("environment_bf16_matvec_valid.zig").cases(Case) ++ @import("environment_inkling2_serial_valid.zig").cases(Case) ++ @import("environment_dsv41_csa2_valid.zig").cases(Case) ++ @import("environment_exl3_fast_valid.zig").cases(Case) ++ @import("environment_qwen4_lazy.zig").cases(Case) ++ @import("environment_qmmf_exact_valid.zig").cases(Case) ++ @import("environment_step5_valid.zig").cases(Case) ++ @import("environment_glm_mtp_chain_valid.zig").cases(Case) ++ @import("environment_qwen27_twins_valid.zig").cases(Case) ++ @import("environment_glm_boundary_valid.zig").cases(Case) ++ @import("environment_round_valid.zig").cases(Case) ++ @import("environment_loop_valid.zig").cases(Case) ++ @import("environment_xpu_df2_valid.zig").cases(Case) ++ @import("environment_nvfp4_prefill_valid.zig").cases(Case) ++ @import("environment_qmmf_sk1_valid.zig").cases(Case) ++ @import("environment_xpu_tp_spin_valid.zig").cases(Case) ++ @import("environment_ernie5_5_valid.zig").cases(Case) ++ @import("environment_pair_valid.zig").cases(Case) ++ @import("environment_prefill_between_valid.zig").cases(Case) ++ @import("environment_adaptive.zig").cases(Case) ++ @import("environment_hip_exl3_valid.zig").cases(Case) ++ @import("environment_draft_vocab_valid.zig").cases(Case) ++ @import("environment_qwen35_tail_valid.zig").cases(Case) ++ @import("environment_qwen35_anchor_valid.zig").cases(Case) ++ @import("environment_path_b_valid.zig").cases(Case) ++ @import("environment_tp_nap.zig").cases(Case) ++ @import("environment_head_screen_valid.zig").cases(Case);
+ 
+ /// Flash Next defaults by backend and applegpu_gN generation; registered 0/1 values override every case.
+ pub const gx_shared_defaults = [_]struct { backend: []const u8, generation: u32 = 0, enabled: bool }{
+diff --git a/zig/tools/mistral5_positions.zig b/zig/tools/mistral5_positions.zig
+index 6984e48c7..159412d5b 100644
+--- a/zig/tools/mistral5_positions.zig
++++ b/zig/tools/mistral5_positions.zig
+@@ -16,8 +16,8 @@ pub fn readRows(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]Row {
+     return out.items;
+ }
+ 
+-/// Each row from an empty stream, `chunk` ids a call; position p scores ids[p] by fp32 log-softmax of the prior logits.
+-pub fn dump(a: std.mem.Allocator, io: std.Io, f: *m5.forward.Forward, rows: []const Row, chunk: u32, top: usize, path: []const u8) !void {
++/// Each row from an empty stream, `chunk` ids a call (`wide` past 16 rows); p scores ids[p] by fp32 log-softmax.
++pub fn dump(a: std.mem.Allocator, io: std.Io, f: *m5.forward.Forward, wide: ?*m5.prompt.Prompt, rows: []const Row, chunk: u32, top: usize, path: []const u8) !void {
+     var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+     defer file.close(io);
+     const vocab = f.m.config.vocab;
+@@ -29,11 +29,11 @@ pub fn dump(a: std.mem.Allocator, io: std.Io, f: *m5.forward.Forward, rows: []co
+         var at: usize = 0;
+         while (at < r.ids.len) {
+             const n = @min(chunk, r.ids.len - at);
+-            const out = try f.step(r.ids[at..][0..n]);
++            const out = if (wide != null and n > m5.forward.max_rows) try wide.?.stepAll(f, r.ids[at..][0..n]) else (try f.step(r.ids[at..][0..n])).logits;
+             for (0..n) |i| {
+                 const p = at + i + 1;
+                 if (p >= r.ids.len) break;
+-                const logits = out.logits[i * vocab ..][0..vocab];
++                const logits = out[i * vocab ..][0..vocab];
+                 const lse = logSumExp(logits);
+                 topK(logits, best);
+                 const w = &buf.writer;
+diff --git a/zig/tools/mistral5_run.zig b/zig/tools/mistral5_run.zig
+index b592b4db7..52a234fe8 100644
+--- a/zig/tools/mistral5_run.zig
++++ b/zig/tools/mistral5_run.zig
+@@ -4,13 +4,15 @@ const m5 = @import("mistral5_metal");
+ const positions_dump = @import("mistral5_positions.zig");
+ 
+ const usage =
+-    \\usage: tf-mistral5-run <snapshot> (--ids 1,2599,... | --ref ref.json) [--new 16] [--chunk 16] [--stop id]
++    \\usage: tf-mistral5-run <snapshot> (--ids 1,2599,... | --ids-file ids.txt | --ref ref.json) [--new 16] [--chunk 16] [--stop id]
+     \\                      [--context 4096] [--json out.json] [--logits out.f32]
+     \\       tf-mistral5-run <snapshot> --rows rows.jsonl --positions out.jsonl [--top 32] [--chunk 16]
+     \\  --profile N: after the decode, N more tokens with each stage on its own command buffer; GPU ms by stage
+     \\  --ref reads prompt_ids from a tools/ref dump; --json writes ids, top-20 logits a position and timings
+     \\  --logits writes every position's fp32 logits [positions, vocab], little-endian, for KL against another run
+     \\  --stop ends the decode after that id; --rows scores frozen rows teacher-forced, kl_score.py's position lines
++    \\  --prompt N: prompt chunks of N rows (17-8192) on the prompt path (GEMMs, grouped experts); prefill records the last row
++    \\  --scores-mib M: the prompt path's indexer score scratch (default 256); --profile-prompt: GPU ms by prompt stage
+     \\
+ ;
+ 
+@@ -29,6 +31,9 @@ const Args = struct {
+     positions: ?[]const u8 = null,
+     top: usize = 32,
+     profile: u32 = 0,
++    prompt: u32 = 0,
++    scores_mib: usize = 256,
++    profile_prompt: bool = false,
+ };
+ 
+ /// One position's record: the id fed there and the top 20 [id, logit] for the next token.
+@@ -51,11 +56,20 @@ pub fn main(init: std.process.Init) !void {
+     defer st.deinit();
+     var f = try m5.forward.Forward.init(m, &st);
+     defer f.deinit();
++    var kernels: ?m5.prompt.Kernels = null;
++    defer if (kernels) |*k| k.deinit();
++    var wide: ?m5.prompt.Prompt = null;
++    defer if (wide) |*w| w.deinit();
++    if (args.prompt > 0) {
++        kernels = try m5.prompt.Kernels.load(m) orelse return error.NoTensorUnits;
++        wide = try m5.prompt.Prompt.init(m, &kernels.?, args.prompt, args.context, args.scores_mib << 20);
++    }
++    const chunk = if (args.prompt > 0) args.prompt else args.chunk;
+     if (args.rows) |path| {
+         const rows = try positions_dump.readRows(a, io, path);
+         const t = now(io);
+-        try positions_dump.dump(a, io, &f, rows, args.chunk, args.top, args.positions.?);
+-        std.debug.print("{d} rows in {d:.1} s ({d}-row chunks) -> {s}\n", .{ rows.len, now(io) - t, args.chunk, args.positions.? });
++        try positions_dump.dump(a, io, &f, if (wide) |*w| w else null, rows, chunk, args.top, args.positions.?);
++        std.debug.print("{d} rows in {d:.1} s ({d}-row chunks) -> {s}\n", .{ rows.len, now(io) - t, chunk, args.positions.? });
+         return;
+     }
+     const vocab = m.config.vocab;
+@@ -63,9 +77,22 @@ pub fn main(init: std.process.Init) !void {
+     var all: std.ArrayList(f32) = .empty;
+ 
+     // Prefill: every prompt row's logits are recorded; the last row gives the first new token.
++    var prof: m5.forward.Profile = .{};
++    if (args.profile_prompt) f.prof = &prof;
+     const t0 = now(io);
+     var next: u32 = 0;
+     var at: usize = 0;
++    while (wide != null and args.ids.len - at > m5.forward.max_rows) {
++        const n = @min(args.prompt, args.ids.len - at);
++        try wide.?.step(&f, args.ids[at..][0..n], &.{}, null, .last);
++        try positions.append(a, record(args.ids[at + n - 1], f.host(f32, .logits)[0..vocab]));
++        if (args.logits != null) try all.appendSlice(a, f.host(f32, .logits)[0..vocab]);
++        next = f.host(u32, .out_ids)[0];
++        at += n;
++        std.debug.print("\rprompt {d} / {d} rows, {d:.1} s", .{ at, args.ids.len, now(io) - t0 });
++    }
++    if (wide != null) std.debug.print("\n", .{});
++    f.prof = null;
+     while (at < args.ids.len) {
+         const n = @min(args.chunk, args.ids.len - at);
+         const out = try f.step(args.ids[at..][0..n]);
+@@ -90,11 +117,12 @@ pub fn main(init: std.process.Init) !void {
+         if (args.stop == id.*) break;
+     }
+     new = new[0..made];
++    if (args.profile_prompt) printProfile(&prof, "prompt", 1);
+     const decode = now(io) - t1;
+     if (args.profile > 0) try profile(&f, next, args.profile);
+     const per_token = if (made > 0) decode / @as(f64, @floatFromInt(made)) else 0;
+ 
+-    std.debug.print("prompt {d} tokens, prefill {d:.3} s ({d}-row chunks)\n", .{ args.ids.len, prefill, args.chunk });
++    std.debug.print("prompt {d} tokens, prefill {d:.3} s ({d}-row chunks, {d:.1} tokens/s)\n", .{ args.ids.len, prefill, chunk, @as(f64, @floatFromInt(args.ids.len)) / prefill });
+     std.debug.print("new ids:", .{});
+     for (new) |id| std.debug.print(" {d}", .{id});
+     std.debug.print("\ndecode {d:.1} ms a token over {d} tokens\n", .{ per_token * 1000, made });
+@@ -116,16 +144,21 @@ fn profile(f: *m5.forward.Forward, first: u32, n: u32) !void {
+     defer f.prof = null;
+     var next = first;
+     for (0..n) |_| next = (try f.step(&.{next})).ids[0];
++    printProfile(&p, "tokens", n);
++}
++
++/// Stages by GPU time, largest first, per unit of `n`.
++fn printProfile(p: *const m5.forward.Profile, unit: []const u8, n: u32) void {
+     var order: [m5.forward.Profile.max_stages]usize = undefined;
+     for (order[0..p.n], 0..) |*o, i| o.* = i;
+-    std.mem.sort(usize, order[0..p.n], &p, struct {
++    std.mem.sort(usize, order[0..p.n], p, struct {
+         fn gt(q: *const m5.forward.Profile, x: usize, y: usize) bool {
+             return q.seconds[x] > q.seconds[y];
+         }
+     }.gt);
+     var total: f64 = 0;
+     for (p.seconds[0..p.n]) |s| total += s;
+-    std.debug.print("profile over {d} tokens: {d:.2} ms a token of GPU time, stages on their own command buffers\n", .{ n, total * 1e3 / @as(f64, @floatFromInt(n)) });
++    std.debug.print("profile over {d} {s}: {d:.2} ms of GPU time each, stages on their own command buffers\n", .{ n, unit, total * 1e3 / @as(f64, @floatFromInt(n)) });
+     for (order[0..p.n]) |i| std.debug.print("  {s:<12} {d:8.3} ms  {d:5.1} %\n", .{ p.names[i], p.seconds[i] * 1e3 / @as(f64, @floatFromInt(n)), 100 * p.seconds[i] / total });
+ }
+ 
+@@ -138,6 +171,8 @@ fn parse(a: std.mem.Allocator, io: std.Io, argv: []const [:0]const u8) !Args {
+         const v = argv[i + 1];
+         if (std.mem.eql(u8, k, "--ids")) {
+             out.ids = try idList(a, v);
++        } else if (std.mem.eql(u8, k, "--ids-file")) {
++            out.ids = try idList(a, try std.Io.Dir.cwd().readFileAlloc(io, v, a, .limited(64 << 20)));
+         } else if (std.mem.eql(u8, k, "--ref")) {
+             out.ids = try refIds(a, io, v);
+         } else if (std.mem.eql(u8, k, "--new")) {
+@@ -158,6 +193,12 @@ fn parse(a: std.mem.Allocator, io: std.Io, argv: []const [:0]const u8) !Args {
+             out.positions = v;
+         } else if (std.mem.eql(u8, k, "--profile")) {
+             out.profile = try std.fmt.parseInt(u32, v, 10);
++        } else if (std.mem.eql(u8, k, "--prompt")) {
++            out.prompt = try std.fmt.parseInt(u32, v, 10);
++        } else if (std.mem.eql(u8, k, "--scores-mib")) {
++            out.scores_mib = try std.fmt.parseInt(usize, v, 10);
++        } else if (std.mem.eql(u8, k, "--profile-prompt")) {
++            out.profile_prompt = std.mem.eql(u8, v, "1");
+         } else if (std.mem.eql(u8, k, "--top")) {
+             out.top = try std.fmt.parseInt(usize, v, 10);
+         } else return error.Usage;
+@@ -165,13 +206,14 @@ fn parse(a: std.mem.Allocator, io: std.Io, argv: []const [:0]const u8) !Args {
+     if (i != argv.len or (out.rows == null) == (out.ids.len == 0) or (out.rows == null) != (out.positions == null)) return error.Usage;
+     if (out.top < 1) return error.Usage;
+     if (out.chunk < 1 or out.chunk > m5.forward.max_rows) return error.Usage;
++    if (out.prompt != 0 and (out.prompt <= m5.forward.max_rows or out.prompt > 8192)) return error.Usage;
+     if (out.ids.len + out.new > out.context) return error.ContextTooSmall;
+     return out;
+ }
+ 
+ fn idList(a: std.mem.Allocator, text: []const u8) ![]u32 {
+     var out: std.ArrayList(u32) = .empty;
+-    var it = std.mem.tokenizeAny(u8, text, ", ");
++    var it = std.mem.tokenizeAny(u8, text, ", \n");
+     while (it.next()) |x| try out.append(a, try std.fmt.parseInt(u32, x, 10));
+     return out.items;
+ }

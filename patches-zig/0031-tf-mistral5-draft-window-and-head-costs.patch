@@ -1,0 +1,222 @@
+From 2a33aa03257c017cae0e219c490194b317427296 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 02:31:19 +1100
+Subject: [PATCH 31/47] tf-mistral5-draft: window and head costs
+
+- Wall and GPU ms a round for window and head calls, and a plain step's.
+- --profile splits a drafted round's stages into window and head calls.
+- --costs: calls of 1-4 rows with and without frames, and head calls of 0-3 drafts.
+---
+ zig/tools/mistral5_draft.zig | 122 ++++++++++++++++++++++++++++-------
+ 1 file changed, 98 insertions(+), 24 deletions(-)
+
+diff --git a/zig/tools/mistral5_draft.zig b/zig/tools/mistral5_draft.zig
+index 57236f651..e687fb585 100644
+--- a/zig/tools/mistral5_draft.zig
++++ b/zig/tools/mistral5_draft.zig
+@@ -22,10 +22,25 @@ const Args = struct {
+     depth: u32 = max_depth,
+     json: ?[]const u8 = null,
+     profile: bool = false,
++    costs: bool = false,
+ };
+ 
+ /// One drafted run's rounds: rounds with every draft offered, and how many of those kept drafts 1..j.
+-const Stats = struct { rounds: u32 = 0, full: u32 = 0, accept: [max_depth]u32 = @splat(0), kept: u32 = 0 };
++const Stats = struct {
++    rounds: u32 = 0,
++    full: u32 = 0,
++    accept: [max_depth]u32 = @splat(0),
++    kept: u32 = 0,
++    /// Wall seconds in window calls and in head calls.
++    window_s: f64 = 0,
++    head_s: f64 = 0,
++    /// GPU seconds of the window and head command buffers.
++    window_gpu: f64 = 0,
++    head_gpu: f64 = 0,
++    /// With --profile: stage times of the window calls and of the head calls after the prompt.
++    window_prof: ?*m5.forward.Profile = null,
++    head_prof: ?*m5.forward.Profile = null,
++};
+ 
+ const Rig = struct {
+     m: *m5.model.Model,
+@@ -71,7 +86,7 @@ pub fn main(init: std.process.Init) !void {
+         var times: [2][]f64 = .{ try a.alloc(f64, args.reps), try a.alloc(f64, args.reps) };
+         var s: Stats = .{};
+         for (0..args.reps) |k| {
+-            times[0][k] = try runPlain(&r, ids, plain);
++            times[0][k] = try runPlain(&r, ids, plain, null);
+             s = .{};
+             times[1][k] = try runDrafted(&r, ids, drafted, args.depth, &s);
+             equal = equal and std.mem.eql(u32, plain, drafted);
+@@ -87,12 +102,19 @@ pub fn main(init: std.process.Init) !void {
+         try w.print("    {{\"prompt\": \"{s}\", \"prompt_tokens\": {d}, \"equal\": {}, \"plain_tok_s\": {d:.3}, \"drafted_tok_s\": {d:.3}, ", .{
+             name, ids.len, equal, tps[0], tps[1],
+         });
++        const per_round = 1e3 / @as(f64, @floatFromInt(@max(s.rounds, 1)));
+         try w.print("\"plain_s\": {any}, \"drafted_s\": {any}, \"rounds\": {d}, \"full_rounds\": {d}, ", .{ times[0], times[1], s.rounds, s.full });
++        try w.print("\"window_ms\": {d:.2}, \"head_ms\": {d:.2}, ", .{ s.window_s * per_round, s.head_s * per_round });
+         try w.print("\"accept\": [{d:.4}, {d:.4}, {d:.4}], \"mean_kept\": {d:.4}, \"ids\": [", .{ acc[0], acc[1], acc[2], kept });
+         for (drafted, 0..) |id, j| try w.print("{s}{d}", .{ if (j > 0) ", " else "", id });
+         try w.print("]}}{s}\n", .{if (i + 1 < args.refs.len) "," else ""});
+         if (!equal) std.debug.print("  {s}: drafted ids differ from plain\n", .{name});
++        const per = 1e3 / @as(f64, @floatFromInt(@max(s.rounds, 1)));
++        std.debug.print("  {s}: {d} rounds; a round's window {d:.1} ms ({d:.1} GPU), head {d:.1} ms ({d:.1} GPU); plain {d:.1} ms a step ({d:.1} GPU)\n", .{
++            name, s.rounds, s.window_s * per, s.window_gpu * per, s.head_s * per, s.head_gpu * per, 1e3 * median(times[0]) / @as(f64, @floatFromInt(args.new - 1)), 1e3 * plain_gpu / @as(f64, @floatFromInt(args.new - 1)),
++        });
+         if (args.profile) try profile(&r, ids, args.depth, args.new);
++        if (args.costs) try costs(&r, ids);
+     }
+     try w.writeAll("  ]\n}\n");
+     if (args.json) |path| {
+@@ -116,23 +138,35 @@ fn prefill(r: *Rig, ids: []const u32, head: bool) !u32 {
+     return next;
+ }
+ 
++/// GPU seconds of the last plain run's command buffers.
++var plain_gpu: f64 = 0;
++
+ /// One token a call; the decode's seconds after the prompt.
+-fn runPlain(r: *Rig, ids: []const u32, out: []u32) !f64 {
++fn runPlain(r: *Rig, ids: []const u32, out: []u32, prof: ?*m5.forward.Profile) !f64 {
+     out[0] = try prefill(r, ids, false);
++    r.f.prof = prof;
++    defer r.f.prof = null;
++    plain_gpu = 0;
+     const t0 = now(r.io);
+-    for (1..out.len) |k| out[k] = (try r.f.step(out[k - 1 ..][0..1])).ids[0];
++    for (1..out.len) |k| {
++        out[k] = (try r.f.step(out[k - 1 ..][0..1])).ids[0];
++        plain_gpu += r.f.cb.gpuSeconds();
++    }
+     return now(r.io) - t0;
+ }
+ 
+ /// Windows of the pending token and up to `depth` drafts; the kept prefix, then the head's next drafts.
+ fn runDrafted(r: *Rig, ids: []const u32, out: []u32, depth: u32, s: *Stats) !f64 {
+     out[0] = try prefill(r, ids, true);
++    defer r.f.prof = null;
++    r.f.prof = s.head_prof;
+     const t0 = now(r.io);
+     var drafts: [max_depth]u32 = undefined;
+     // the prompt's last row: the last call's row (len - 1) % 16
+     var y = r.f.ref(.head_y);
+     y.off += @as(usize, (ids.len - 1) % m5.forward.max_rows) * D * 2;
+     try r.h.draft(y, out[0..1], drafts[0..depth], null);
++    r.f.prof = s.window_prof;
+     var n: usize = 1;
+     while (n < out.len) {
+         const dd: u32 = @intCast(@min(depth, out.len - n - 1));
+@@ -140,7 +174,10 @@ fn runDrafted(r: *Rig, ids: []const u32, out: []u32, depth: u32, s: *Stats) !f64
+         toks[0] = out[n - 1];
+         @memcpy(toks[1..][0..dd], drafts[0..dd]);
+         const rows = dd + 1;
++        var t = now(r.io);
+         const got = if (rows == 1) try r.f.step(toks[0..1]) else try r.f.window(toks[0..rows]);
++        s.window_s += now(r.io) - t;
++        s.window_gpu += r.f.cb.gpuSeconds();
+         var k: u32 = 0;
+         while (k < dd and drafts[k] == got.ids[k]) k += 1;
+         @memcpy(out[n..][0..k], drafts[0..k]);
+@@ -157,36 +194,69 @@ fn runDrafted(r: *Rig, ids: []const u32, out: []u32, depth: u32, s: *Stats) !f64
+         var follow: [max_depth + 1]u32 = undefined;
+         @memcpy(follow[0..k], toks[1..][0..k]);
+         follow[k] = got.ids[k];
++        t = now(r.io);
++        r.f.prof = s.head_prof;
+         try r.h.draft(r.f.ref(.head_y), follow[0 .. k + 1], drafts[0..depth], null);
++        r.f.prof = s.window_prof;
++        s.head_s += now(r.io) - t;
++        s.head_gpu += r.f.cb.gpuSeconds();
+     }
+     return now(r.io) - t0;
+ }
+ 
+-/// Plain then drafted decode with every stage timed alone; GPU ms a new token by stage.
++/// Plain then drafted decode with every stage timed alone: GPU ms a plain token, and a drafted round's by call.
+ fn profile(r: *Rig, ids: []const u32, depth: u32, new: u32) !void {
+     const a = std.heap.page_allocator;
+     const out = try a.alloc(u32, new);
+     defer a.free(out);
+-    for ([_]bool{ false, true }) |drafted| {
+-        var p: m5.forward.Profile = .{};
+-        r.f.prof = &p;
+-        defer r.f.prof = null;
+-        var s: Stats = .{};
+-        _ = if (drafted) try runDrafted(r, ids, out, depth, &s) else try runPlain(r, ids, out);
+-        // the prompt's stages are in the sums too: subtract a prefill-only pass
+-        var q: m5.forward.Profile = .{};
+-        r.f.prof = &q;
+-        _ = try prefill(r, ids, drafted);
+-        var total: f64 = 0;
+-        for (p.names[0..p.n], p.seconds[0..p.n]) |nm, *sec| {
+-            for (q.names[0..q.n], q.seconds[0..q.n]) |x, y| if (std.mem.eql(u8, x, nm)) {
+-                sec.* -= y;
+-            };
+-            total += sec.*;
++    var plain: m5.forward.Profile = .{};
++    _ = try runPlain(r, ids, out, &plain);
++    show("plain, a token", &plain, new - 1);
++    var window: m5.forward.Profile = .{};
++    var head: m5.forward.Profile = .{};
++    var s: Stats = .{ .window_prof = &window, .head_prof = &head };
++    _ = try runDrafted(r, ids, out, depth, &s);
++    show("drafted window, a round", &window, s.rounds);
++    show("drafted head, a round", &head, s.rounds);
++}
++
++fn show(what: []const u8, p: *const m5.forward.Profile, n: usize) void {
++    var total: f64 = 0;
++    for (p.seconds[0..p.n]) |x| total += x;
++    const per = 1e3 / @as(f64, @floatFromInt(@max(n, 1)));
++    std.debug.print("  profile {s}: {d:.2} GPU ms\n", .{ what, total * per });
++    for (p.names[0..p.n], p.seconds[0..p.n]) |nm, sec| std.debug.print("    {s:<12} {d:8.3} ms\n", .{ nm, sec * per });
++}
++
++/// Wall and GPU ms of calls of 1-4 rows after the prompt: plain steps, then windows with frames kept to one row.
++fn costs(r: *Rig, ids: []const u32) !void {
++    const toks = [4]u32{ 1010, 1032, 1032, 1032 };
++    for ([_]bool{ false, true }) |framed| for (1..5) |w| {
++        _ = try prefill(r, ids, false);
++        var wall: [5]f64 = undefined;
++        var gpu: [5]f64 = undefined;
++        for (&wall, &gpu) |*x, *g| {
++            const t = now(r.io);
++            _ = if (framed) try r.f.window(toks[0..w]) else try r.f.step(toks[0..w]);
++            x.* = now(r.io) - t;
++            g.* = r.f.cb.gpuSeconds();
++            if (framed and w > 1) try r.st.keep(1);
++        }
++        std.debug.print("  {s} {d} rows: {d:.1} ms ({d:.1} GPU)\n", .{ if (framed) "window" else "step", w, 1e3 * median(&wall), 1e3 * median(&gpu) });
++    };
++    var out: [max_depth]u32 = undefined;
++    for (0..max_depth + 1) |d| {
++        _ = try prefill(r, ids, true);
++        var wall: [5]f64 = undefined;
++        var gpu: [5]f64 = undefined;
++        for (&wall, &gpu) |*x, *g| {
++            const t = now(r.io);
++            try r.h.draft(r.f.ref(.head_y), toks[0..1], out[0..d], null);
++            x.* = now(r.io) - t;
++            g.* = r.f.cb.gpuSeconds();
++            r.h.pos -= 1;
+         }
+-        const per = 1e3 / @as(f64, @floatFromInt(new - 1));
+-        std.debug.print("  profile {s}: {d:.2} GPU ms a token\n", .{ if (drafted) "drafted" else "plain", total * per });
+-        for (p.names[0..p.n], p.seconds[0..p.n]) |nm, sec| std.debug.print("    {s:<12} {d:8.3} ms\n", .{ nm, sec * per });
++        std.debug.print("  head, 1 row absorbed, {d} drafts: {d:.1} ms ({d:.1} GPU)\n", .{ d, 1e3 * median(&wall), 1e3 * median(&gpu) });
+     }
+ }
+ 
+@@ -206,6 +276,10 @@ fn parse(a: std.mem.Allocator, argv: []const [:0]const u8) !Args {
+             out.profile = true;
+             continue;
+         }
++        if (std.mem.eql(u8, k, "--costs")) {
++            out.costs = true;
++            continue;
++        }
+         if (i + 1 >= argv.len) return error.Usage;
+         i += 1;
+         const v = argv[i];

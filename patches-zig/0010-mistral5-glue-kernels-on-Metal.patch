@@ -1,0 +1,792 @@
+From 4ab696da018fb9cfeb86c1c878d8716aae6ab17f Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:04:42 +1100
+Subject: [PATCH 10/47] mistral5: glue kernels on Metal
+
+- Embed into 3 streams, wide-residual read and write, RMSNorm, clamped ReLU2
+- BF16 matvec from core, fp32 head with greedy argmax
+---
+ zig/kernels/metal/mistral5/glue.metal         | 170 ++++++-
+ zig/kernels/metal/sources.zig                 |   2 +-
+ zig/src/families/mistral5/metal_glue.zig      | 160 +++++++
+ zig/src/families/mistral5/metal_glue_test.zig | 414 +++++++++++++++++-
+ 4 files changed, 742 insertions(+), 4 deletions(-)
+ create mode 100644 zig/src/families/mistral5/metal_glue.zig
+
+diff --git a/zig/kernels/metal/mistral5/glue.metal b/zig/kernels/metal/mistral5/glue.metal
+index d76a09f0c..117acfe83 100644
+--- a/zig/kernels/metal/mistral5/glue.metal
++++ b/zig/kernels/metal/mistral5/glue.metal
+@@ -1,3 +1,171 @@
+-// Mistral 5 (NemoChonk-Nano): glue kernels.
++// Mistral 5 decode glue; sources.zig puts core/bf16_matvec.metal first, for TF_BF16_MATVECS(m5) below.
+ #include <metal_stdlib>
+ using namespace metal;
++
++constant constexpr uint D = 3072;            // model width
++constant constexpr uint NS = 3;              // wide-residual streams
++constant constexpr uint TG = 1024;           // threads a row in the row kernels (32 simdgroups)
++constant constexpr float EPS = 1e-5f;        // RMSNorm eps of the wide-residual reads
++constant constexpr float MAX_FORGET = 0.1f;  // the write's retention floor is 1 - MAX_FORGET
++constant constexpr float CLAMP = 16.0f;      // ReLU^2's tanh clamp
++
++TF_BF16_MATVECS(m5)
++
++inline float m5_sigmoid(float x) { return 1.0f / (1.0f + precise::exp(-x)); }
++
++// The sum of v over a 1024-thread group; every thread gets the total.
++inline float m5_row_sum(float v, threadgroup float* part, uint sg, uint lane) {
++  v = simd_sum(v);
++  if (lane == 0) part[sg] = v;
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  return simd_sum(part[lane]);
++}
++
++// S[r, s, :] = table[ids[r], :] for every stream s. Grid (D, rows).
++[[kernel]] void m5_embed(const device bfloat* table [[buffer(0)]], const device uint* ids [[buffer(1)]],
++    device bfloat* S [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
++  const bfloat v = table[(size_t)ids[g.y] * D + g.x];
++  for (uint s = 0; s < NS; ++s) S[((size_t)g.y * NS + s) * D + g.x] = v;
++}
++
++// out[r] = RMSNorm(bf16(sum_s bf16(sigmoid(logit[s])) * S[r, s]), w): spec R1-R3. One 1024-thread group a row.
++[[kernel]] void m5_read(const device bfloat* S [[buffer(0)]], const device bfloat* logit [[buffer(1)]],
++    const device bfloat* w [[buffer(2)]], device bfloat* out [[buffer(3)]],
++    uint row [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float part[32];
++  float f[NS];
++  for (uint s = 0; s < NS; ++s) f[s] = float(bfloat(m5_sigmoid(float(logit[s]))));
++  const device bfloat* x = S + (size_t)row * NS * D;
++  float mix[D / TG];
++  float sq = 0.0f;
++  for (uint c = 0; c < D / TG; ++c) {
++    const uint i = t + c * TG;
++    float m = f[0] * float(x[i]);
++    for (uint s = 1; s < NS; ++s) m = fma(f[s], float(x[s * D + i]), m);
++    mix[c] = float(bfloat(m));
++    sq += mix[c] * mix[c];
++  }
++  const float r = precise::rsqrt(m5_row_sum(sq, part, sg, lane) / float(D) + EPS);
++  for (uint c = 0; c < D / TG; ++c) {
++    const uint i = t + c * TG;
++    out[(size_t)row * D + i] = bfloat(mix[c] * r * float(w[i]));
++  }
++}
++
++// S[r, s] = bf16(S[r, s] * retention_s + (u + u2) * write_s): spec W1-W4. u2 is read only when has_u2. Grid (D, rows).
++[[kernel]] void m5_write(device bfloat* S [[buffer(0)]], const device bfloat* u [[buffer(1)]],
++    const device bfloat* u2 [[buffer(2)]], const device bfloat* write_logit [[buffer(3)]],
++    const device bfloat* retention_logit [[buffer(4)]], constant uint& has_u2 [[buffer(5)]],
++    uint2 g [[thread_position_in_grid]]) {
++  const size_t at = (size_t)g.y * D + g.x;
++  const float update = float(u[at]) + (has_u2 != 0 ? float(u2[at]) : 0.0f);
++  for (uint s = 0; s < NS; ++s) {
++    const float write = 2.0f * m5_sigmoid(float(write_logit[s]));
++    const float retention = 1.0f - MAX_FORGET * m5_sigmoid(-float(retention_logit[s]));
++    device bfloat* p = S + ((size_t)g.y * NS + s) * D + g.x;
++    *p = bfloat(fma(float(*p), retention, update * write));
++  }
++}
++
++struct m5_norm_args { uint width; float eps; };
++
++// out[r] = bf16(x[r] * rsqrt(mean(x[r]^2) + eps) * w) at a runtime width. One 1024-thread group a row.
++[[kernel]] void m5_rms_norm(const device bfloat* X [[buffer(0)]], const device bfloat* w [[buffer(1)]],
++    device bfloat* out [[buffer(2)]], constant m5_norm_args& a [[buffer(3)]],
++    uint row [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float part[32];
++  const device bfloat* x = X + (size_t)row * a.width;
++  float sq = 0.0f;
++  for (uint i = t; i < a.width; i += TG) sq += float(x[i]) * float(x[i]);
++  const float r = precise::rsqrt(m5_row_sum(sq, part, sg, lane) / float(a.width) + a.eps);
++  for (uint i = t; i < a.width; i += TG) out[(size_t)row * a.width + i] = bfloat(float(x[i]) * r * float(w[i]));
++}
++
++// a[i] = bf16(relu(16 tanh(h[i] / 16))^2) for i < count: spec F2. h and a may be the same buffer.
++[[kernel]] void m5_relu2(const device bfloat* h [[buffer(0)]], device bfloat* a [[buffer(1)]],
++    constant uint& count [[buffer(2)]], uint i [[thread_position_in_grid]]) {
++  if (i >= count) return;
++  const float c = max(CLAMP * precise::tanh(float(h[i]) / CLAMP), 0.0f);
++  a[i] = bfloat(c * c);
++}
++
++struct m5_head_args { uint rows, n, k; };
++
++// Y[r, j] = sum_i X[r, i] W[j, i] in fp32, kept fp32: a simdgroup a column j, ROWS >= rows (clamped re-reads).
++template <uint ROWS>
++inline void m5_head_t(const device bfloat* X, const device bfloat* W, constant m5_head_args& a, device float* Y,
++    uint tg, uint sg, uint lane) {
++  const uint j = tg * 8 + sg;
++  if (a.rows == 0 || j >= a.n) return;
++  const device bfloat* w = W + (size_t)j * a.k;
++  float acc[ROWS];
++  _Pragma("clang loop unroll(full)")
++  for (uint r = 0; r < ROWS; ++r) acc[r] = 0.0f;
++  for (uint i = 8 * lane; i < a.k; i += 256) {
++    const float4 w0 = float4(*(const device bfloat4*)(w + i)), w1 = float4(*(const device bfloat4*)(w + i + 4));
++    _Pragma("clang loop unroll(full)")
++    for (uint r = 0; r < ROWS; ++r) {
++      const device bfloat* x = X + (size_t)min(r, a.rows - 1u) * a.k + i;
++      acc[r] += dot(w0, float4(*(const device bfloat4*)x)) + dot(w1, float4(*(const device bfloat4*)(x + 4)));
++    }
++  }
++  _Pragma("clang loop unroll(full)")
++  for (uint r = 0; r < ROWS; ++r) {
++    const float s = simd_sum(acc[r]);
++    if (lane == 0 && r < a.rows) Y[(size_t)r * a.n + j] = s;
++  }
++}
++
++#define M5_HEAD(ROWS)                                                                                               \
++  [[kernel]] void m5_head_##ROWS(const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],       \
++      constant m5_head_args& a [[buffer(2)]], device float* Y [[buffer(3)]],                                       \
++      uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                        \
++      uint lane [[thread_index_in_simdgroup]]) {                                                                   \
++    m5_head_t<ROWS>(X, W, a, Y, tg, sg, lane);                                                                     \
++  }
++M5_HEAD(1)
++M5_HEAD(2)
++M5_HEAD(4)
++M5_HEAD(8)
++M5_HEAD(16)
++
++// The better of two (value, id) candidates: NaN first (lower id among NaNs), then the larger value, then the lower id.
++inline bool m5_better(float a, uint ia, float b, uint ib) {
++  if (isnan(a)) return !isnan(b) || ia < ib;
++  if (isnan(b)) return false;
++  return a > b || (a == b && ia < ib);
++}
++
++inline void m5_best_in_simd(thread float& best, thread uint& at) {
++  for (ushort d = 16; d > 0; d >>= 1) {
++    const float ov = simd_shuffle_xor(best, d);
++    const uint oi = simd_shuffle_xor(at, d);
++    if (m5_better(ov, oi, best, at)) { best = ov; at = oi; }
++  }
++}
++
++// ids[r] = argmax of logits[r, :vocab], ties to the lowest id. One 1024-thread group a row.
++[[kernel]] void m5_argmax(const device float* logits [[buffer(0)]], device uint* ids [[buffer(1)]],
++    constant uint& vocab [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
++    uint t [[thread_position_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float vals[32];
++  threadgroup uint idxs[32];
++  const device float* l = logits + (size_t)row * vocab;
++  float best = -INFINITY;
++  uint at = 0xffffffffu;
++  for (uint i = t; i < vocab; i += TG) {
++    const float v = l[i];
++    if (m5_better(v, i, best, at)) { best = v; at = i; }
++  }
++  m5_best_in_simd(best, at);
++  if (lane == 0) { vals[sg] = best; idxs[sg] = at; }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (sg != 0) return;
++  best = vals[lane];
++  at = idxs[lane];
++  m5_best_in_simd(best, at);
++  if (lane == 0) ids[row] = at;
++}
+diff --git a/zig/kernels/metal/sources.zig b/zig/kernels/metal/sources.zig
+index 9c3e24d4f..50feb88cf 100644
+--- a/zig/kernels/metal/sources.zig
++++ b/zig/kernels/metal/sources.zig
+@@ -69,7 +69,7 @@ pub const nemotron_prompt_masked = @import("nemotron/prompt_masked.zig");
+ pub const mistral5_gdp = @embedFile("mistral5/gdp.metal");
+ pub const mistral5_mqa = @embedFile("mistral5/mqa.metal");
+ pub const mistral5_moe = @embedFile("mistral5/moe.metal");
+-pub const mistral5_glue = @embedFile("mistral5/glue.metal");
++pub const mistral5_glue = @embedFile("core/bf16_matvec.metal") ++ @embedFile("mistral5/glue.metal");
+ 
+ pub const lfm3 = @embedFile("lfm3/ops.metal");
+ pub const lfm3_attention = @embedFile("lfm3/attention.metal");
+diff --git a/zig/src/families/mistral5/metal_glue.zig b/zig/src/families/mistral5/metal_glue.zig
+new file mode 100644
+index 000000000..c525667b0
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_glue.zig
+@@ -0,0 +1,160 @@
++//! Mistral 5 decode glue encoders: they record dispatches only; the caller owns buffers, barriers and commits.
++const std = @import("std");
++const mtl = @import("metal");
++const sources = @import("kernel_sources");
++
++/// Model width and wide-residual stream count (glue.metal's D and NS).
++pub const dim = 3072;
++pub const streams = 3;
++/// The most rows a matvec or head call takes.
++pub const max_rows = 16;
++
++/// A buffer and a byte offset into it.
++pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
++
++/// glue.metal's kernels; the matvec and head tiers serve 1, 2, 4, 8 and 16 rows.
++const Kernel = enum {
++    m5_embed,
++    m5_read,
++    m5_write,
++    m5_rms_norm,
++    m5_relu2,
++    m5_argmax,
++    m5_matvec_1_o4,
++    m5_matvec_2,
++    m5_matvec_4,
++    m5_matvec_8,
++    m5_matvec_16,
++    m5_head_1,
++    m5_head_2,
++    m5_head_4,
++    m5_head_8,
++    m5_head_16,
++};
++const kernel_count = @typeInfo(Kernel).@"enum".field_names.len;
++
++/// core/bf16_matvec.metal's tf_bf16_mv_args.
++const MatvecArgs = extern struct { rows: u32, n: u32, k: u32, ldy: u32 };
++/// glue.metal's m5_head_args.
++const HeadArgs = extern struct { rows: u32, n: u32, k: u32 };
++/// glue.metal's m5_norm_args.
++const NormArgs = extern struct { width: u32, eps: f32 };
++
++pub const Pipelines = struct {
++    pipes: [kernel_count]mtl.Pipeline,
++
++    pub fn load(device: mtl.Device) !Pipelines {
++        const lib = try mtl.Library.fromSource(device, sources.mistral5_glue, mtl.CompileOptions.mlx());
++        defer lib.deinit();
++        var p: Pipelines = undefined;
++        var loaded: usize = 0;
++        errdefer for (p.pipes[0..loaded]) |x| x.deinit();
++        inline for (@typeInfo(Kernel).@"enum".field_names, 0..) |name, i| {
++            p.pipes[i] = try mtl.Pipeline.init(device, lib, name, false);
++            loaded += 1;
++        }
++        return p;
++    }
++
++    pub fn deinit(p: *Pipelines) void {
++        for (p.pipes) |x| x.deinit();
++    }
++
++    fn get(p: *const Pipelines, k: Kernel) mtl.Pipeline {
++        return p.pipes[@backingInt(k)];
++    }
++};
++
++/// The 1/2/4/8/16-row tier that covers `rows` (1..16).
++fn tier(rows: u32) u32 {
++    std.debug.assert(rows >= 1 and rows <= max_rows);
++    return std.math.log2_int_ceil(u32, rows);
++}
++
++fn bind(enc: mtl.ComputeEncoder, refs: []const Ref) void {
++    for (refs, 0..) |r, i| enc.setBuffer(r.buf, r.off, i);
++}
++
++/// ids [rows] u32 -> S [rows, 3, 3072] BF16, each stream a copy of tok_embeddings [262144, 3072] BF16 row ids[r].
++pub fn encodeEmbed(p: *const Pipelines, enc: mtl.ComputeEncoder, table: Ref, ids: Ref, s: Ref, rows: u32) void {
++    enc.setPipeline(p.get(.m5_embed));
++    bind(enc, &.{ table, ids, s });
++    enc.dispatchThreads(mtl.Size.of(dim, rows, 1), mtl.Size.of(256, 1, 1));
++}
++
++/// S [rows, 3, 3072], read_logit [3], weight [3072] -> out [rows, 3072], all BF16 (spec R1-R3, eps 1e-5).
++pub fn encodeRead(p: *const Pipelines, enc: mtl.ComputeEncoder, s: Ref, read_logit: Ref, weight: Ref, out: Ref, rows: u32) void {
++    enc.setPipeline(p.get(.m5_read));
++    bind(enc, &.{ s, read_logit, weight, out });
++    enc.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(1024, 1, 1));
++}
++
++/// S [rows, 3, 3072] updated in place from u (+ extra, summed in fp32) [rows, 3072]; logits [3]; all BF16 (W1-W4).
++pub fn encodeWrite(
++    p: *const Pipelines,
++    enc: mtl.ComputeEncoder,
++    s: Ref,
++    u: Ref,
++    extra: ?Ref,
++    write_logit: Ref,
++    retention_logit: Ref,
++    rows: u32,
++) void {
++    enc.setPipeline(p.get(.m5_write));
++    // without extra the kernel never reads slot 2; u fills it so every slot is bound
++    bind(enc, &.{ s, u, extra orelse u, write_logit, retention_logit });
++    enc.setValue(@as(u32, @intFromBool(extra != null)), 5);
++    enc.dispatchThreads(mtl.Size.of(dim, rows, 1), mtl.Size.of(256, 1, 1));
++}
++
++/// x [rows, width], weight [width] -> out [rows, width], all BF16; one rounding after the weight multiply.
++pub fn encodeRmsNorm(p: *const Pipelines, enc: mtl.ComputeEncoder, x: Ref, weight: Ref, out: Ref, rows: u32, width: u32, eps: f32) void {
++    enc.setPipeline(p.get(.m5_rms_norm));
++    bind(enc, &.{ x, weight, out });
++    enc.setValue(NormArgs{ .width = width, .eps = eps }, 3);
++    enc.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(1024, 1, 1));
++}
++
++/// h [rows, n] -> a [rows, n] BF16, a = relu(16 tanh(h / 16))^2 (spec F2); a may alias h.
++pub fn encodeRelu2(p: *const Pipelines, enc: mtl.ComputeEncoder, h: Ref, a: Ref, rows: u32, n: u32) void {
++    enc.setPipeline(p.get(.m5_relu2));
++    bind(enc, &.{ h, a });
++    const count = rows * n;
++    enc.setValue(count, 2);
++    enc.dispatchThreads(mtl.Size.of(count, 1, 1), mtl.Size.of(256, 1, 1));
++}
++
++/// x [rows, k], W [n, k] -> y [rows, n], all BF16, fp32 sums; rows 1..16, k a multiple of 8.
++pub fn encodeMatvec(p: *const Pipelines, enc: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, rows: u32, n: u32, k: u32) void {
++    std.debug.assert(k % 8 == 0);
++    const t = tier(rows);
++    enc.setPipeline(p.get(@fromBackingInt(@intCast(@backingInt(Kernel.m5_matvec_1_o4) + t))));
++    enc.setBuffer(x.buf, x.off, 0);
++    enc.setBuffer(w.buf, w.off, 1);
++    enc.setValue(MatvecArgs{ .rows = rows, .n = n, .k = k, .ldy = n }, 2);
++    enc.setBuffer(y.buf, y.off, 3);
++    // eight simdgroups a group, each one column; one row takes four adjacent columns a simdgroup
++    const columns: u32 = if (rows == 1) 32 else 8;
++    enc.dispatchGroups(mtl.Size.of((n + columns - 1) / columns, 1, 1), mtl.Size.of(256, 1, 1));
++}
++
++/// y [rows, k] BF16, output [n, k] BF16 -> logits [rows, n] f32 (fp32 sums), then ids [rows] u32 by encodeArgmax.
++pub fn encodeHead(p: *const Pipelines, enc: mtl.ComputeEncoder, y: Ref, output: Ref, logits: Ref, ids: Ref, rows: u32, n: u32, k: u32) void {
++    std.debug.assert(k % 8 == 0);
++    enc.setPipeline(p.get(@fromBackingInt(@intCast(@backingInt(Kernel.m5_head_1) + tier(rows)))));
++    enc.setBuffer(y.buf, y.off, 0);
++    enc.setBuffer(output.buf, output.off, 1);
++    enc.setValue(HeadArgs{ .rows = rows, .n = n, .k = k }, 2);
++    enc.setBuffer(logits.buf, logits.off, 3);
++    enc.dispatchGroups(mtl.Size.of((n + 7) / 8, 1, 1), mtl.Size.of(256, 1, 1));
++    enc.barrier();
++    encodeArgmax(p, enc, logits, ids, rows, n);
++}
++
++/// logits [rows, n] f32 -> ids [rows] u32: the greedy pick, NaN first, ties to the lowest id.
++pub fn encodeArgmax(p: *const Pipelines, enc: mtl.ComputeEncoder, logits: Ref, ids: Ref, rows: u32, n: u32) void {
++    enc.setPipeline(p.get(.m5_argmax));
++    bind(enc, &.{ logits, ids });
++    enc.setValue(n, 2);
++    enc.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(1024, 1, 1));
++}
+diff --git a/zig/src/families/mistral5/metal_glue_test.zig b/zig/src/families/mistral5/metal_glue_test.zig
+index c03654be5..221f30a8b 100644
+--- a/zig/src/families/mistral5/metal_glue_test.zig
++++ b/zig/src/families/mistral5/metal_glue_test.zig
+@@ -1,4 +1,414 @@
+-//! Mistral 5 glue kernels on the GPU against a host reference.
++//! Mistral 5 glue kernels on the GPU against host fp32 references (MODEL_SPEC sections 2, 3, 7, 9).
+ const std = @import("std");
++const mtl = @import("metal");
++const core = @import("core");
++const glue = @import("metal_glue.zig");
+ 
+-test "mistral5 metal glue: placeholder" {}
++const bf = core.bf16_round;
++const D = glue.dim;
++const NS = glue.streams;
++const vocab = 262144;
++const eps = 1e-5;
++const row_counts = [_]u32{ 1, 3, 16 };
++const shared = mtl.ResourceOptions.shared;
++
++const Rig = struct {
++    device: mtl.Device,
++    queue: mtl.Queue,
++    p: glue.Pipelines,
++
++    fn init() !Rig {
++        const device = mtl.Device.init() catch return error.SkipZigTest;
++        errdefer device.deinit();
++        const queue = try device.queue();
++        errdefer queue.deinit();
++        return .{ .device = device, .queue = queue, .p = try glue.Pipelines.load(device) };
++    }
++
++    fn deinit(r: *Rig) void {
++        r.p.deinit();
++        r.queue.deinit();
++        r.device.deinit();
++    }
++
++    /// A zeroed shared buffer of n T.
++    fn buffer(r: *Rig, comptime T: type, n: usize) !mtl.Buffer {
++        const b = try r.device.buffer(n * @sizeOf(T), shared);
++        @memset(b.slice(u8, n * @sizeOf(T)), 0);
++        return b;
++    }
++
++    fn pass(r: *Rig) Pass {
++        const cb = r.queue.commandBuffer();
++        return .{ .cb = cb, .enc = cb.compute(.serial) };
++    }
++};
++
++/// One command buffer with one serial encoder; finish commits it and waits.
++const Pass = struct {
++    cb: mtl.CommandBuffer,
++    enc: mtl.ComputeEncoder,
++
++    fn finish(s: Pass) !void {
++        s.enc.end();
++        s.cb.commit();
++        s.cb.wait();
++        if (s.cb.failure()) |_| return error.GpuFailed;
++    }
++};
++
++fn ref(b: mtl.Buffer) glue.Ref {
++    return .{ .buf = b };
++}
++
++/// Random BF16 bits of either sign, magnitude in [2^-7, 2), or [2^-7, 2^9) when wide.
++fn fill(seed: u64, out: []u16, wide: bool) void {
++    var prng = std.Random.DefaultPrng.init(seed);
++    const rnd = prng.random();
++    const mask: u16 = if (wide) 0x87ff else 0x83ff;
++    for (out) |*v| v.* = (rnd.int(u16) & mask) | 0x3c00;
++}
++
++/// BF16 bits on one ordered integer line, so adjacent values are one apart (both zeros at 0).
++fn ordered(h: u16) i32 {
++    const v: i32 = h;
++    return if (h & 0x8000 != 0) 0x8000 - v else v;
++}
++
++/// Every got value within one BF16 step of want: fp32 order differences can tip a value near a midpoint either way.
++fn expectNear(want: []const u16, got: []const u16) !void {
++    for (want, got, 0..) |w, g, i| {
++        if (@abs(ordered(w) - ordered(g)) > 1) {
++            std.debug.print("at {d}: want {e} got {e}\n", .{ i, bf.value(w), bf.value(g) });
++            return error.TestExpectedApproxEq;
++        }
++    }
++}
++
++fn sigmoid(x: f32) f32 {
++    return 1 / (1 + @exp(-x));
++}
++
++/// out = bf16(x * rsqrt(mean(x^2) + eps) * w), the square sum in f64.
++fn hostNorm(x: []const f32, w: []const u16, out: []u16) void {
++    var sq: f64 = 0;
++    for (x) |v| sq += @as(f64, v) * v;
++    const r: f32 = @floatCast(1 / @sqrt(sq / @as(f64, @floatFromInt(x.len)) + eps));
++    for (x, w, out) |v, g, *o| o.* = bf.bits(v * r * bf.value(g));
++}
++
++test "mistral5 metal glue: embed copies each token's row into all three streams" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const table = try r.buffer(u16, @as(usize, vocab) * D);
++    defer table.deinit();
++    const ids = try r.buffer(u32, 16);
++    defer ids.deinit();
++    const s = try r.buffer(u16, 16 * NS * D);
++    defer s.deinit();
++    const id = ids.slice(u32, 16);
++    var prng = std.Random.DefaultPrng.init(11);
++    for (id) |*v| v.* = prng.random().uintLessThan(u32, vocab);
++    id[0] = vocab - 1;
++    id[1] = 0;
++    id[5] = id[3]; // a repeated token
++    const t = table.slice(u16, @as(usize, vocab) * D);
++    for (id, 0..) |v, i| fill(100 + i, t[@as(usize, v) * D ..][0..D], false);
++    for (row_counts) |rows| {
++        @memset(s.slice(u16, 16 * NS * D), 0);
++        const ps = r.pass();
++        glue.encodeEmbed(&r.p, ps.enc, ref(table), ref(ids), ref(s), rows);
++        try ps.finish();
++        const got = s.slice(u16, 16 * NS * D);
++        for (0..rows) |row| for (0..NS) |k|
++            try std.testing.expectEqualSlices(u16, t[@as(usize, id[row]) * D ..][0..D], got[(row * NS + k) * D ..][0..D]);
++        for (got[rows * NS * D ..]) |v| try std.testing.expectEqual(@as(u16, 0), v);
++    }
++}
++
++test "mistral5 metal glue: read mixes the streams by bf16 sigmoid weights, rounds, then RMSNorms (R1-R3)" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const s = try r.buffer(u16, 16 * NS * D);
++    defer s.deinit();
++    const logit = try r.buffer(u16, NS);
++    defer logit.deinit();
++    const w = try r.buffer(u16, D);
++    defer w.deinit();
++    const out = try r.buffer(u16, 16 * D);
++    defer out.deinit();
++    fill(1, s.slice(u16, 16 * NS * D), false);
++    // row 2 in [2^-7, 2^-6), where eps moves the norm by more than a BF16 step
++    for (s.slice(u16, 16 * NS * D)[2 * NS * D ..][0 .. NS * D]) |*v| v.* = (v.* & 0x807f) | 0x3c00;
++    fill(2, w.slice(u16, D), false);
++    const lg = logit.slice(u16, NS);
++    lg[0] = bf.bits(-1.5);
++    lg[1] = bf.bits(0.25);
++    lg[2] = bf.bits(3.0);
++    const x = s.slice(u16, 16 * NS * D);
++    var f: [NS]f32 = undefined;
++    for (&f, lg) |*v, l| v.* = bf.round32(sigmoid(bf.value(l)));
++    var want: [16 * D]u16 = undefined;
++    var mix: [D]f32 = undefined;
++    for (0..16) |row| {
++        const sr = x[row * NS * D ..];
++        for (&mix, 0..) |*m, i| {
++            var acc = f[0] * bf.value(sr[i]);
++            for (1..NS) |k| acc = @mulAdd(f32, f[k], bf.value(sr[k * D + i]), acc);
++            m.* = bf.round32(acc);
++        }
++        hostNorm(&mix, w.slice(u16, D), want[row * D ..][0..D]);
++    }
++    for (row_counts) |rows| {
++        const ps = r.pass();
++        glue.encodeRead(&r.p, ps.enc, ref(s), ref(logit), ref(w), ref(out), rows);
++        try ps.finish();
++        try expectNear(want[0 .. rows * D], out.slice(u16, rows * D));
++    }
++}
++
++test "mistral5 metal glue: write blends the streams with u, or u + extra in fp32 (W1-W4)" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const s = try r.buffer(u16, 16 * NS * D);
++    defer s.deinit();
++    const u = try r.buffer(u16, 16 * D);
++    defer u.deinit();
++    const extra = try r.buffer(u16, 16 * D);
++    defer extra.deinit();
++    const logits = try r.buffer(u16, 2 * NS);
++    defer logits.deinit();
++    var s0: [16 * NS * D]u16 = undefined;
++    fill(3, &s0, false);
++    fill(4, u.slice(u16, 16 * D), false);
++    fill(5, extra.slice(u16, 16 * D), false);
++    const lg = logits.slice(u16, 2 * NS);
++    for (lg, [_]f32{ -2, 0.5, 1.25, 4, -0.75, 0 }) |*v, x| v.* = bf.bits(x);
++    var write: [NS]f32 = undefined;
++    var retention: [NS]f32 = undefined;
++    for (0..NS) |k| {
++        write[k] = 2 * sigmoid(bf.value(lg[k]));
++        retention[k] = 1 - 0.1 * sigmoid(-bf.value(lg[NS + k]));
++    }
++    for ([_]bool{ false, true }) |two| for (row_counts) |rows| {
++        @memcpy(s.slice(u16, 16 * NS * D), &s0);
++        const ps = r.pass();
++        const wl: glue.Ref = .{ .buf = logits, .off = 0 };
++        const rl: glue.Ref = .{ .buf = logits, .off = NS * 2 };
++        glue.encodeWrite(&r.p, ps.enc, ref(s), ref(u), if (two) ref(extra) else null, wl, rl, rows);
++        try ps.finish();
++        var want: [16 * NS * D]u16 = s0;
++        for (0..rows) |row| for (0..D) |i| {
++            var upd = bf.value(u.slice(u16, 16 * D)[row * D + i]);
++            if (two) upd += bf.value(extra.slice(u16, 16 * D)[row * D + i]);
++            for (0..NS) |k| {
++                const at = (row * NS + k) * D + i;
++                want[at] = bf.bits(@mulAdd(f32, bf.value(s0[at]), retention[k], upd * write[k]));
++            }
++        };
++        try expectNear(&want, s.slice(u16, 16 * NS * D));
++    };
++}
++
++test "mistral5 metal glue: RMSNorm at the routed-expert width 768 and the model width 3072" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const x = try r.buffer(u16, 16 * D);
++    defer x.deinit();
++    const w = try r.buffer(u16, D);
++    defer w.deinit();
++    const out = try r.buffer(u16, 16 * D);
++    defer out.deinit();
++    fill(6, x.slice(u16, 16 * D), true);
++    // row 2 at either width in [2^-7, 2^-6), where eps moves the norm by more than a BF16 step
++    const xs = x.slice(u16, 16 * D);
++    for ([_][]u16{ xs[2 * 768 ..][0..768], xs[2 * D ..][0..D] }) |part| for (part) |*v| {
++        v.* = (v.* & 0x807f) | 0x3c00;
++    };
++    fill(7, w.slice(u16, D), false);
++    var row_f: [D]f32 = undefined;
++    var want: [16 * D]u16 = undefined;
++    for ([_]u32{ 768, D }) |width| {
++        for (0..16) |row| {
++            const xr = x.slice(u16, 16 * D)[row * width ..][0..width];
++            for (row_f[0..width], xr) |*v, h| v.* = bf.value(h);
++            hostNorm(row_f[0..width], w.slice(u16, width), want[row * width ..][0..width]);
++        }
++        for (row_counts) |rows| {
++            const ps = r.pass();
++            glue.encodeRmsNorm(&r.p, ps.enc, ref(x), ref(w), ref(out), rows, width, eps);
++            try ps.finish();
++            try expectNear(want[0 .. rows * width], out.slice(u16, rows * width));
++        }
++    }
++}
++
++test "mistral5 metal glue: clamped ReLU^2 at the dense hidden width (F2)" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const n = 12288;
++    const h = try r.buffer(u16, 16 * n);
++    defer h.deinit();
++    const a = try r.buffer(u16, 16 * n);
++    defer a.deinit();
++    fill(8, h.slice(u16, 16 * n), true);
++    const want = try std.testing.allocator.alloc(u16, 16 * n);
++    defer std.testing.allocator.free(want);
++    for (want, h.slice(u16, 16 * n)) |*o, v| {
++        const c = @max(16 * std.math.tanh(bf.value(v) / 16), 0);
++        o.* = bf.bits(c * c);
++    }
++    for (row_counts) |rows| {
++        const ps = r.pass();
++        glue.encodeRelu2(&r.p, ps.enc, ref(h), ref(a), rows, n);
++        try ps.finish();
++        try expectNear(want[0 .. rows * n], a.slice(u16, rows * n));
++    }
++}
++
++/// sums[r, j] = sum_i x[r, i] w[j, i] in fp32 lanes of eight, and mags[r, j] = sum_i |x[r, i] w[j, i]|.
++fn hostLinear(x: []const f32, w: []const u16, rows: usize, n: usize, k: usize, sums: []f32, mags: []f32) void {
++    const V = @Vector(8, f32);
++    for (0..n) |j| {
++        const wr = w[j * k ..][0..k];
++        var acc: [16]V = @splat(@splat(0));
++        var mag: [16]V = @splat(@splat(0));
++        var i: usize = 0;
++        while (i < k) : (i += 8) {
++            const wb: @Vector(8, u32) = @as(@Vector(8, u16), wr[i..][0..8].*);
++            const wv: V = @bitCast(wb << @splat(16));
++            for (0..rows) |row| {
++                const xv: V = x[row * k + i ..][0..8].*;
++                const prod = xv * wv;
++                acc[row] += prod;
++                mag[row] += @abs(prod);
++            }
++        }
++        for (0..rows) |row| {
++            sums[row * n + j] = @reduce(.Add, acc[row]);
++            mags[row * n + j] = @reduce(.Add, mag[row]);
++        }
++    }
++}
++
++/// fp32 summation-order slack, either side, as a share of sum |x w|.
++const order_slack = 0x1p-14;
++
++test "mistral5 metal glue: BF16 matvec at the dense FFN's w1 and w2 shapes" {
++    const a = std.testing.allocator;
++    var r = try Rig.init();
++    defer r.deinit();
++    for ([_][2]u32{ .{ 12288, D }, .{ D, 12288 } }) |shape| {
++        const n = shape[0];
++        const k = shape[1];
++        const x = try r.buffer(u16, 16 * k);
++        defer x.deinit();
++        const w = try r.buffer(u16, @as(usize, n) * k);
++        defer w.deinit();
++        const y = try r.buffer(u16, 16 * n);
++        defer y.deinit();
++        fill(9, x.slice(u16, 16 * k), false);
++        fill(10, w.slice(u16, @as(usize, n) * k), false);
++        const xf = try a.alloc(f32, 16 * k);
++        defer a.free(xf);
++        for (xf, x.slice(u16, 16 * k)) |*v, h| v.* = bf.value(h);
++        const sums = try a.alloc(f32, 16 * n);
++        defer a.free(sums);
++        const mags = try a.alloc(f32, 16 * n);
++        defer a.free(mags);
++        hostLinear(xf, w.slice(u16, @as(usize, n) * k), 16, n, k, sums, mags);
++        for (row_counts) |rows| {
++            @memset(y.slice(u16, 16 * n), 0);
++            const ps = r.pass();
++            glue.encodeMatvec(&r.p, ps.enc, ref(x), ref(w), ref(y), rows, n, k);
++            try ps.finish();
++            // half a BF16 step for the output rounding, plus fp32 order slack on both sides
++            for (y.slice(u16, rows * n), sums[0 .. rows * n], mags[0 .. rows * n]) |g, want, mag|
++                try std.testing.expectApproxEqAbs(want, bf.value(g), 0x1p-8 * @abs(want) + 2 * order_slack * mag);
++            for (y.slice(u16, 16 * n)[rows * n ..]) |g| try std.testing.expectEqual(@as(u16, 0), g);
++        }
++    }
++}
++
++/// The greedy pick over one row: NaN first, then the largest, ties to the lowest id.
++fn hostArgmax(l: []const f32) u32 {
++    var at: usize = 0;
++    for (l, 0..) |v, i| {
++        const b = l[at];
++        if (std.math.isNan(b)) break;
++        if (std.math.isNan(v) or v > b) at = i;
++    }
++    return @intCast(at);
++}
++
++test "mistral5 metal glue: head logits in fp32 over the full vocabulary, and the greedy id" {
++    const a = std.testing.allocator;
++    var r = try Rig.init();
++    defer r.deinit();
++    const y = try r.buffer(u16, 16 * D);
++    defer y.deinit();
++    const w = try r.buffer(u16, @as(usize, vocab) * D);
++    defer w.deinit();
++    const logits = try r.buffer(f32, 16 * vocab);
++    defer logits.deinit();
++    const ids = try r.buffer(u32, 16);
++    defer ids.deinit();
++    fill(12, y.slice(u16, 16 * D), false);
++    fill(13, w.slice(u16, @as(usize, vocab) * D), false);
++    const yf = try a.alloc(f32, 16 * D);
++    defer a.free(yf);
++    for (yf, y.slice(u16, 16 * D)) |*v, h| v.* = bf.value(h);
++    const sums = try a.alloc(f32, 16 * vocab);
++    defer a.free(sums);
++    const mags = try a.alloc(f32, 16 * vocab);
++    defer a.free(mags);
++    hostLinear(yf, w.slice(u16, @as(usize, vocab) * D), 16, vocab, D, sums, mags);
++    for (row_counts) |rows| {
++        @memset(ids.slice(u32, 16), 0xffff_ffff);
++        const ps = r.pass();
++        glue.encodeHead(&r.p, ps.enc, ref(y), ref(w), ref(logits), ref(ids), rows, vocab, D);
++        try ps.finish();
++        const got = logits.slice(f32, rows * vocab);
++        for (got, sums[0 .. rows * vocab], mags[0 .. rows * vocab]) |g, want, mag|
++            try std.testing.expectApproxEqAbs(want, g, 2 * order_slack * mag);
++        for (0..rows) |row| {
++            const id = ids.slice(u32, 16)[row];
++            try std.testing.expectEqual(hostArgmax(got[row * vocab ..][0..vocab]), id);
++            // the pick is the host's best, or within the order slack of it
++            const best = hostArgmax(sums[row * vocab ..][0..vocab]);
++            const at = row * vocab;
++            try std.testing.expect(sums[at + id] + 2 * order_slack * (mags[at + id] + mags[at + best]) >= sums[at + best]);
++        }
++        for (ids.slice(u32, 16)[rows..]) |v| try std.testing.expectEqual(@as(u32, 0xffff_ffff), v);
++    }
++}
++
++test "mistral5 metal glue: argmax takes the lowest id among equal maxima and the first NaN" {
++    const a = std.testing.allocator;
++    var r = try Rig.init();
++    defer r.deinit();
++    const logits = try r.buffer(f32, 16 * vocab);
++    defer logits.deinit();
++    const ids = try r.buffer(u32, 16);
++    defer ids.deinit();
++    const l = logits.slice(f32, 16 * vocab);
++    var prng = std.Random.DefaultPrng.init(14);
++    for (l) |*v| v.* = prng.random().float(f32) * 2 - 1;
++    const want = try a.alloc(u32, 16);
++    defer a.free(want);
++    for (0..16) |row| {
++        // two to four equal maxima in different simdgroups and threads, the lowest the pick
++        const lo = prng.random().uintLessThan(u32, vocab / 4);
++        const hi = vocab / 2 + prng.random().uintLessThan(u32, vocab / 2);
++        const top: f32 = if (row == 1) std.math.nan(f32) else 3;
++        const spots = [_]u32{ hi, lo, lo + 1, hi - 1024 };
++        for (spots[0 .. 2 + row % 3]) |at| l[row * vocab + at] = top;
++        want[row] = lo;
++    }
++    for (row_counts) |rows| {
++        const ps = r.pass();
++        glue.encodeArgmax(&r.p, ps.enc, ref(logits), ref(ids), rows, vocab);
++        try ps.finish();
++        try std.testing.expectEqualSlices(u32, want[0..rows], ids.slice(u32, rows));
++    }
++}

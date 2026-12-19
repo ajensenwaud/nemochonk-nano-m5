@@ -1,0 +1,501 @@
+From 8ff441af98a56528df4b4bbccbeef463a17500f2 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:40:03 +1100
+Subject: [PATCH 18/47] mistral5: TFQ pack shards and the shared TFP6 kernels
+
+- metal_tfq: maps and validates .tffp6 shards, dense tensors by name, expert descriptors by layer
+- metal_tfq_kernels: dense matvec (1..16 rows) and expert projections on tfq6/ kernels
+- registry: the shared tfq6 source, and a copy that gives each pick its latent
+- metal_moe: the weighted sum as its own encoder
+---
+ zig/kernels/metal/mistral5/tfq.metal          |  10 +
+ zig/kernels/metal/sources.zig                 |   6 +
+ zig/src/families/mistral5/metal_moe.zig       |   7 +-
+ zig/src/families/mistral5/metal_tfq.zig       | 230 ++++++++++++++++++
+ .../families/mistral5/metal_tfq_kernels.zig   | 188 ++++++++++++++
+ 5 files changed, 440 insertions(+), 1 deletion(-)
+ create mode 100644 zig/kernels/metal/mistral5/tfq.metal
+ create mode 100644 zig/src/families/mistral5/metal_tfq.zig
+ create mode 100644 zig/src/families/mistral5/metal_tfq_kernels.zig
+
+diff --git a/zig/kernels/metal/mistral5/tfq.metal b/zig/kernels/metal/mistral5/tfq.metal
+new file mode 100644
+index 000000000..ca0c2f305
+--- /dev/null
++++ b/zig/kernels/metal/mistral5/tfq.metal
+@@ -0,0 +1,10 @@
++// Mistral 5's TFQ pack glue, appended to the shared TFP6 kernels (tfq6/).
++
++struct m5_spread_args { uint width, topk, pairs; };
++
++// rr[pair] = r[pair / topk]: each pick's own copy of its row's latent, as the TFP6 expert kernels read it.
++[[kernel]] void m5_tfq_spread(const device bfloat* r [[buffer(0)]], device bfloat* rr [[buffer(1)]],
++    constant m5_spread_args& a [[buffer(2)]], uint2 i [[thread_position_in_grid]]) {
++  if (i.x >= a.width || i.y >= a.pairs) return;
++  rr[ulong(i.y) * a.width + i.x] = r[ulong(i.y / a.topk) * a.width + i.x];
++}
+diff --git a/zig/kernels/metal/sources.zig b/zig/kernels/metal/sources.zig
+index 50feb88cf..3e5b9ec53 100644
+--- a/zig/kernels/metal/sources.zig
++++ b/zig/kernels/metal/sources.zig
+@@ -70,6 +70,12 @@ pub const mistral5_gdp = @embedFile("mistral5/gdp.metal");
+ pub const mistral5_mqa = @embedFile("mistral5/mqa.metal");
+ pub const mistral5_moe = @embedFile("mistral5/moe.metal");
+ pub const mistral5_glue = @embedFile("core/bf16_matvec.metal") ++ @embedFile("mistral5/glue.metal");
++/// Mistral 5's TFQ pack: the shared TFP6 kernels (tfq6/) and the copy that feeds them each pick's latent.
++pub const mistral5_tfq = tfq6 ++ @embedFile("mistral5/tfq.metal");
++
++/// TFQ v6 (TFP6) shared kernels: dense matvecs, MoE projections and their activation transforms.
++pub const tfq6 = @embedFile("tfq6/tfq6.metal") ++ @embedFile("tfq6/tfq6_part1.metal") ++ @embedFile("tfq6/tfq6_part2.metal") ++
++    @embedFile("tfq6/tfq6_part3.metal") ++ @embedFile("tfq6/tfq6_part4.metal");
+ 
+ pub const lfm3 = @embedFile("lfm3/ops.metal");
+ pub const lfm3_attention = @embedFile("lfm3/attention.metal");
+diff --git a/zig/src/families/mistral5/metal_moe.zig b/zig/src/families/mistral5/metal_moe.zig
+index e890f316e..e985ef9ec 100644
+--- a/zig/src/families/mistral5/metal_moe.zig
++++ b/zig/src/families/mistral5/metal_moe.zig
+@@ -133,7 +133,12 @@ pub fn encodeExperts(p: *const Pipelines, enc: mtl.ComputeEncoder, b: Experts, r
+     enc.setValue(Args{ .rows = rows, .f = 0 }, 4);
+     enc.dispatchGroups(mtl.Size.of(latent / per_group, pairs, 1), mtl.Size.of(256, 1, 1));
+     enc.barrier();
++    encodeCombine(p, enc, b.y, b.weights, b.out, rows);
++}
++
++/// E6's sum: out [rows, latent] bf16 = bf16(sum over a row's picks of weight * y), y [rows * topk, latent] f32.
++pub fn encodeCombine(p: *const Pipelines, enc: mtl.ComputeEncoder, y: Ref, weights: Ref, out: Ref, rows: u32) void {
+     enc.setPipeline(p.combine);
+-    bind(enc, &.{ b.y, b.weights, b.out });
++    bind(enc, &.{ y, weights, out });
+     enc.dispatchThreads(mtl.Size.of(latent, rows, 1), mtl.Size.of(256, 1, 1));
+ }
+diff --git a/zig/src/families/mistral5/metal_tfq.zig b/zig/src/families/mistral5/metal_tfq.zig
+new file mode 100644
+index 000000000..b5a300744
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_tfq.zig
+@@ -0,0 +1,230 @@
++//! A Mistral 5 TFQ pack's TFP6 shards: dense projections by name and each MoE layer's routed experts, mapped in place.
++const std = @import("std");
++const mtl = @import("metal");
++const core = @import("core");
++const config = @import("config.zig");
++const weights = @import("weights.zig");
++
++const format = core.tfq6_format;
++pub const Meta = *align(1) const format.Tfp6TensorMeta;
++
++/// Raw-tensor indexes a pack may carry, in the order tried.
++const indexes = [_][]const u8{ weights.index_file, "model.safetensors.index.json" };
++
++/// Matches Tfq6ExpertDesc in tfq6.metal: one expert projection's offsets into its shard's sections.
++pub const ExpertDesc = extern struct {
++    word_off: u64,
++    sc_off: u32,
++    su_off: u32,
++    sv_off: u32,
++    rate_x2: u32,
++    flags: u32,
++    rb_rates_off: u32 = 0,
++    rb_woffs_off: u32 = 0,
++    pad0: u32 = 0,
++};
++
++comptime {
++    if (@sizeOf(ExpertDesc) != 40) @compileError("Tfq6ExpertDesc ABI changed");
++}
++
++/// One .tffp6 file: mapped, validated (checksums included), and bound as one no-copy buffer by `bind`.
++pub const Shard = struct {
++    map: std.Io.File.MemoryMap,
++    view: format.Tfp6Shard,
++    buf: ?mtl.Buffer = null,
++
++    pub fn open(io: std.Io, path: []const u8) !Shard {
++        const f = try std.Io.Dir.cwd().openFile(io, path, .{});
++        defer f.close(io);
++        const len = std.math.cast(usize, (try f.stat(io)).size) orelse return error.InvalidTfq6Shard;
++        if (len < format.align_16k or len % format.align_16k != 0) return error.InvalidTfq6Shard;
++        var map = try std.Io.File.MemoryMap.create(io, f, .{ .len = len, .protection = .{ .read = true, .write = false }, .populate = false });
++        errdefer map.destroy(io);
++        return .{ .map = map, .view = try format.validateTfp6Shard(map.memory) };
++    }
++
++    pub fn close(s: *Shard, io: std.Io) void {
++        if (s.buf) |b| b.deinit();
++        s.map.destroy(io);
++    }
++
++    pub fn bind(s: *Shard, device: mtl.Device) !void {
++        s.buf = try device.bufferNoCopy(@constCast(s.map.memory.ptr), s.map.memory.len, mtl.ResourceOptions.shared);
++    }
++};
++
++/// A dense projection: its shard and its tensor's metadata.
++pub const Dense = struct { shard: u32, meta: Meta };
++
++/// One layer's routed experts: their shard, and a buffer of up then down descriptors by expert id (made by `bind`).
++pub const Experts = struct { shard: u32, descs: []ExpertDesc, buf: ?mtl.Buffer = null };
++
++/// Whether the kernels take `m`: A16 activations (no FLAG_A8_HADAMARD); padding and mixed row-block rates are fine.
++pub fn supported(m: Meta) bool {
++    return !m.hasA8();
++}
++
++/// The kernel descriptor of expert projection `m`; the rate tables bind at its shard's start.
++pub fn descriptor(m: Meta) !ExpertDesc {
++    var d: ExpertDesc = .{ .word_off = m.word_off, .sc_off = m.sc_off, .su_off = m.su_off, .sv_off = m.sv_off, .rate_x2 = m.rate_x2, .flags = m.flags };
++    if (m.isMixed()) {
++        const woffs = m.block_meta_off + format.alignUp8(m.r / 128);
++        d.rb_rates_off = std.math.cast(u32, m.block_meta_off) orelse return error.Tfq6Overflow;
++        d.rb_woffs_off = std.math.cast(u32, woffs / 8) orelse return error.Tfq6Overflow;
++    }
++    return d;
++}
++
++/// Expert `e`'s up [hidden, latent] and down [latent, hidden] in a layer shard, named as tfq6-moe-convert writes them.
++pub fn expert(view: format.Tfp6Shard, e: usize, hidden: u32, latent: u32) ![2]Meta {
++    var out: [2]Meta = undefined;
++    for (&out, [2][]const u8{ "up", "down" }, [2][2]u32{ .{ hidden, latent }, .{ latent, hidden } }) |*o, proj, shape| {
++        var b: [32]u8 = undefined;
++        const m = view.find(try std.fmt.bufPrint(&b, "e{d:0>3}.{s}", .{ e, proj })) orelse return error.MissingTfq6ExpertProjection;
++        if (m.r != shape[0] or m.c != shape[1] or m.origR() != shape[0] or m.origC() != shape[1]) return error.InvalidTfq6Geometry;
++        o.* = m;
++    }
++    return out;
++}
++
++/// The layer number in `moe_L<n>.tffp6`, or null for a dense shard.
++pub fn moeLayer(name: []const u8) ?u32 {
++    if (!std.mem.startsWith(u8, name, "moe_L") or !std.mem.endsWith(u8, name, ".tffp6")) return null;
++    return std.fmt.parseInt(u32, name["moe_L".len .. name.len - ".tffp6".len], 10) catch null;
++}
++
++pub const Pack = struct {
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    arena: std.heap.ArenaAllocator,
++    shards: std.ArrayList(Shard) = .empty,
++    dense: std.ArrayList(Dense) = .empty,
++    experts: std.ArrayList(Experts) = .empty,
++    /// What weights.openWith reads from the pack rather than its safetensors.
++    names: weights.Quantized,
++    /// The widest input of a dense projection, padded: the forward's rotated-activation scratch is this wide.
++    max_k: u32 = 0,
++
++    /// The TFP6 shards in `dir`, or null when it holds none (a source checkpoint); `why` names a refusal.
++    pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const config.Config, a: std.mem.Allocator, why: *[]const u8) !?*Pack {
++        const names = try tffp6Files(gpa, io, dir);
++        defer {
++            for (names) |n| gpa.free(n);
++            gpa.free(names);
++        }
++        if (names.len == 0) return null;
++        const p = try gpa.create(Pack);
++        errdefer gpa.destroy(p);
++        p.* = .{ .gpa = gpa, .io = io, .arena = .init(gpa), .names = .{ .index = "" } };
++        errdefer p.deinit();
++        p.names.index = try rawIndex(p.arena.allocator(), io, dir);
++        for (names) |name| p.add(dir, name, c, a, why) catch |e| {
++            if (why.len == 0) why.* = std.fmt.allocPrint(a, "mistral5: {s}: {s}", .{ name, @errorName(e) }) catch "mistral5: bad TFP6 shard";
++            return e;
++        };
++        return p;
++    }
++
++    fn add(p: *Pack, dir: []const u8, name: []const u8, c: *const config.Config, a: std.mem.Allocator, why: *[]const u8) !void {
++        const own = p.arena.allocator();
++        const path = try std.fs.path.join(own, &.{ dir, name });
++        try p.shards.append(p.gpa, try Shard.open(p.io, path));
++        const at: u32 = @intCast(p.shards.items.len - 1);
++        const view = p.shards.items[at].view;
++        for (view.metas) |*m| if (!supported(m)) {
++            why.* = try std.fmt.allocPrint(a, "mistral5: {s} in {s} has A8 activations; the Metal path takes A16 only", .{ m.nameSlice(), name });
++            return error.UnsupportedTfq6Tensor;
++        };
++        if (moeLayer(name)) |layer| {
++            const e = c.moe.experts;
++            if (view.metas.len != 2 * e) {
++                why.* = try std.fmt.allocPrint(a, "mistral5: {s} holds {d} tensors; expected up and down for {d} experts", .{ name, view.metas.len, e });
++                return error.InvalidTfq6ExpertCount;
++            }
++            const descs = try own.alloc(ExpertDesc, 2 * e);
++            for (0..e) |i| {
++                const ud = try expert(view, i, c.moe.hidden, c.moe.latent);
++                descs[i] = try descriptor(ud[0]);
++                descs[e + i] = try descriptor(ud[1]);
++            }
++            try p.experts.append(p.gpa, .{ .shard = at, .descs = descs });
++            const gop = try p.names.experts.getOrPut(own, layer);
++            if (gop.found_existing) return error.DuplicateTfq6Layer;
++            gop.value_ptr.* = @intCast(p.experts.items.len - 1);
++            return;
++        }
++        for (view.metas) |*m| {
++            try p.dense.append(p.gpa, .{ .shard = at, .meta = m });
++            const gop = try p.names.linears.getOrPut(own, try own.dupe(u8, m.nameSlice()));
++            if (gop.found_existing) {
++                why.* = try std.fmt.allocPrint(a, "mistral5: TFP6 {s} is in two shards", .{m.nameSlice()});
++                return error.DuplicateTfq6Tensor;
++            }
++            gop.value_ptr.* = .{ .index = @intCast(p.dense.items.len - 1), .out = m.origR(), .in = m.origC() };
++            p.max_k = @max(p.max_k, m.c);
++        }
++    }
++
++    /// Binds every shard as a no-copy buffer and uploads each layer's expert descriptors.
++    pub fn bind(p: *Pack, device: mtl.Device) !void {
++        for (p.shards.items) |*s| try s.bind(device);
++        for (p.experts.items) |*e| {
++            const b = try device.buffer(e.descs.len * @sizeOf(ExpertDesc), mtl.ResourceOptions.shared);
++            @memcpy(b.slice(ExpertDesc, e.descs.len), e.descs);
++            e.buf = b;
++        }
++    }
++
++    pub fn deinit(p: *Pack) void {
++        for (p.experts.items) |e| if (e.buf) |b| b.deinit();
++        for (p.shards.items) |*s| s.close(p.io);
++        p.experts.deinit(p.gpa);
++        p.dense.deinit(p.gpa);
++        p.shards.deinit(p.gpa);
++        p.arena.deinit();
++    }
++
++    pub fn close(p: *Pack) void {
++        const gpa = p.gpa;
++        p.deinit();
++        gpa.destroy(p);
++    }
++
++    pub fn shardOf(p: *const Pack, at: u32) *const Shard {
++        return &p.shards.items[at];
++    }
++};
++
++/// The .tffp6 files directly in `dir`, sorted by name.
++fn tffp6Files(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![][]u8 {
++    var out: std.ArrayList([]u8) = .empty;
++    errdefer {
++        for (out.items) |n| gpa.free(n);
++        out.deinit(gpa);
++    }
++    var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
++    defer d.close(io);
++    var it = d.iterate();
++    while (try it.next(io)) |e| {
++        if (e.kind != .file and e.kind != .sym_link) continue;
++        if (!std.mem.endsWith(u8, e.name, ".tffp6")) continue;
++        try out.append(gpa, try gpa.dupe(u8, e.name));
++    }
++    std.mem.sort([]u8, out.items, {}, struct {
++        fn lt(_: void, x: []u8, y: []u8) bool {
++            return std.mem.order(u8, x, y) == .lt;
++        }
++    }.lt);
++    return out.toOwnedSlice(gpa);
++}
++
++/// The first of `indexes` present in `dir`; the source's name when none is, so the loader names what is missing.
++fn rawIndex(a: std.mem.Allocator, io: std.Io, dir: []const u8) ![]const u8 {
++    for (indexes) |name| {
++        const path = try std.fs.path.join(a, &.{ dir, name });
++        std.Io.Dir.cwd().access(io, path, .{}) catch continue;
++        return name;
++    }
++    return indexes[0];
++}
+diff --git a/zig/src/families/mistral5/metal_tfq_kernels.zig b/zig/src/families/mistral5/metal_tfq_kernels.zig
+new file mode 100644
+index 000000000..f44d41f67
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_tfq_kernels.zig
+@@ -0,0 +1,188 @@
++//! The shared TFP6 kernels as Mistral 5's TFQ pack uses them: dense matvecs (1..16 rows) and the routed experts.
++const std = @import("std");
++const mtl = @import("metal");
++const sources = @import("kernel_sources");
++const tfq = @import("metal_tfq.zig");
++
++const format = @import("core").tfq6_format;
++const Meta = tfq.Meta;
++const Shard = tfq.Shard;
++
++/// A caller-owned buffer and a byte offset into it.
++pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
++
++/// Rows a dense call takes; the multi-row kernel takes 8 a threadgroup.
++pub const max_rows = 16;
++
++/// Matches Tfq6Params in tfq6.metal.
++const Params = extern struct {
++    rows: u32,
++    n: u32,
++    k: u32,
++    orig_n: u32,
++    orig_k: u32,
++    ldx: u32,
++    ldo: u32,
++    rate_x2: u32,
++    has_su: u32,
++    has_sv: u32,
++    is_mixed: u32,
++    add_res: u32 = 0,
++    n_experts: u32 = 1,
++    row_off: u32 = 0,
++    k_off: u32 = 0,
++    pad0: u32 = 0,
++};
++
++/// Matches Tfq6MoeParams in tfq6.metal.
++const MoeParams = extern struct { rows: u32, top_k: u32, n: u32, k: u32, orig_n: u32, orig_k: u32, add_res: u32 = 0, eps: f32 = 0 };
++
++const SpreadArgs = extern struct { width: u32, topk: u32, pairs: u32 };
++
++comptime {
++    if (@sizeOf(Params) != 64 or @sizeOf(MoeParams) != 32) @compileError("TFP6 launch ABI changed");
++}
++
++pub const Out = enum { bf16, f32 };
++/// The dense decoders: any rate, then the fixed-rate builds for rate_x2 6, 7 and 8.
++const rates = [_][]const u8{ "", "_r6", "_r7", "_r8" };
++const fixed = [_][]const u8{ "tfq6_fwht128_x_a16_bf16", "tfq6_moe_down_bf16", "tfq6_moe_down_f32", "m5_tfq_spread" };
++/// `fixed`, then the dense decoders by output type, one row or several, and rate build.
++const names = blk: {
++    var out: [fixed.len + 4 * rates.len][]const u8 = undefined;
++    out[0..fixed.len].* = fixed;
++    var i = fixed.len;
++    for ([2][]const u8{ "bf16", "f32" }) |t| for ([2][]const u8{ "m1", "mtp" }) |kind| for (rates) |rate| {
++        out[i] = "tfq6_decode_" ++ kind ++ "_a16_" ++ t ++ rate;
++        i += 1;
++    };
++    break :blk out;
++};
++
++pub const Pipelines = struct {
++    all: [names.len]mtl.Pipeline,
++
++    pub fn load(device: mtl.Device) !Pipelines {
++        // The Metal 4 build when this OS has it; the decoders compile the same either way.
++        const lib = mtl.Library.fromSourceNoLog(device, sources.mistral5_tfq, mtl.CompileOptions.mlx()) catch
++            try mtl.Library.fromSource(device, sources.mistral5_tfq, .{ .language = mtl.types.languageVersion(3, 1) });
++        defer lib.deinit();
++        var p: Pipelines = undefined;
++        var made: usize = 0;
++        errdefer for (p.all[0..made]) |x| x.deinit();
++        for (&p.all, names) |*x, name| {
++            x.* = try mtl.Pipeline.init(device, lib, name, false);
++            made += 1;
++        }
++        return p;
++    }
++
++    pub fn deinit(p: *Pipelines) void {
++        for (p.all) |x| x.deinit();
++    }
++
++    fn get(p: *const Pipelines, name: []const u8) mtl.Pipeline {
++        for (fixed, 0..) |n, i| if (std.mem.eql(u8, n, name)) return p.all[i];
++        unreachable;
++    }
++
++    fn dense(p: *const Pipelines, out: Out, multi: bool, rate: usize) mtl.Pipeline {
++        return p.all[fixed.len + (@as(usize, @backingInt(out)) * 2 + @intFromBool(multi)) * rates.len + rate];
++    }
++};
++
++fn rateBuild(m: Meta) usize {
++    if (m.isMixed()) return 0;
++    return switch (m.rate_x2) {
++        6, 7, 8 => m.rate_x2 - 5,
++        else => 0,
++    };
++}
++
++/// A dense call's buffers: x [rows, ldx] bf16 in, y [rows, ldy] out.
++pub const Linear = struct {
++    x: Ref,
++    ldx: u32,
++    /// [rows, m.c] f32 scratch: x times S_u, rotated a 128-block at a time.
++    xrot: Ref,
++    y: Ref,
++    ldy: u32,
++    out: Out,
++};
++
++/// y [rows, n] = x [rows, k] W^T, W the TFP6 tensor `m` in bound `shard`.
++pub fn encodeLinear(p: *const Pipelines, enc: mtl.ComputeEncoder, shard: *const Shard, m: Meta, b: Linear, rows: u32) void {
++    std.debug.assert(rows >= 1 and rows <= max_rows and b.ldx >= m.origC() and b.ldy >= m.origR());
++    const h = shard.view.header;
++    const buf = shard.buf.?;
++    const a: Params = .{
++        .rows = rows,
++        .n = m.r,
++        .k = m.c,
++        .orig_n = m.origR(),
++        .orig_k = m.origC(),
++        .ldx = b.ldx,
++        .ldo = b.ldy,
++        .rate_x2 = m.rate_x2,
++        .has_su = @intFromBool(m.hasSu()),
++        .has_sv = @intFromBool(m.hasSv()),
++        .is_mixed = @intFromBool(m.isMixed()),
++    };
++    const su: usize = if (m.hasSu()) @intCast(h.off_su_sv + @as(u64, m.su_off) * 2) else 0;
++    const sv: usize = if (m.hasSv()) @intCast(h.off_su_sv + @as(u64, m.sv_off) * 2) else 0;
++    enc.setPipeline(p.get("tfq6_fwht128_x_a16_bf16"));
++    enc.setBuffer(b.x.buf, b.x.off, 0);
++    enc.setBuffer(buf, su, 1);
++    enc.setBuffer(b.xrot.buf, b.xrot.off, 2);
++    enc.setValue(a, 3);
++    enc.dispatchGroups(mtl.Size.of(m.c / 128, rows, 1), mtl.Size.of(32, 1, 1));
++    enc.barrier();
++    // Mixed rates: the row blocks' rates, then their word offsets (u64), in the tensor's block meta.
++    const rb: usize = if (m.isMixed()) @intCast(m.block_meta_off) else 0;
++    const woffs: usize = if (m.isMixed()) @intCast(m.block_meta_off + format.alignUp8(m.r / 128)) else 0;
++    enc.setPipeline(p.dense(b.out, rows > 1, rateBuild(m)));
++    enc.setBuffer(buf, @intCast(h.off_weights + m.word_off * 4), 0);
++    enc.setBuffer(buf, @intCast(h.off_scales + @as(u64, m.sc_off) * 2), 1);
++    enc.setBuffer(b.xrot.buf, b.xrot.off, 2);
++    enc.setBuffer(b.y.buf, b.y.off, 3);
++    enc.setBuffer(buf, sv, 4);
++    enc.setBuffer(buf, rb, 5);
++    enc.setBuffer(buf, woffs, 6);
++    enc.setValue(a, 7);
++    enc.dispatchGroups(mtl.Size.of(m.r / 128, (rows + 7) / 8, 1), mtl.Size.of(256, 1, 1));
++}
++
++/// One layer's routed experts: their bound shard and descriptor buffer (up by expert id, then down).
++pub const Experts = struct { shard: *const Shard, descs: mtl.Buffer, experts: u32 };
++
++/// The picks' inputs and outputs: x [rows * topk, k] bf16 (a row a pick), ids [rows, topk] u32, out [rows * topk, n].
++pub const Picks = struct { x: Ref, ids: Ref, out: Ref, rows: u32, topk: u32 };
++
++/// Every pick's expert projection: out = x W_e^T, W_e [n, k] expert ids[pick]'s up (when `up`) or down.
++pub fn encodeExperts(p: *const Pipelines, enc: mtl.ComputeEncoder, e: Experts, up: bool, b: Picks, n: u32, k: u32) void {
++    const h = e.shard.view.header;
++    const buf = e.shard.buf.?;
++    const descs: usize = if (up) 0 else e.experts * @sizeOf(tfq.ExpertDesc);
++    enc.setPipeline(p.get(if (up) "tfq6_moe_down_bf16" else "tfq6_moe_down_f32"));
++    enc.setBuffer(buf, @intCast(h.off_weights), 0);
++    enc.setBuffer(buf, @intCast(h.off_scales), 1);
++    enc.setBuffer(buf, @intCast(h.off_su_sv), 2);
++    // Mixed-rate tables: descriptors give byte (rates) and u64 (offsets) positions from the shard's start.
++    enc.setBuffer(buf, 0, 3);
++    enc.setBuffer(buf, 0, 4);
++    enc.setBuffer(e.descs, descs, 5);
++    enc.setBuffer(b.x.buf, b.x.off, 6);
++    enc.setBuffer(b.ids.buf, b.ids.off, 7);
++    enc.setBuffer(b.out.buf, b.out.off, 8);
++    enc.setValue(MoeParams{ .rows = b.rows, .top_k = b.topk, .n = n, .k = k, .orig_n = n, .orig_k = k }, 9);
++    enc.dispatchGroups(mtl.Size.of(n / 128, b.topk, b.rows), mtl.Size.of(256, 1, 1));
++}
++
++/// rr [rows * topk, width] = r [rows, width] repeated for each of a row's picks, all bf16.
++pub fn encodeSpread(p: *const Pipelines, enc: mtl.ComputeEncoder, r: Ref, rr: Ref, rows: u32, topk: u32, width: u32) void {
++    enc.setPipeline(p.get("m5_tfq_spread"));
++    enc.setBuffer(r.buf, r.off, 0);
++    enc.setBuffer(rr.buf, rr.off, 1);
++    enc.setValue(SpreadArgs{ .width = width, .topk = topk, .pairs = rows * topk }, 2);
++    enc.dispatchThreads(mtl.Size.of(width, rows * topk, 1), mtl.Size.of(256, 1, 1));
++}

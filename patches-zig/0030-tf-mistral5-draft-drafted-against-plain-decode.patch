@@ -1,0 +1,277 @@
+From 628cb449ccd42988892e80433f4f4bd7a66fcff4 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:48:37 +1100
+Subject: [PATCH 30/47] tf-mistral5-draft: drafted against plain decode
+
+- Each prompt decodes plain, then drafted (window of pending + depth drafts, kept prefix, head redrafts).
+- Reports equal ids, acceptance per depth, drafts kept a round, median tok/s of --reps runs; --json, --profile.
+- Build step mistral5-draft.
+---
+ zig/build/metal_server.zig   |   3 +
+ zig/tools/mistral5_draft.zig | 243 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 246 insertions(+)
+ create mode 100644 zig/tools/mistral5_draft.zig
+
+diff --git a/zig/build/metal_server.zig b/zig/build/metal_server.zig
+index d8b6cd699..6c3b7925e 100644
+--- a/zig/build/metal_server.zig
++++ b/zig/build/metal_server.zig
+@@ -117,6 +117,9 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
+     const m5_forward = b.createModule(.{ .root_source_file = b.path("zig/src/families/mistral5/metal.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "metal", .module = engine.import_table.get("metal").? }, .{ .name = "kernel_sources", .module = engine.import_table.get("kernel_sources").? } } });
+     const m5_run = b.addExecutable(.{ .name = "tf-mistral5-run", .root_module = b.createModule(.{ .root_source_file = b.path("zig/tools/mistral5_run.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{.{ .name = "mistral5_metal", .module = m5_forward }} }) });
+     b.step("mistral5-run", "Build and install tf-mistral5-run (greedy decode on Mistral 5's Metal forward)").dependOn(&b.addInstallArtifact(m5_run, .{}).step);
++    // drafted against plain decode on the forward and MTP head (zig/tools/mistral5_draft.zig), as tf-mistral5-draft
++    const m5_draft = b.addExecutable(.{ .name = "tf-mistral5-draft", .root_module = b.createModule(.{ .root_source_file = b.path("zig/tools/mistral5_draft.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{.{ .name = "mistral5_metal", .module = m5_forward }} }) });
++    b.step("mistral5-draft", "Build and install tf-mistral5-draft (drafted against plain decode on Mistral 5's Metal forward)").dependOn(&b.addInstallArtifact(m5_draft, .{}).step);
+     const embed_host = b.step("test-qwen3-metal-host", "Qwen3 Metal embedding geometry, batch bounds and native refusals without GPU work");
+     const embed_air = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metal", b.fmt("-std={s}", .{mlxMetalStd(b)}), "-fno-fast-math", "-c" });
+     embed_air.addFileArg(b.path("zig/kernels/metal/qwen3/heads.metal"));
+diff --git a/zig/tools/mistral5_draft.zig b/zig/tools/mistral5_draft.zig
+new file mode 100644
+index 000000000..57236f651
+--- /dev/null
++++ b/zig/tools/mistral5_draft.zig
+@@ -0,0 +1,243 @@
++//! Drafted against plain greedy decode on Mistral 5's Metal forward and MTP head: equal ids, acceptance, tok/s.
++const std = @import("std");
++const m5 = @import("mistral5_metal");
++
++const usage =
++    \\usage: tf-mistral5-draft <snapshot> --ref drafts_<prompt>.json [--ref ...] [--new 256] [--reps 3] [--depth 3]
++    \\                         [--json out.json] [--profile]
++    \\  each prompt decodes plain (one token a call) and drafted (a window of the pending token and the head's
++    \\  drafts, the kept prefix, then the head's next drafts), --reps times each; ids must be equal
++    \\  --profile: one more run of each with every stage on its own command buffer; GPU ms a token by stage
++    \\
++;
++
++const D = 3072;
++const max_depth = m5.mtp.max_depth;
++
++const Args = struct {
++    snapshot: []const u8,
++    refs: []const []const u8,
++    new: u32 = 256,
++    reps: u32 = 3,
++    depth: u32 = max_depth,
++    json: ?[]const u8 = null,
++    profile: bool = false,
++};
++
++/// One drafted run's rounds: rounds with every draft offered, and how many of those kept drafts 1..j.
++const Stats = struct { rounds: u32 = 0, full: u32 = 0, accept: [max_depth]u32 = @splat(0), kept: u32 = 0 };
++
++const Rig = struct {
++    m: *m5.model.Model,
++    st: m5.state.State,
++    f: m5.forward.Forward,
++    h: m5.mtp.Head,
++    io: std.Io,
++};
++
++pub fn main(init: std.process.Init) !void {
++    const a = init.arena.allocator();
++    const io = init.io;
++    const args = parse(a, try init.minimal.args.toSlice(a)) catch |e| {
++        std.debug.print("{s}", .{usage});
++        return e;
++    };
++    var why: []const u8 = "";
++    const m = m5.model.Model.open(init.gpa, io, args.snapshot, &why) catch |e| {
++        std.debug.print("cannot open {s}: {s}\n", .{ args.snapshot, if (why.len > 0) why else @errorName(e) });
++        return e;
++    };
++    defer m.close();
++    var r: Rig = .{ .m = m, .st = try m5.state.State.init(m.device, &m.config, 4096), .f = undefined, .h = undefined, .io = io };
++    defer r.st.deinit();
++    r.f = try m5.forward.Forward.init(m, &r.st);
++    defer r.f.deinit();
++    r.h = try m5.mtp.Head.init(&r.f);
++    defer r.h.deinit();
++
++    var out: std.Io.Writer.Allocating = .init(a);
++    const w = &out.writer;
++    try w.print("{{\n  \"weights\": \"{s}\",\n  \"new\": {d},\n  \"depth\": {d},\n  \"reps\": {d},\n  \"prompts\": [\n", .{
++        if (m.pack != null) "tfq pack" else "source", args.new, args.depth, args.reps,
++    });
++    std.debug.print("{s:<10} {s:>5} {s:>8} {s:>8} {s:>6}  {s:>17}  {s}\n", .{ "prompt", "equal", "plain", "drafted", "x", "accept d1/d2/d3", "kept" });
++    for (args.refs, 0..) |path, i| {
++        const ids = try promptIds(a, io, path);
++        const stem = std.fs.path.stem(path);
++        const name = if (std.mem.startsWith(u8, stem, "drafts_")) stem["drafts_".len..] else stem;
++        const plain = try a.alloc(u32, args.new);
++        const drafted = try a.alloc(u32, args.new);
++        var equal = true;
++        var times: [2][]f64 = .{ try a.alloc(f64, args.reps), try a.alloc(f64, args.reps) };
++        var s: Stats = .{};
++        for (0..args.reps) |k| {
++            times[0][k] = try runPlain(&r, ids, plain);
++            s = .{};
++            times[1][k] = try runDrafted(&r, ids, drafted, args.depth, &s);
++            equal = equal and std.mem.eql(u32, plain, drafted);
++        }
++        const tps = [2]f64{ @as(f64, @floatFromInt(args.new - 1)) / median(times[0]), @as(f64, @floatFromInt(args.new - 1)) / median(times[1]) };
++        const full: f64 = @floatFromInt(@max(s.full, 1));
++        var acc: [max_depth]f64 = undefined;
++        for (&acc, s.accept) |*x, y| x.* = @as(f64, @floatFromInt(y)) / full;
++        const kept = @as(f64, @floatFromInt(s.kept)) / @as(f64, @floatFromInt(@max(s.rounds, 1)));
++        std.debug.print("{s:<10} {s:>5} {d:>8.2} {d:>8.2} {d:>6.2}  {d:.2} / {d:.2} / {d:.2}  {d:.2}\n", .{
++            name, if (equal) "yes" else "NO", tps[0], tps[1], tps[1] / tps[0], acc[0], acc[1], acc[2], kept,
++        });
++        try w.print("    {{\"prompt\": \"{s}\", \"prompt_tokens\": {d}, \"equal\": {}, \"plain_tok_s\": {d:.3}, \"drafted_tok_s\": {d:.3}, ", .{
++            name, ids.len, equal, tps[0], tps[1],
++        });
++        try w.print("\"plain_s\": {any}, \"drafted_s\": {any}, \"rounds\": {d}, \"full_rounds\": {d}, ", .{ times[0], times[1], s.rounds, s.full });
++        try w.print("\"accept\": [{d:.4}, {d:.4}, {d:.4}], \"mean_kept\": {d:.4}, \"ids\": [", .{ acc[0], acc[1], acc[2], kept });
++        for (drafted, 0..) |id, j| try w.print("{s}{d}", .{ if (j > 0) ", " else "", id });
++        try w.print("]}}{s}\n", .{if (i + 1 < args.refs.len) "," else ""});
++        if (!equal) std.debug.print("  {s}: drafted ids differ from plain\n", .{name});
++        if (args.profile) try profile(&r, ids, args.depth, args.new);
++    }
++    try w.writeAll("  ]\n}\n");
++    if (args.json) |path| {
++        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
++        std.debug.print("wrote {s}\n", .{path});
++    }
++}
++
++/// Prompt rows 16 a call (the head absorbing each row whose next token is known); the first token.
++fn prefill(r: *Rig, ids: []const u32, head: bool) !u32 {
++    r.st.clear();
++    r.h.pos = 0;
++    var at: usize = 0;
++    var next: u32 = 0;
++    while (at < ids.len) {
++        const n = @min(m5.forward.max_rows, ids.len - at);
++        next = (try r.f.step(ids[at..][0..n])).ids[n - 1];
++        if (head) try r.h.draft(r.f.ref(.head_y), ids[at + 1 ..][0..if (at + n == ids.len) n - 1 else n], &.{}, null);
++        at += n;
++    }
++    return next;
++}
++
++/// One token a call; the decode's seconds after the prompt.
++fn runPlain(r: *Rig, ids: []const u32, out: []u32) !f64 {
++    out[0] = try prefill(r, ids, false);
++    const t0 = now(r.io);
++    for (1..out.len) |k| out[k] = (try r.f.step(out[k - 1 ..][0..1])).ids[0];
++    return now(r.io) - t0;
++}
++
++/// Windows of the pending token and up to `depth` drafts; the kept prefix, then the head's next drafts.
++fn runDrafted(r: *Rig, ids: []const u32, out: []u32, depth: u32, s: *Stats) !f64 {
++    out[0] = try prefill(r, ids, true);
++    const t0 = now(r.io);
++    var drafts: [max_depth]u32 = undefined;
++    // the prompt's last row: the last call's row (len - 1) % 16
++    var y = r.f.ref(.head_y);
++    y.off += @as(usize, (ids.len - 1) % m5.forward.max_rows) * D * 2;
++    try r.h.draft(y, out[0..1], drafts[0..depth], null);
++    var n: usize = 1;
++    while (n < out.len) {
++        const dd: u32 = @intCast(@min(depth, out.len - n - 1));
++        var toks: [max_depth + 1]u32 = undefined;
++        toks[0] = out[n - 1];
++        @memcpy(toks[1..][0..dd], drafts[0..dd]);
++        const rows = dd + 1;
++        const got = if (rows == 1) try r.f.step(toks[0..1]) else try r.f.window(toks[0..rows]);
++        var k: u32 = 0;
++        while (k < dd and drafts[k] == got.ids[k]) k += 1;
++        @memcpy(out[n..][0..k], drafts[0..k]);
++        out[n + k] = got.ids[k];
++        n += k + 1;
++        s.rounds += 1;
++        s.kept += k;
++        if (dd == depth) {
++            s.full += 1;
++            for (0..depth) |j| s.accept[j] += @intFromBool(k > j);
++        }
++        if (k + 1 < rows) try r.st.keep(k + 1);
++        if (n >= out.len) break;
++        var follow: [max_depth + 1]u32 = undefined;
++        @memcpy(follow[0..k], toks[1..][0..k]);
++        follow[k] = got.ids[k];
++        try r.h.draft(r.f.ref(.head_y), follow[0 .. k + 1], drafts[0..depth], null);
++    }
++    return now(r.io) - t0;
++}
++
++/// Plain then drafted decode with every stage timed alone; GPU ms a new token by stage.
++fn profile(r: *Rig, ids: []const u32, depth: u32, new: u32) !void {
++    const a = std.heap.page_allocator;
++    const out = try a.alloc(u32, new);
++    defer a.free(out);
++    for ([_]bool{ false, true }) |drafted| {
++        var p: m5.forward.Profile = .{};
++        r.f.prof = &p;
++        defer r.f.prof = null;
++        var s: Stats = .{};
++        _ = if (drafted) try runDrafted(r, ids, out, depth, &s) else try runPlain(r, ids, out);
++        // the prompt's stages are in the sums too: subtract a prefill-only pass
++        var q: m5.forward.Profile = .{};
++        r.f.prof = &q;
++        _ = try prefill(r, ids, drafted);
++        var total: f64 = 0;
++        for (p.names[0..p.n], p.seconds[0..p.n]) |nm, *sec| {
++            for (q.names[0..q.n], q.seconds[0..q.n]) |x, y| if (std.mem.eql(u8, x, nm)) {
++                sec.* -= y;
++            };
++            total += sec.*;
++        }
++        const per = 1e3 / @as(f64, @floatFromInt(new - 1));
++        std.debug.print("  profile {s}: {d:.2} GPU ms a token\n", .{ if (drafted) "drafted" else "plain", total * per });
++        for (p.names[0..p.n], p.seconds[0..p.n]) |nm, sec| std.debug.print("    {s:<12} {d:8.3} ms\n", .{ nm, sec * per });
++    }
++}
++
++fn median(x: []f64) f64 {
++    std.mem.sort(f64, x, {}, std.sort.asc(f64));
++    return x[x.len / 2];
++}
++
++fn parse(a: std.mem.Allocator, argv: []const [:0]const u8) !Args {
++    if (argv.len < 2) return error.Usage;
++    var out: Args = .{ .snapshot = argv[1], .refs = &.{} };
++    var refs: std.ArrayList([]const u8) = .empty;
++    var i: usize = 2;
++    while (i < argv.len) : (i += 1) {
++        const k = argv[i];
++        if (std.mem.eql(u8, k, "--profile")) {
++            out.profile = true;
++            continue;
++        }
++        if (i + 1 >= argv.len) return error.Usage;
++        i += 1;
++        const v = argv[i];
++        if (std.mem.eql(u8, k, "--ref")) {
++            try refs.append(a, v);
++        } else if (std.mem.eql(u8, k, "--new")) {
++            out.new = try std.fmt.parseInt(u32, v, 10);
++        } else if (std.mem.eql(u8, k, "--reps")) {
++            out.reps = try std.fmt.parseInt(u32, v, 10);
++        } else if (std.mem.eql(u8, k, "--depth")) {
++            out.depth = try std.fmt.parseInt(u32, v, 10);
++        } else if (std.mem.eql(u8, k, "--json")) {
++            out.json = v;
++        } else return error.Usage;
++    }
++    out.refs = refs.items;
++    if (out.refs.len == 0 or out.new < 2 or out.reps < 1 or out.depth < 1 or out.depth > max_depth) return error.Usage;
++    return out;
++}
++
++/// prompt_ids of a tools/ref dump.
++fn promptIds(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]u32 {
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
++    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
++    const list = (doc.object.get("prompt_ids") orelse return error.NoPromptIds).array.items;
++    const out = try a.alloc(u32, list.len);
++    for (out, list) |*o, v| o.* = @intCast(v.integer);
++    return out;
++}
++
++/// Seconds on the monotonic clock.
++fn now(io: std.Io) f64 {
++    const ns = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
++    return @as(f64, @floatFromInt(ns)) / std.time.ns_per_s;
++}

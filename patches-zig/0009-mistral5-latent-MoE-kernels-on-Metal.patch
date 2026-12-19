@@ -1,0 +1,652 @@
+From d6db6527fed21bafc7abeaf96505771b5321a4ac Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:04:42 +1100
+Subject: [PATCH 09/47] mistral5: latent MoE kernels on Metal
+
+- fp32 router, sigmoid top-10 with bias, MXFP4 experts read in place by address
+- Each picked expert read once a call; ids exact against the host
+---
+ zig/kernels/metal/mistral5/moe.metal         | 199 ++++++++++++-
+ zig/src/families/mistral5/metal_moe.zig      | 139 +++++++++
+ zig/src/families/mistral5/metal_moe_test.zig | 280 ++++++++++++++++++-
+ 3 files changed, 615 insertions(+), 3 deletions(-)
+ create mode 100644 zig/src/families/mistral5/metal_moe.zig
+
+diff --git a/zig/kernels/metal/mistral5/moe.metal b/zig/kernels/metal/mistral5/moe.metal
+index 73b82c10c..911d6fefd 100644
+--- a/zig/kernels/metal/mistral5/moe.metal
++++ b/zig/kernels/metal/mistral5/moe.metal
+@@ -1,3 +1,200 @@
+-// Mistral 5 (NemoChonk-Nano): moe kernels.
++// Mistral 5 (NemoChonk-Nano): latent MoE router, top-k pick and MXFP4 experts (MODEL_SPEC section 8, E1-E6).
+ #include <metal_stdlib>
+ using namespace metal;
++
++// Model width, experts, experts a token, latent width, expert hidden width (params.json `moe`), rows a call.
++constant constexpr uint DIM = 3072;
++constant constexpr uint NE = 512;
++constant constexpr uint TOPK = 10;
++constant constexpr uint LAT = 768;
++constant constexpr uint HID = 4096;
++constant constexpr uint MAXR = 16;
++// Output rows one simdgroup computes in the up and down kernels; 8 simdgroups a threadgroup.
++constant constexpr uint NPS = 4;
++constant constexpr uint NPG = 8 * NPS;
++
++// The rows of a call and one float parameter (the route scale or the activation clamp).
++struct m5_moe_args { uint rows; float f; };
++
++// E1: simdgroup sg of group g gives logit 8 g + sg of every row, lanes taking 4 columns (8-byte aligned) a step.
++[[kernel]] void m5_moe_router(const device bfloat* xs [[buffer(0)]], const device bfloat* gate [[buffer(1)]],
++                              device float* logits [[buffer(2)]], constant m5_moe_args& p [[buffer(3)]],
++                              uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
++                              uint lane [[thread_index_in_simdgroup]]) {
++  const uint n = 8 * g + sg;
++  const device bfloat4* w = (const device bfloat4*)(gate + size_t(n) * DIM);
++  float acc[MAXR] = {};
++  for (uint i = lane; i < DIM / 4; i += 32) {
++    const float4 wv = float4(w[i]);
++    for (uint r = 0; r < MAXR; r++) {
++      if (r < p.rows) acc[r] += dot(float4(((const device bfloat4*)(xs + size_t(r) * DIM))[i]), wv);
++    }
++  }
++  for (uint r = 0; r < MAXR; r++) {
++    if (r >= p.rows) break;
++    const float s = simd_sum(acc[r]);
++    if (lane == 0) logits[r * NE + n] = s;
++  }
++}
++
++// E2, E3: a threadgroup a row, a thread an expert; ten rounds each take the largest free sigmoid(logit) + bias.
++[[kernel]] void m5_moe_select(const device float* logits [[buffer(0)]], const device float* bias [[buffer(1)]],
++                              device uint* ids [[buffer(2)]], device float* weights [[buffer(3)]],
++                              constant m5_moe_args& p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
++                              uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++                              uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float score[NE], best_key[NE / 32];
++  threadgroup uint best_id[NE / 32], top[TOPK];
++  const float s = 1.0f / (1.0f + metal::precise::exp(-logits[row * NE + t]));
++  score[t] = s;
++  float key = s + bias[t];
++  for (uint k = 0; k < TOPK; k++) {
++    const float m = simd_max(key);
++    const uint id = simd_min(key == m ? t : 0xFFFFFFFFu);
++    if (lane == 0) {
++      best_key[sg] = m;
++      best_id[sg] = id;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    // Simdgroups cover ascending ids, so a strict compare keeps the lower id on a tie.
++    uint win = best_id[0];
++    float win_key = best_key[0];
++    for (uint i = 1; i < NE / 32; i++) {
++      if (best_key[i] > win_key) {
++        win_key = best_key[i];
++        win = best_id[i];
++      }
++    }
++    if (t == win) key = -INFINITY;
++    if (t == 0) top[k] = win;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++  // Weights: the picked sigmoids over their sum (taken in pick order) times the route scale.
++  if (t == 0) {
++    float sum = 0.0f;
++    for (uint k = 0; k < TOPK; k++) sum += score[top[k]];
++    for (uint k = 0; k < TOPK; k++) {
++      ids[row * TOPK + k] = top[k];
++      weights[row * TOPK + k] = score[top[k]] / sum * p.f;
++    }
++  }
++}
++
++// One expert's tensors by GPU address: w1 codes [HID, LAT/2], scales [HID, LAT/32]; w2 the same over [LAT, HID].
++struct m5_expert {
++  const device uchar* w1;
++  const device uchar* w1s;
++  const device uchar* w2;
++  const device uchar* w2s;
++};
++
++// Two E2M1 codes of a byte, low nibble first, as half bits: the value times 2^-14 (0.5 is a half subnormal).
++inline float2 m5_fp4_pair(uint b) {
++  const uint mags = ((b & 0x77u) * 0x00200200u) & 0x0E000E00u;
++  const uint signs = ((b & 0x88u) * 0x01001000u) & 0x80008000u;
++  return float2(as_type<half2>(mags | signs));
++}
++
++// Eight E2M1 codes of a 4-byte word, in column order, each times 2^-14.
++inline void m5_fp4_word(uint w, thread float4& lo, thread float4& hi) {
++  lo = float4(m5_fp4_pair(w & 0xFFu), m5_fp4_pair((w >> 8) & 0xFFu));
++  hi = float4(m5_fp4_pair((w >> 16) & 0xFFu), m5_fp4_pair(w >> 24));
++}
++
++// acc + part * 2^14 * 2^(e - 127): the 2^14 undoes m5_fp4_pair's scale. Exact for E8M0 bytes 1..254; 0 gives 0.
++inline float m5_scaled(float part, uchar e, float acc) {
++  return fma(part * 16384.0f, as_type<float>(uint(e) << 23), acc);
++}
++
++// Pairs (row * TOPK + slot) from p on that pick ids[p]'s expert; false if an earlier pair has it (read it once).
++inline bool m5_members(const device uint* ids, uint p, uint pairs, thread uint (&q)[MAXR], thread uint& count) {
++  const uint e = ids[p];
++  for (uint i = 0; i < p; i++) {
++    if (ids[i] == e) return false;
++  }
++  // A row's ids are distinct, so at most MAXR pairs match.
++  count = 0;
++  for (uint i = p; i < pairs && count < MAXR; i++) {
++    if (ids[i] == e) q[count++] = i;
++  }
++  return true;
++}
++
++// E5 up: act[pair, n] = bf16(relu(c tanh(h / c))^2), h = r[row] . W1_e[n] in fp32, c = p.f; group (x, pair).
++[[kernel]] void m5_moe_up(const device bfloat* r [[buffer(0)]], const device uint* ids [[buffer(1)]],
++                          const device m5_expert* table [[buffer(2)]], device bfloat* act [[buffer(3)]],
++                          constant m5_moe_args& p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
++                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  uint q[MAXR], count;
++  if (!m5_members(ids, g.y, p.rows * TOPK, q, count)) return;
++  const m5_expert x = table[ids[g.y]];
++  // Group x owns hidden units NPG x on; lanes take 4 code bytes (8 columns in one scale block) a step.
++  for (uint j = 0; j < NPS; j++) {
++    const uint n = g.x * NPG + sg * NPS + j;
++    const device uint* codes = (const device uint*)(x.w1 + size_t(n) * (LAT / 2));
++    const device uchar* scales = x.w1s + size_t(n) * (LAT / 32);
++    float acc[MAXR] = {};
++    for (uint c = lane; c < LAT / 8; c += 32) {
++      float4 wlo, whi;
++      m5_fp4_word(codes[c], wlo, whi);
++      const uchar e = scales[c / 4];
++      for (uint m = 0; m < MAXR; m++) {
++        if (m >= count) break;
++        const device bfloat4* xr = (const device bfloat4*)(r + size_t(q[m] / TOPK) * LAT + 8 * c);
++        acc[m] = m5_scaled(dot(float4(xr[0]), wlo) + dot(float4(xr[1]), whi), e, acc[m]);
++      }
++    }
++    for (uint m = 0; m < MAXR; m++) {
++      if (m >= count) break;
++      const float h = simd_sum(acc[m]);
++      if (lane == 0) {
++        const float a = max(p.f * metal::precise::tanh(h / p.f), 0.0f);
++        act[size_t(q[m]) * HID + n] = static_cast<bfloat>(a * a);
++      }
++    }
++  }
++}
++
++// E5 down: y[pair, n] = act[pair] . W2_e[n] in fp32, grouped as m5_moe_up; W2 codes 8-byte aligned.
++[[kernel]] void m5_moe_down(const device bfloat* act [[buffer(0)]], const device uint* ids [[buffer(1)]],
++                            const device m5_expert* table [[buffer(2)]], device float* y [[buffer(3)]],
++                            constant m5_moe_args& p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
++                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  uint q[MAXR], count;
++  if (!m5_members(ids, g.y, p.rows * TOPK, q, count)) return;
++  const m5_expert x = table[ids[g.y]];
++  // Lanes take 8 code bytes (16 columns in one scale block) a step.
++  for (uint j = 0; j < NPS; j++) {
++    const uint n = g.x * NPG + sg * NPS + j;
++    const device uint2* codes = (const device uint2*)(x.w2 + size_t(n) * (HID / 2));
++    const device uchar* scales = x.w2s + size_t(n) * (HID / 32);
++    float acc[MAXR] = {};
++    for (uint c = lane; c < HID / 16; c += 32) {
++      const uint2 w = codes[c];
++      float4 w0, w1, w2, w3;
++      m5_fp4_word(w.x, w0, w1);
++      m5_fp4_word(w.y, w2, w3);
++      const uchar e = scales[c / 2];
++      for (uint m = 0; m < MAXR; m++) {
++        if (m >= count) break;
++        const device bfloat4* a = (const device bfloat4*)(act + size_t(q[m]) * HID + 16 * c);
++        const float part = dot(float4(a[0]), w0) + dot(float4(a[1]), w1) + dot(float4(a[2]), w2) + dot(float4(a[3]), w3);
++        acc[m] = m5_scaled(part, e, acc[m]);
++      }
++    }
++    for (uint m = 0; m < MAXR; m++) {
++      if (m >= count) break;
++      const float s = simd_sum(acc[m]);
++      if (lane == 0) y[size_t(q[m]) * LAT + n] = s;
++    }
++  }
++}
++
++// E6: out[row, c] = bf16(sum over slots, in slot order, of weights[row, slot] * y[row * TOPK + slot, c]).
++[[kernel]] void m5_moe_combine(const device float* y [[buffer(0)]], const device float* weights [[buffer(1)]],
++                               device bfloat* out [[buffer(2)]], uint2 at [[thread_position_in_grid]]) {
++  const uint c = at.x, row = at.y;
++  float acc = 0.0f;
++  for (uint k = 0; k < TOPK; k++) acc = fma(weights[row * TOPK + k], y[size_t(row * TOPK + k) * LAT + c], acc);
++  out[size_t(row) * LAT + c] = static_cast<bfloat>(acc);
++}
+diff --git a/zig/src/families/mistral5/metal_moe.zig b/zig/src/families/mistral5/metal_moe.zig
+new file mode 100644
+index 000000000..0df8d8987
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_moe.zig
+@@ -0,0 +1,139 @@
++//! Mistral 5's latent MoE kernels (MODEL_SPEC section 8, E1-E6), 1 to `max_rows` tokens of one stream a call.
++const std = @import("std");
++const mtl = @import("metal");
++const sources = @import("kernel_sources");
++const config = @import("config.zig");
++
++// NemoChonk-Nano's MoE geometry, hard-coded in moe.metal too.
++pub const dim = 3072;
++pub const experts = 512;
++pub const topk = 10;
++pub const latent = 768;
++pub const hidden = 4096;
++pub const max_rows = 16;
++
++// Encoders only record work; on a concurrent encoder the caller puts a barrier after whatever produced their inputs.
++
++/// Bytes of one expert's tensors as the checkpoint stores them: MXFP4 codes and E8M0 scales of w1 and w2.
++pub const w1_bytes = hidden * latent / 2;
++pub const w1_scale_bytes = hidden * latent / 32;
++pub const w2_bytes = latent * hidden / 2;
++pub const w2_scale_bytes = latent * hidden / 32;
++
++// Must match NPG in moe.metal: output rows a threadgroup of the up and down kernels computes.
++const per_group = 32;
++
++/// Whether params.json's `moe` (and the model width) is the geometry these kernels are built for.
++pub fn fits(c: *const config.Config) bool {
++    const m = c.moe;
++    return c.dim == dim and m.experts == experts and m.topk == topk and m.latent == latent and m.hidden == hidden;
++}
++
++/// A caller-owned buffer and a byte offset into it.
++pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
++
++/// A layer's table holds one by expert id: GPU addresses of w1, w1 scales, w2, w2 scales (codes 8-byte aligned).
++pub const ExpertPtrs = extern struct { w1: u64, w1s: u64, w2: u64, w2s: u64 };
++
++/// The table entry for one expert's four tensors.
++pub fn expertPtrs(w1: Ref, w1s: Ref, w2: Ref, w2s: Ref) ExpertPtrs {
++    // Addresses let the tensors stay where they are, e.g. in mmapped shards, with no copies.
++    return .{
++        .w1 = w1.buf.gpuAddress() + w1.off,
++        .w1s = w1s.buf.gpuAddress() + w1s.off,
++        .w2 = w2.buf.gpuAddress() + w2.off,
++        .w2s = w2s.buf.gpuAddress() + w2s.off,
++    };
++}
++
++/// Scratch bytes `encodeExperts` needs for `rows`: act [rows * topk, hidden] bf16 and y [rows * topk, latent] f32.
++pub fn scratchBytes(rows: u32) struct { act: usize, y: usize } {
++    const pairs = @as(usize, rows) * topk;
++    return .{ .act = pairs * hidden * 2, .y = pairs * latent * 4 };
++}
++
++const Args = extern struct { rows: u32, f: f32 };
++
++pub const Pipelines = struct {
++    router: mtl.Pipeline,
++    select: mtl.Pipeline,
++    up: mtl.Pipeline,
++    down: mtl.Pipeline,
++    combine: mtl.Pipeline,
++
++    pub fn load(device: mtl.Device) !Pipelines {
++        const lib = try mtl.Library.fromSource(device, sources.mistral5_moe, mtl.CompileOptions.mlx());
++        defer lib.deinit();
++        const router = try mtl.Pipeline.init(device, lib, "m5_moe_router", false);
++        errdefer router.deinit();
++        const select = try mtl.Pipeline.init(device, lib, "m5_moe_select", false);
++        errdefer select.deinit();
++        // The pick runs a thread an expert in one threadgroup.
++        if (mtl.objc.msg(usize, select.id, "maxTotalThreadsPerThreadgroup", .{}) < experts) return error.PipelineBuild;
++        const up = try mtl.Pipeline.init(device, lib, "m5_moe_up", false);
++        errdefer up.deinit();
++        const down = try mtl.Pipeline.init(device, lib, "m5_moe_down", false);
++        errdefer down.deinit();
++        const combine = try mtl.Pipeline.init(device, lib, "m5_moe_combine", false);
++        return .{ .router = router, .select = select, .up = up, .down = down, .combine = combine };
++    }
++
++    pub fn deinit(p: *Pipelines) void {
++        p.router.deinit();
++        p.select.deinit();
++        p.up.deinit();
++        p.down.deinit();
++        p.combine.deinit();
++    }
++};
++
++fn bind(enc: mtl.ComputeEncoder, refs: []const Ref) void {
++    for (refs, 0..) |r, i| enc.setBuffer(r.buf, r.off, i);
++}
++
++/// E1: xs [rows, dim] bf16, gate [experts, dim] bf16 (8-byte aligned) -> logits [rows, experts] f32.
++pub fn encodeRouter(p: *const Pipelines, enc: mtl.ComputeEncoder, xs: Ref, gate: Ref, logits: Ref, rows: u32) void {
++    std.debug.assert(rows >= 1 and rows <= max_rows);
++    enc.setPipeline(p.router);
++    bind(enc, &.{ xs, gate, logits });
++    enc.setValue(Args{ .rows = rows, .f = 0 }, 3);
++    enc.dispatchGroups(mtl.Size.of(experts / 8, 1, 1), mtl.Size.of(256, 1, 1));
++}
++
++/// E2, E3: logits [rows, experts] f32, biases [experts] f32 -> ids [rows, topk] u32, weights [rows, topk] f32.
++pub fn encodeSelect(p: *const Pipelines, enc: mtl.ComputeEncoder, logits: Ref, biases: Ref, ids: Ref, weights: Ref, rows: u32, scale: f32) void {
++    // Ids come in pick order: largest sigmoid + bias first, the lower id on a tie. `scale` is moe.routed_scale.
++    std.debug.assert(rows >= 1 and rows <= max_rows);
++    enc.setPipeline(p.select);
++    bind(enc, &.{ logits, biases, ids, weights });
++    enc.setValue(Args{ .rows = rows, .f = scale }, 4);
++    enc.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(experts, 1, 1));
++}
++
++/// Declare the buffers an expert table points into: the kernels reach them by address, not by binding.
++pub fn useWeights(enc: mtl.ComputeEncoder, backing: []const mtl.Buffer) void {
++    for (backing) |b| enc.useResource(b, mtl.ResourceUsage.read);
++}
++
++/// r, out [rows, latent] bf16; ids (distinct in a row), weights [rows, topk]; table [experts]; act, y scratch.
++pub const Experts = struct { r: Ref, ids: Ref, weights: Ref, table: Ref, act: Ref, y: Ref, out: Ref };
++
++/// E5, E6: out[row] = bf16(sum of weight * W2_e bf16(relu(c tanh(W1_e r / c))^2)), c = squared_relu_tanh_clamp_scale.
++pub fn encodeExperts(p: *const Pipelines, enc: mtl.ComputeEncoder, b: Experts, rows: u32, clamp: f32) void {
++    // Each picked expert is read once a call, however many rows pick it; declare the table's buffers with `useWeights`.
++    std.debug.assert(rows >= 1 and rows <= max_rows);
++    const pairs = rows * topk;
++    enc.setPipeline(p.up);
++    bind(enc, &.{ b.r, b.ids, b.table, b.act });
++    enc.setValue(Args{ .rows = rows, .f = clamp }, 4);
++    enc.dispatchGroups(mtl.Size.of(hidden / per_group, pairs, 1), mtl.Size.of(256, 1, 1));
++    enc.barrier();
++    enc.setPipeline(p.down);
++    bind(enc, &.{ b.act, b.ids, b.table, b.y });
++    enc.setValue(Args{ .rows = rows, .f = 0 }, 4);
++    enc.dispatchGroups(mtl.Size.of(latent / per_group, pairs, 1), mtl.Size.of(256, 1, 1));
++    enc.barrier();
++    enc.setPipeline(p.combine);
++    bind(enc, &.{ b.y, b.weights, b.out });
++    enc.dispatchThreads(mtl.Size.of(latent, rows, 1), mtl.Size.of(256, 1, 1));
++}
+diff --git a/zig/src/families/mistral5/metal_moe_test.zig b/zig/src/families/mistral5/metal_moe_test.zig
+index fb7490750..36af1e8d8 100644
+--- a/zig/src/families/mistral5/metal_moe_test.zig
++++ b/zig/src/families/mistral5/metal_moe_test.zig
+@@ -1,4 +1,280 @@
+-//! Mistral 5 moe kernels on the GPU against a host reference.
++//! Mistral 5 moe kernels on the GPU against a host fp32 reference written from MODEL_SPEC section 8.
+ const std = @import("std");
++const mtl = @import("metal");
++const moe = @import("metal_moe.zig");
+ 
+-test "mistral5 metal moe: placeholder" {}
++const shared = mtl.ResourceOptions.shared;
++const row_counts = [_]u32{ 1, 3, 16 };
++const clamp: f32 = 16;
++const routed_scale: f32 = 3.16;
++
++const Rig = struct {
++    device: mtl.Device,
++    queue: mtl.Queue,
++    p: moe.Pipelines,
++
++    fn init() !Rig {
++        const device = mtl.Device.init() catch return error.SkipZigTest;
++        errdefer device.deinit();
++        const queue = try device.queue();
++        errdefer queue.deinit();
++        return .{ .device = device, .queue = queue, .p = try moe.Pipelines.load(device) };
++    }
++
++    fn deinit(r: *Rig) void {
++        r.p.deinit();
++        r.queue.deinit();
++        r.device.deinit();
++    }
++
++    fn buffer(r: *Rig, comptime T: type, n: usize) !mtl.Buffer {
++        const b = try r.device.buffer(n * @sizeOf(T), shared);
++        @memset(b.slice(u8, n * @sizeOf(T)), 0);
++        return b;
++    }
++
++    /// Run one encoder's work and wait for it.
++    fn run(r: *Rig, work: anytype, args: anytype) !void {
++        const cb = r.queue.commandBuffer();
++        const enc = cb.compute(.serial);
++        @call(.auto, work, .{ &r.p, enc } ++ args);
++        enc.end();
++        cb.commit();
++        cb.wait();
++        if (cb.failure()) |_| return error.GpuFailed;
++    }
++};
++
++/// Round to BF16, nearest even.
++fn toBf16(v: f32) u16 {
++    const u: u32 = @bitCast(v);
++    if (std.math.isNan(v)) return @truncate((u >> 16) | 0x40);
++    return @truncate((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
++}
++
++fn fromBf16(b: u16) f32 {
++    return @bitCast(@as(u32, b) << 16);
++}
++
++fn fill(rng: std.Random, out: []u16, scale: f32) void {
++    for (out) |*v| v.* = toBf16((rng.float(f32) * 2 - 1) * scale);
++}
++
++fn sigmoid(x: f32) f32 {
++    return 1.0 / (1.0 + @exp(-x));
++}
++
++test "mistral5 metal moe: router logits match fp32 dot products" {
++    var r = try Rig.init();
++    defer r.deinit();
++    var prng = std.Random.DefaultPrng.init(11);
++    const rng = prng.random();
++    const gate = try r.buffer(u16, moe.experts * moe.dim);
++    defer gate.deinit();
++    const w = gate.slice(u16, moe.experts * moe.dim);
++    fill(rng, w, 0.05);
++    for (row_counts) |rows| {
++        const xs = try r.buffer(u16, rows * moe.dim);
++        defer xs.deinit();
++        const logits = try r.buffer(f32, rows * moe.experts);
++        defer logits.deinit();
++        const x = xs.slice(u16, rows * moe.dim);
++        fill(rng, x, 2);
++        try r.run(moe.encodeRouter, .{ moe.Ref{ .buf = xs }, moe.Ref{ .buf = gate }, moe.Ref{ .buf = logits }, rows });
++        const got = logits.slice(f32, rows * moe.experts);
++        for (0..rows) |row| {
++            for (0..moe.experts) |n| {
++                var sum: f32 = 0;
++                var mag: f32 = 0;
++                for (0..moe.dim) |k| {
++                    const t = fromBf16(x[row * moe.dim + k]) * fromBf16(w[n * moe.dim + k]);
++                    sum += t;
++                    mag += @abs(t);
++                }
++                // Products are exact in fp32; either side's sum is within dim * 2^-24 * sum|x w| of the exact one.
++                const tol = 2 * moe.dim * std.math.pow(f32, 2, -24) * mag;
++                try std.testing.expectApproxEqAbs(sum, got[row * moe.experts + n], tol);
++            }
++        }
++    }
++}
++
++/// The host pick: ten times the largest score + bias still free, the lower id on a tie.
++fn hostSelect(logits: []const f32, bias: []const f32, ids: *[moe.topk]u32, weights: *[moe.topk]f32) void {
++    var score: [moe.experts]f32 = undefined;
++    var key: [moe.experts]f32 = undefined;
++    for (0..moe.experts) |e| {
++        score[e] = sigmoid(logits[e]);
++        key[e] = score[e] + bias[e];
++    }
++    for (ids) |*id| {
++        var best: usize = 0;
++        for (1..moe.experts) |e| {
++            if (key[e] > key[best]) best = e;
++        }
++        id.* = @intCast(best);
++        key[best] = -std.math.inf(f32);
++    }
++    var sum: f32 = 0;
++    for (ids) |id| sum += score[id];
++    for (ids, weights) |id, *wt| wt.* = score[id] / sum * routed_scale;
++}
++
++test "mistral5 metal moe: select picks the host's ids exactly, ties to the lower id, and its weights" {
++    var r = try Rig.init();
++    defer r.deinit();
++    var prng = std.Random.DefaultPrng.init(12);
++    const rng = prng.random();
++    const biases = try r.buffer(f32, moe.experts);
++    defer biases.deinit();
++    const bias = biases.slice(f32, moe.experts);
++    // A coarse grid of biases: equal (logit, bias) pairs make exact ties.
++    for (bias) |*b| b.* = @as(f32, @floatFromInt(rng.intRangeAtMost(i32, -2, 2))) / 32;
++    for (row_counts) |rows| {
++        const logits = try r.buffer(f32, rows * moe.experts);
++        defer logits.deinit();
++        const ids = try r.buffer(u32, rows * moe.topk);
++        defer ids.deinit();
++        const weights = try r.buffer(f32, rows * moe.topk);
++        defer weights.deinit();
++        const l = logits.slice(f32, rows * moe.experts);
++        // Even rows draw logits from a coarse grid (many ties), odd rows from a continuous range.
++        for (0..rows) |row| {
++            for (l[row * moe.experts ..][0..moe.experts]) |*v| {
++                v.* = if (row % 2 == 0) @as(f32, @floatFromInt(rng.intRangeAtMost(i32, -8, 8))) / 4 else rng.float(f32) * 8 - 4;
++            }
++        }
++        try r.run(moe.encodeSelect, .{ moe.Ref{ .buf = logits }, moe.Ref{ .buf = biases }, moe.Ref{ .buf = ids }, moe.Ref{ .buf = weights }, rows, routed_scale });
++        const got_ids = ids.slice(u32, rows * moe.topk);
++        const got_w = weights.slice(f32, rows * moe.topk);
++        for (0..rows) |row| {
++            var want_ids: [moe.topk]u32 = undefined;
++            var want_w: [moe.topk]f32 = undefined;
++            hostSelect(l[row * moe.experts ..][0..moe.experts], bias, &want_ids, &want_w);
++            try std.testing.expectEqualSlices(u32, &want_ids, got_ids[row * moe.topk ..][0..moe.topk]);
++            // Only exp's last bits differ between host and GPU: a few fp32 ulps after the division.
++            for (want_w, got_w[row * moe.topk ..][0..moe.topk]) |want, got| try std.testing.expectApproxEqRel(want, got, 1e-5);
++        }
++    }
++}
++
++/// Distinct experts behind the table: expert e uses pool entry e % pool.
++const pool = 5;
++/// Ids are drawn from the first `id_range` experts, so rows share experts.
++const id_range = 24;
++
++/// One pool entry's weights as f32, decoded as MODEL_SPEC section 8 states.
++fn dequant(codes: []const u8, scales: []const u8, out: []f32) void {
++    const e2m1 = [8]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
++    for (out, 0..) |*v, i| {
++        const nib = if (i % 2 == 0) codes[i / 2] & 0xF else codes[i / 2] >> 4;
++        const mag = e2m1[nib & 7] * std.math.ldexp(@as(f32, 1), @as(i32, scales[i / 32]) - 127);
++        v.* = if (nib & 8 != 0) -mag else mag;
++    }
++}
++
++fn dot(a: []const f32, b: []const f32) f32 {
++    const V = @Vector(8, f32);
++    var acc: V = @splat(0);
++    var i: usize = 0;
++    while (i < a.len) : (i += 8) acc += @as(V, a[i..][0..8].*) * @as(V, b[i..][0..8].*);
++    return @reduce(.Add, acc);
++}
++
++test "mistral5 metal moe: experts match the host's MXFP4 experts and weighted sum" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const a = std.testing.allocator;
++    var prng = std.Random.DefaultPrng.init(13);
++    const rng = prng.random();
++    const sizes = [4]usize{ moe.w1_bytes, moe.w1_scale_bytes, moe.w2_bytes, moe.w2_scale_bytes };
++    var bufs: [4]mtl.Buffer = undefined;
++    for (&bufs, sizes, 0..) |*b, n, i| {
++        b.* = try r.buffer(u8, pool * n);
++        // Codes (buffers 0 and 2) are any byte; scales 2^-17 .. 2^3.
++        for (b.slice(u8, pool * n)) |*v| v.* = if (i % 2 == 0) rng.int(u8) else rng.intRangeAtMost(u8, 110, 130);
++    }
++    defer for (bufs) |b| b.deinit();
++    const table = try r.buffer(moe.ExpertPtrs, moe.experts);
++    defer table.deinit();
++    for (table.slice(moe.ExpertPtrs, moe.experts), 0..) |*t, e| {
++        const at = e % pool;
++        t.* = moe.expertPtrs(
++            .{ .buf = bufs[0], .off = at * sizes[0] },
++            .{ .buf = bufs[1], .off = at * sizes[1] },
++            .{ .buf = bufs[2], .off = at * sizes[2] },
++            .{ .buf = bufs[3], .off = at * sizes[3] },
++        );
++    }
++    const w1 = try a.alloc(f32, moe.hidden * moe.latent);
++    defer a.free(w1);
++    const w2 = try a.alloc(f32, moe.latent * moe.hidden);
++    defer a.free(w2);
++    const xr = try a.alloc(f32, moe.latent);
++    defer a.free(xr);
++    const act = try a.alloc(f32, moe.hidden);
++    defer a.free(act);
++    for (row_counts) |rows| {
++        const pairs = rows * moe.topk;
++        const scratch = moe.scratchBytes(rows);
++        var b: [7]mtl.Buffer = undefined;
++        const lens = [7]usize{ rows * moe.latent * 2, pairs * 4, pairs * 4, 4, scratch.act, scratch.y, rows * moe.latent * 2 };
++        for (&b, lens) |*x, n| x.* = try r.buffer(u8, n);
++        defer for (b) |x| x.deinit();
++        const lat = b[0].slice(u16, rows * moe.latent);
++        fill(rng, lat, 0.1);
++        const ids = b[1].slice(u32, pairs);
++        const weights = b[2].slice(f32, pairs);
++        for (0..rows) |row| {
++            var perm: [id_range]u32 = undefined;
++            for (&perm, 0..) |*v, i| v.* = @intCast(i);
++            rng.shuffle(u32, &perm);
++            @memcpy(ids[row * moe.topk ..][0..moe.topk], perm[0..moe.topk]);
++        }
++        for (weights) |*v| v.* = 0.1 + rng.float(f32);
++        try r.run(runExperts, .{ moe.Experts{
++            .r = .{ .buf = b[0] },
++            .ids = .{ .buf = b[1] },
++            .weights = .{ .buf = b[2] },
++            .table = .{ .buf = table },
++            .act = .{ .buf = b[4] },
++            .y = .{ .buf = b[5] },
++            .out = .{ .buf = b[6] },
++        }, &bufs, rows });
++        // y of every pair, one pool entry's weights decoded at a time.
++        const y = try a.alloc(f32, pairs * moe.latent);
++        defer a.free(y);
++        for (0..pool) |at| {
++            dequant(bufs[0].slice(u8, pool * sizes[0])[at * sizes[0] ..][0..sizes[0]], bufs[1].slice(u8, pool * sizes[1])[at * sizes[1] ..][0..sizes[1]], w1);
++            dequant(bufs[2].slice(u8, pool * sizes[2])[at * sizes[2] ..][0..sizes[2]], bufs[3].slice(u8, pool * sizes[3])[at * sizes[3] ..][0..sizes[3]], w2);
++            for (0..pairs) |q| {
++                if (ids[q] % pool != at) continue;
++                for (xr, lat[q / moe.topk * moe.latent ..][0..moe.latent]) |*v, bits| v.* = fromBf16(bits);
++                for (act, 0..) |*v, n| {
++                    const t = @max(clamp * std.math.tanh(dot(xr, w1[n * moe.latent ..][0..moe.latent]) / clamp), 0);
++                    v.* = fromBf16(toBf16(t * t));
++                }
++                for (y[q * moe.latent ..][0..moe.latent], 0..) |*v, n| v.* = dot(act, w2[n * moe.hidden ..][0..moe.hidden]);
++            }
++        }
++        const got = b[6].slice(u16, rows * moe.latent);
++        for (0..rows) |row| {
++            var want: [moe.latent]f32 = @splat(0);
++            for (0..moe.topk) |k| {
++                const q = row * moe.topk + k;
++                for (&want, y[q * moe.latent ..][0..moe.latent]) |*v, yv| v.* += weights[q] * yv;
++            }
++            var mean: f32 = 0;
++            for (want) |v| mean += @abs(v) / moe.latent;
++            // Half a bf16 ulp for the output rounding, and a floor for flipped activation roundings and outputs near 0.
++            for (want, got[row * moe.latent ..][0..moe.latent]) |want_v, got_v| {
++                try std.testing.expectApproxEqAbs(want_v, fromBf16(got_v), @abs(want_v) / 256 + mean / 512);
++            }
++        }
++    }
++}
++
++fn runExperts(p: *const moe.Pipelines, enc: mtl.ComputeEncoder, b: moe.Experts, backing: []const mtl.Buffer, rows: u32) void {
++    moe.useWeights(enc, backing);
++    moe.encodeExperts(p, enc, b, rows, clamp);
++}

@@ -1,0 +1,99 @@
+From 7ead8224a129d88f97642ed74b43e33fa025d8dd Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 03:54:51 +1100
+Subject: [PATCH 33/47] mistral5: concurrent forward encoder
+
+- The forward's encoder runs concurrent: barriers only where a step reads the one before, so grouped projections
+  (GDP q/k/v/gate/decay/beta, MQA q/k/v and indexer) and their split sums share one barrier each
+- Bench: GDP projections over 32 layers, 1 row: serial 3.66 ms, concurrent grouped 2.40 ms; 4 rows 5.59 -> 3.96 ms
+- Plain step, e35-hc paris x128, alternating runs: 16.3 -> 14.0 ms (61.4 -> 71.0 tok/s)
+- 6-prompt run (another agent's GPU tests overlapped the later prompts): e35-hc paris/fib 60.7 -> 70.4/69.7 tok/s;
+  emx 58.6 -> 63.4 tok/s; drafted e35-hc paris 86.8 -> 91.1
+- Exact: same ids as the serial build on 6 prompts x 256 (both packs); window test bit for bit on both packs
+---
+ zig/src/families/mistral5/metal_forward.zig   |  2 +-
+ .../mistral5/metal_tfq_bench_test.zig         | 61 +++++++++++++++++++
+ 2 files changed, 62 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+index ff6404f1d..2a75397c7 100644
+--- a/zig/src/families/mistral5/metal_forward.zig
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -287,7 +287,7 @@ pub const Forward = struct {
+     pub fn begin(f: *Forward) void {
+         f.cb = f.m.queue.commandBuffer();
+         f.st.encodeRestore(f.cb);
+-        f.enc = f.cb.compute(.serial);
++        f.enc = f.cb.compute(.concurrent);
+         moe.useWeights(f.enc, f.m.shards);
+     }
+ 
+diff --git a/zig/src/families/mistral5/metal_tfq_bench_test.zig b/zig/src/families/mistral5/metal_tfq_bench_test.zig
+index 46d03729c..fc1a2a378 100644
+--- a/zig/src/families/mistral5/metal_tfq_bench_test.zig
++++ b/zig/src/families/mistral5/metal_tfq_bench_test.zig
+@@ -85,3 +85,64 @@ test "mistral5 tfq bench: dispatch cost of a tiny kernel, serial and concurrent"
+         std.debug.print("{t} barrier {}: {d:.2} us a dispatch\n", .{ kind, bar, cb.gpuSeconds() * 1e3 });
+     };
+ }
++
++test "mistral5 tfq bench: a GDP layer's projections side by side against one after another" {
++    if (testing.environ.getPosix("TF_M5_TFQ_BENCH") == null) return error.SkipZigTest;
++    const dir = testing.environ.getPosix("TF_M5_TFQ_PACK") orelse return error.SkipZigTest;
++    var r = try t.Rig.init();
++    defer r.deinit();
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var s = try tfq.Shard.open(testing.io, try std.fs.path.join(a, &.{ dir, "tfq6-00001-of-00001.tffp6" }));
++    defer s.close(testing.io);
++    try s.bind(r.device);
++    const x = try r.buffer(16 * 3072 * 2);
++    defer x.deinit();
++    const y = try r.buffer(16 * 20000 * 2);
++    defer y.deinit();
++    const part = try r.buffer(8 * tk.part_bytes);
++    defer part.deinit();
++    var layers: std.ArrayList([4]tfq.Meta) = .empty;
++    for (0..72) |l| {
++        var four: [4]tfq.Meta = undefined;
++        var ok = true;
++        for (&four, [_][]const u8{ "wq", "wk", "wv", "wo_gate" }) |*m, nm| {
++            m.* = s.view.find(try std.fmt.allocPrint(a, "layers.{d}.attention.{s}", .{ l, nm })) orelse {
++                ok = false;
++                break;
++            };
++        }
++        if (ok and four[1].origR() == 9216) try layers.append(a, four);
++    }
++    for ([_]u32{ 1, 4 }) |rows| for ([_]mtl.types.DispatchType{ .serial, .concurrent }) |kind| for ([_]bool{ false, true }) |grouped| {
++        var best: f64 = std.math.inf(f64);
++        for (0..3) |_| {
++            const cb = r.queue.commandBuffer();
++            const enc = cb.compute(kind);
++            for (layers.items) |four| {
++                var off: usize = 0;
++                var bs: [4]tk.Linear = undefined;
++                var split: [4]bool = undefined;
++                for (four, &bs, &split) |m, *b, *sp| {
++                    b.* = .{ .x = .{ .buf = x }, .ldx = 3072, .y = .{ .buf = y, .off = off }, .ldy = m.origR(), .out = .bf16, .part = .{ .buf = part, .off = off * 2 } };
++                    off += 16 * m.origR() * 2 * 4;
++                    sp.* = tk.encodeLinearMain(&r.p, enc, &s, m, b.*, rows);
++                    if (!grouped) {
++                        enc.barrier();
++                        if (sp.*) tk.encodeLinearFinish(&r.p, enc, &s, m, b.*, rows);
++                        enc.barrier();
++                    }
++                }
++                if (grouped) {
++                    enc.barrier();
++                    for (four, bs, split) |m, b, sp| if (sp) tk.encodeLinearFinish(&r.p, enc, &s, m, b, rows);
++                    enc.barrier();
++                }
++            }
++            try r.end(cb, enc);
++            best = @min(best, cb.gpuSeconds());
++        }
++        std.debug.print("rows {d} {t} grouped {}: {d:.3} ms over {d} layers\n", .{ rows, kind, grouped, best * 1e3, layers.items.len });
++    };
++}

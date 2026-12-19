@@ -1,0 +1,1046 @@
+From 9100a16a6f7e578c3f400fcca8973126e4feccf7 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:21:37 +1100
+Subject: [PATCH 12/47] mistral5: the Metal forward, checked against the
+ reference
+
+- metal_model: device, pipelines, shards bound in place as no-copy buffers, expert tables a MoE layer
+- metal_state: one stream's conv and GDP states, KV and indexer caches, position
+- metal_forward: one command buffer a call over 1..16 rows; logits in fp32 and greedy ids
+- glue: matvec into columns of a wider row, so G1/G2 and A1 fill one projection row
+- metal_forward_test: blocks 0, 1, 5, 6 op by op, the head, each block alone and the whole prompt (env-gated)
+---
+ zig/src/families/mistral5/metal_forward.zig   | 374 ++++++++++++++++++
+ .../families/mistral5/metal_forward_test.zig  | 348 ++++++++++++++++
+ zig/src/families/mistral5/metal_glue.zig      |   9 +-
+ zig/src/families/mistral5/metal_model.zig     | 150 +++++++
+ zig/src/families/mistral5/metal_state.zig     |  81 ++++
+ zig/src/families/mistral5/metal_tests.zig     |   1 +
+ zig/src/families/mistral5/mistral5.zig        |   2 +-
+ 7 files changed, 962 insertions(+), 3 deletions(-)
+ create mode 100644 zig/src/families/mistral5/metal_forward.zig
+ create mode 100644 zig/src/families/mistral5/metal_forward_test.zig
+ create mode 100644 zig/src/families/mistral5/metal_model.zig
+ create mode 100644 zig/src/families/mistral5/metal_state.zig
+
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+new file mode 100644
+index 000000000..ed2c298c2
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -0,0 +1,374 @@
++//! Mistral 5's forward on Metal (MODEL_SPEC 2-9, bf16 precision): one command buffer a call over 1..16 tokens.
++const std = @import("std");
++const mtl = @import("metal");
++const config = @import("config.zig");
++const weights = @import("weights.zig");
++const model = @import("metal_model.zig");
++const gdp = @import("metal_gdp.zig");
++const mqa = @import("metal_mqa.zig");
++const moe = @import("metal_moe.zig");
++const glue = @import("metal_glue.zig");
++const State = @import("metal_state.zig").State;
++
++const Ref = model.Ref;
++const as = model.as;
++
++/// Rows a call takes: consecutive tokens of one stream.
++pub const max_rows = 16;
++const R = max_rows;
++const D = glue.dim;
++
++// The GDP projection row (G1, G2): q|k|v as the conv reads them, then gate, decay and beta.
++const gdp_k = gdp.q_width;
++const gdp_v = gdp_k + gdp.k_width;
++const gdp_gate = gdp.channels;
++const gdp_decay = gdp_gate + gdp.out_width;
++const gdp_beta = gdp_decay + gdp.heads;
++const gdp_ld = gdp_beta + gdp.betas;
++
++// The MQA projection row (A1): q, k, v; and the indexer's key row (I3): ki, then its head weights.
++const mqa_q = mqa.heads * mqa.head_dim;
++const mqa_ld = mqa_q + 2 * mqa.head_dim;
++const kiw_ld = mqa.idx_dim + mqa.idx_heads;
++
++/// Scratch buffers, each sized for `max_rows` rows.
++pub const Buf = enum {
++    /// Token ids in, greedy ids out [rows] u32; the wide residual S [rows, 3, dim] bf16.
++    ids,
++    out_ids,
++    s,
++    /// Normed reads: the mixer's x, the shortcut MoE's xs, the FFN's xf, the head's y [rows, dim].
++    x,
++    xs,
++    xf,
++    head_y,
++    /// GDP: projections [rows, gdp_ld], conv out [rows, channels], g [rows, 24] and b [rows, 72] f32.
++    proj,
++    conv,
++    g,
++    b,
++    /// Mixer outputs before their out projection: GDP o, then y; MQA o [rows, 4096].
++    o,
++    y,
++    /// Updates for a write [rows, dim]: u, and u_shared (the shared expert's) beside it.
++    u,
++    u_shared,
++    /// MQA: q|k|v [rows, mqa_ld]; indexer q_in [rows, dim], qi [rows, 512], ki|w [rows, 132], normed ki.
++    qkv,
++    q_in,
++    qi,
++    kiw,
++    ki,
++    /// Indexer scores [rows, capacity] f32; top-k [rows, 2048] and counts [rows] u32.
++    scores,
++    idx,
++    count,
++    /// MoE: router logits [rows, 512] f32, picks [rows, 10] u32 and f32, latent r, routed sum and its norm [rows, 768].
++    router,
++    pick_ids,
++    pick_w,
++    r,
++    routed,
++    rn,
++    act,
++    ey,
++    /// FFN hidden before and after the activation [rows, hidden].
++    h,
++    a,
++    /// fp32 logits [rows, vocab].
++    logits,
++};
++const buf_count = @typeInfo(Buf).@"enum".field_names.len;
++
++fn bytes(b: Buf, c: *const config.Config, capacity: usize) usize {
++    const hidden = @max(c.hidden_dim, c.moe.hidden);
++    const e = moe.scratchBytes(R);
++    return R * switch (b) {
++        .ids, .out_ids, .count => 4,
++        .s => glue.streams * D * 2,
++        .x, .xs, .xf, .head_y, .u, .u_shared, .q_in => D * 2,
++        .proj => gdp_ld * 2,
++        .conv => gdp.channels * 2,
++        .g => gdp.heads * 4,
++        .b => gdp.betas * 4,
++        .o => mqa.heads * mqa.head_dim * 2,
++        .y => gdp.out_width * 2,
++        .qkv => mqa_ld * 2,
++        .qi => mqa.idx_heads * mqa.idx_dim * 2,
++        .kiw => kiw_ld * 2,
++        .ki => mqa.idx_dim * 2,
++        .scores => capacity * 4,
++        .idx => mqa.topk * 4,
++        .router => moe.experts * 4,
++        .pick_ids, .pick_w => moe.topk * 4,
++        .r, .routed, .rn => moe.latent * 2,
++        .act => e.act / R,
++        .ey => e.y / R,
++        .h, .a => hidden * 2,
++        .logits => @as(usize, c.vocab) * 4,
++    };
++}
++
++/// One call's results, valid until the next call.
++pub const Out = struct { logits: []const f32, ids: []const u32 };
++
++pub const Forward = struct {
++    m: *const model.Model,
++    st: *State,
++    bufs: [buf_count]mtl.Buffer,
++
++    pub fn init(m: *const model.Model, st: *State) !Forward {
++        var f: Forward = .{ .m = m, .st = st, .bufs = undefined };
++        var made: usize = 0;
++        errdefer for (f.bufs[0..made]) |x| x.deinit();
++        for (&f.bufs, 0..) |*x, i| {
++            x.* = try m.device.buffer(bytes(@fromBackingInt(@intCast(i)), &m.config, st.capacity), mtl.ResourceOptions.shared);
++            made += 1;
++        }
++        return f;
++    }
++
++    pub fn deinit(f: *Forward) void {
++        for (f.bufs) |x| x.deinit();
++        f.* = undefined;
++    }
++
++    pub fn ref(f: *const Forward, b: Buf) Ref {
++        return .{ .buf = f.bufs[@backingInt(b)] };
++    }
++
++    /// Scratch buffer `b` as host memory (shared storage), for tests and dumps.
++    pub fn host(f: *const Forward, comptime T: type, b: Buf) []T {
++        const x = f.bufs[@backingInt(b)];
++        return x.slice(T, x.length() / @sizeOf(T));
++    }
++
++    /// Runs `ids` after the stream's tokens: fp32 logits [rows, vocab] and greedy ids [rows]; advances the position.
++    pub fn step(f: *Forward, ids: []const u32) !Out {
++        const rows: u32 = @intCast(ids.len);
++        try f.fits(rows);
++        @memcpy(f.host(u32, .ids)[0..rows], ids);
++        const m = f.m;
++        const cb = m.queue.commandBuffer();
++        const enc = cb.compute(.serial);
++        {
++            errdefer enc.end();
++            moe.useWeights(enc, m.shards);
++            glue.encodeEmbed(&m.p.glue, enc, try m.ref(m.w.embed), f.ref(.ids), f.ref(.s), rows);
++            try f.encodeRange(enc, rows, 0, m.w.sublayers.len);
++            try f.encodeHead(enc, rows);
++        }
++        try finish(cb, enc);
++        f.st.pos += rows;
++        return f.results(rows);
++    }
++
++    /// The head alone (section 9) over the streams already in S, for tests.
++    pub fn head(f: *Forward, rows: u32) !Out {
++        try f.fits(rows);
++        const cb = f.m.queue.commandBuffer();
++        const enc = cb.compute(.serial);
++        {
++            errdefer enc.end();
++            try f.encodeHead(enc, rows);
++        }
++        try finish(cb, enc);
++        return f.results(rows);
++    }
++
++    fn results(f: *const Forward, rows: u32) Out {
++        return .{ .logits = f.host(f32, .logits)[0 .. rows * f.m.config.vocab], .ids = f.host(u32, .out_ids)[0..rows] };
++    }
++
++    /// H1, H2: y = RMSNorm(read(S); norm), fp32 logits = y output^T, then the greedy ids.
++    fn encodeHead(f: *Forward, enc: mtl.ComputeEncoder, rows: u32) !void {
++        const m = f.m;
++        glue.encodeRead(&m.p.glue, enc, f.ref(.s), try m.ref(m.w.readout), try m.ref(m.w.norm), f.ref(.head_y), rows);
++        const w = try m.ref(m.w.output.weight);
++        glue.encodeHead(&m.p.glue, enc, f.ref(.head_y), w, f.ref(.logits), f.ref(.out_ids), rows, m.config.vocab, D);
++    }
++
++    /// Sublayers [from, to) over the streams already in S at the stream's position; no head, the position kept.
++    pub fn part(f: *Forward, rows: u32, from: usize, to: usize) !void {
++        try f.fits(rows);
++        const cb = f.m.queue.commandBuffer();
++        const enc = cb.compute(.serial);
++        {
++            errdefer enc.end();
++            moe.useWeights(enc, f.m.shards);
++            try f.encodeRange(enc, rows, from, to);
++        }
++        try finish(cb, enc);
++    }
++
++    fn fits(f: *const Forward, rows: u32) !void {
++        if (rows < 1 or rows > max_rows) return error.Mistral5Rows;
++        if (@as(u64, f.st.pos) + rows > f.st.capacity) return error.Mistral5ContextFull;
++    }
++
++    fn finish(cb: mtl.CommandBuffer, enc: mtl.ComputeEncoder) !void {
++        enc.end();
++        cb.commit();
++        cb.wait();
++        if (cb.failure()) |why| {
++            std.log.err("mistral5 metal: command buffer failed: {s}", .{why});
++            return error.Mistral5GpuFailed;
++        }
++    }
++
++    /// MODEL_SPEC section 3 over sublayers [from, to), the GDP and MQA block counters taken from those before.
++    fn encodeRange(f: *Forward, enc: mtl.ComputeEncoder, rows: u32, from: usize, to: usize) !void {
++        const subs = f.m.w.sublayers;
++        var gi: usize = 0;
++        var ai: usize = 0;
++        for (subs[0..from]) |s| switch (s.part) {
++            .gdp => gi += 1,
++            .attention => ai += 1,
++            else => {},
++        };
++        for (subs[from..to], from..) |*s, i| switch (s.part) {
++            .gdp, .attention => {
++                // B1, then B2 from the same S when an MoE follows (shortcut MoE).
++                try f.read(enc, s.link.read, s.norm, .x, rows);
++                if (i + 1 < subs.len and subs[i + 1].part == .moe) {
++                    const e = &subs[i + 1].part.moe;
++                    try f.read(enc, e.shortcut.?, e.pre_norm, .xs, rows);
++                }
++                switch (s.part) {
++                    .gdp => |*g| try f.gdpMixer(enc, g, gi, rows),
++                    .attention => |*a| try f.mqaMixer(enc, a, ai, rows),
++                    else => unreachable,
++                }
++                gi += @intFromBool(s.part == .gdp);
++                ai += @intFromBool(s.part == .attention);
++                try f.write(enc, s.link, false, rows);
++            },
++            .moe => |*e| {
++                try f.read(enc, s.link.read, s.norm, .xf, rows);
++                try f.routed(enc, e, @intCast(i), rows);
++                try f.ffn(enc, e.shared_up.weight, e.shared_down.weight, f.m.config.moe.hidden, .u_shared, rows);
++                try f.write(enc, s.link, true, rows);
++            },
++            .dense => |*d| {
++                try f.read(enc, s.link.read, s.norm, .xf, rows);
++                try f.ffn(enc, d.up.weight, d.down.weight, f.m.config.hidden_dim, .u, rows);
++                try f.write(enc, s.link, false, rows);
++            },
++        };
++    }
++
++    /// R1-R3: out = RMSNorm(read of S by `logit`; `norm`).
++    fn read(f: *Forward, enc: mtl.ComputeEncoder, logit: weights.Tensor, norm: weights.Tensor, out: Buf, rows: u32) !void {
++        const m = f.m;
++        glue.encodeRead(&m.p.glue, enc, f.ref(.s), try m.ref(logit), try m.ref(norm), f.ref(out), rows);
++    }
++
++    /// W1-W4: S updated by u, plus u_shared when `both`.
++    fn write(f: *Forward, enc: mtl.ComputeEncoder, link: weights.Link, both: bool, rows: u32) !void {
++        const m = f.m;
++        const extra: ?Ref = if (both) f.ref(.u_shared) else null;
++        glue.encodeWrite(&m.p.glue, enc, f.ref(.s), f.ref(.u), extra, try m.ref(link.write), try m.ref(link.retention), rows);
++    }
++
++    /// y[:, col..col + n] of a row `ld` wide = x [rows, k] W^T.
++    fn linear(f: *Forward, enc: mtl.ComputeEncoder, x: Buf, w: weights.Tensor, y: Buf, col: usize, ld: u32, rows: u32, k: u32) !void {
++        const n: u32 = @intCast(w.shape[0]);
++        std.debug.assert(w.shape[1] == k and col + n <= ld);
++        var out = f.ref(y);
++        out.off += col * 2;
++        glue.encodeMatvecLd(&f.m.p.glue, enc, f.ref(x), try f.m.ref(w), out, ld, rows, n, k);
++    }
++
++    /// Section 4: G1, G2 into one projection row, G3-G8 by the GDP kernels, G9 into u.
++    fn gdpMixer(f: *Forward, enc: mtl.ComputeEncoder, g: *const weights.Gdp, gi: usize, rows: u32) !void {
++        const m = f.m;
++        const p = &m.p.gdp;
++        const parts = [_]struct { weights.Linear, usize }{
++            .{ g.q, 0 }, .{ g.k, gdp_k }, .{ g.v, gdp_v }, .{ g.gate, gdp_gate }, .{ g.decay, gdp_decay }, .{ g.beta, gdp_beta },
++        };
++        for (parts) |pt| try f.linear(enc, .x, pt[0].weight, .proj, pt[1], gdp_ld, rows, D);
++        const proj = f.ref(.proj);
++        const at = struct {
++            fn col(r: Ref, c: usize) gdp.At {
++                return .{ .buf = r.buf, .off = r.off + c * 2 };
++            }
++        }.col;
++        const conv: gdp.ConvWeights = .{
++            .q = as(gdp.At, try m.ref(g.q_conv)),
++            .k = as(gdp.At, try m.ref(g.k_conv)),
++            .v = as(gdp.At, try m.ref(g.v_conv)),
++        };
++        gdp.encodeConv(p, enc, at(proj, 0), gdp_ld, conv, as(gdp.At, f.st.convAt(gi)), as(gdp.At, f.ref(.conv)), rows);
++        const a_log = as(gdp.At, try m.ref(g.a_log));
++        const dt_bias = as(gdp.At, try m.ref(g.dt_bias));
++        const gb = .{ as(gdp.At, f.ref(.g)), as(gdp.At, f.ref(.b)) };
++        gdp.encodePrep(p, enc, at(proj, gdp_decay), gdp_ld, at(proj, gdp_beta), gdp_ld, a_log, dt_bias, gb[0], gb[1], rows);
++        gdp.encodeRecur(p, enc, as(gdp.At, f.ref(.conv)), gb[0], gb[1], as(gdp.At, f.st.recAt(gi)), as(gdp.At, f.ref(.o)), rows);
++        const o_norm = as(gdp.At, try m.ref(g.out_norm));
++        gdp.encodeGatedNorm(p, enc, as(gdp.At, f.ref(.o)), at(proj, gdp_gate), gdp_ld, o_norm, as(gdp.At, f.ref(.y)), rows);
++        try f.linear(enc, .y, g.out.weight, .u, 0, D, rows, gdp.out_width);
++    }
++
++    /// Section 5: A1 and the indexer's projections by matvec; norms, cache, scores, top-k and A4 by the MQA kernels.
++    fn mqaMixer(f: *Forward, enc: mtl.ComputeEncoder, a: *const weights.Attention, ai: usize, rows: u32) !void {
++        const m = f.m;
++        const p = &m.p.mqa;
++        const ix = &a.indexer;
++        const R5 = mqa.Ref;
++        try f.linear(enc, .x, a.q.weight, .qkv, 0, mqa_ld, rows, D);
++        try f.linear(enc, .x, a.k.weight, .qkv, mqa_q, mqa_ld, rows, D);
++        try f.linear(enc, .x, a.v.weight, .qkv, mqa_q + mqa.head_dim, mqa_ld, rows, D);
++        const qn = .{ as(R5, try m.ref(ix.q_norm)), as(R5, try m.ref(ix.q_norm_bias)) };
++        mqa.encodeLayerNorm(p, enc, as(R5, f.ref(.x)), D, qn[0], qn[1], as(R5, f.ref(.q_in)), rows, D);
++        try f.linear(enc, .q_in, ix.q.weight, .qi, 0, mqa.idx_heads * mqa.idx_dim, rows, D);
++        try f.linear(enc, .x, ix.k.weight, .kiw, 0, kiw_ld, rows, D);
++        try f.linear(enc, .x, ix.weights.weight, .kiw, mqa.idx_dim, kiw_ld, rows, D);
++        const kn = .{ as(R5, try m.ref(ix.k_norm)), as(R5, try m.ref(ix.k_norm_bias)) };
++        mqa.encodeLayerNorm(p, enc, as(R5, f.ref(.kiw)), kiw_ld, kn[0], kn[1], as(R5, f.ref(.ki)), rows, mqa.idx_dim);
++        const qkv = f.ref(.qkv);
++        const k: R5 = .{ .buf = qkv.buf, .off = mqa_q * 2 };
++        const v: R5 = .{ .buf = qkv.buf, .off = (mqa_q + mqa.head_dim) * 2 };
++        const kc = as(R5, f.st.keysAt(ai));
++        const vc = as(R5, f.st.valuesAt(ai));
++        const kic = as(R5, f.st.indexKeysAt(ai));
++        const pos = f.st.pos;
++        mqa.encodeCacheWrite(p, enc, k, v, mqa_ld, as(R5, f.ref(.ki)), kc, vc, kic, pos, rows);
++        const w: R5 = .{ .buf = f.ref(.kiw).buf, .off = mqa.idx_dim * 2 };
++        mqa.encodeIndexScore(p, enc, as(R5, f.ref(.qi)), w, kiw_ld, kic, as(R5, f.ref(.scores)), pos, rows);
++        mqa.encodeTopK(p, enc, as(R5, f.ref(.scores)), as(R5, f.ref(.idx)), as(R5, f.ref(.count)), pos, rows);
++        const sel = .{ as(R5, f.ref(.idx)), as(R5, f.ref(.count)) };
++        mqa.encodeAttend(p, enc, as(R5, qkv), mqa_ld, kc, vc, sel[0], sel[1], as(R5, f.ref(.o)), rows);
++        try f.linear(enc, .o, a.out.weight, .u, 0, D, rows, mqa_q);
++    }
++
++    /// Section 8, E1-E8, from xs into u; the shared expert (E9) is the caller's.
++    fn routed(f: *Forward, enc: mtl.ComputeEncoder, e: *const weights.Moe, at: u32, rows: u32) !void {
++        const m = f.m;
++        const p = &m.p.moe;
++        const M = moe.Ref;
++        const logits = as(M, f.ref(.router));
++        moe.encodeRouter(p, enc, as(M, f.ref(.xs)), as(M, try m.ref(e.router.weight)), logits, rows);
++        const picks = .{ as(M, f.ref(.pick_ids)), as(M, f.ref(.pick_w)) };
++        moe.encodeSelect(p, enc, logits, as(M, try m.ref(e.bias)), picks[0], picks[1], rows, m.config.moe.routed_scale);
++        try f.linear(enc, .xs, e.down.weight, .r, 0, moe.latent, rows, D);
++        const table: M = .{ .buf = m.tables[at] orelse return error.Mistral5NoExpertTable };
++        moe.encodeExperts(p, enc, .{
++            .r = as(M, f.ref(.r)),
++            .ids = picks[0],
++            .weights = picks[1],
++            .table = table,
++            .act = as(M, f.ref(.act)),
++            .y = as(M, f.ref(.ey)),
++            .out = as(M, f.ref(.routed)),
++        }, rows, m.config.clamp);
++        glue.encodeRmsNorm(&m.p.glue, enc, f.ref(.routed), try m.ref(e.latent_norm), f.ref(.rn), rows, moe.latent, m.config.norm_eps);
++        try f.linear(enc, .rn, e.up.weight, .u, 0, D, rows, moe.latent);
++    }
++
++    /// Section 7 on xf: h = xf W1^T, a = relu(16 tanh(h / 16))^2, out = a W2^T.
++    fn ffn(f: *Forward, enc: mtl.ComputeEncoder, up: weights.Tensor, down: weights.Tensor, hidden: u32, out: Buf, rows: u32) !void {
++        try f.linear(enc, .xf, up, .h, 0, hidden, rows, D);
++        glue.encodeRelu2(&f.m.p.glue, enc, f.ref(.h), f.ref(.a), rows, hidden);
++        try f.linear(enc, .a, down, out, 0, D, rows, hidden);
++    }
++};
+diff --git a/zig/src/families/mistral5/metal_forward_test.zig b/zig/src/families/mistral5/metal_forward_test.zig
+new file mode 100644
+index 000000000..75f657a75
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_forward_test.zig
+@@ -0,0 +1,348 @@
++//! The Metal forward on the checkpoint (TF_M5_SNAPSHOT) against tools/ref's bf16 fixtures (TF_M5_FIXTURES).
++const std = @import("std");
++const core = @import("core");
++const forward = @import("metal_forward.zig");
++const Model = @import("metal_model.zig").Model;
++const State = @import("metal_state.zig").State;
++const gdp = @import("metal_gdp.zig");
++const mqa = @import("metal_mqa.zig");
++const moe = @import("metal_moe.zig");
++
++const st = core.safetensors;
++const testing = std.testing;
++const D = 3072;
++const rows = 6;
++const prompt = [rows]u32{ 1, 2599, 9056, 1398, 10188, 1460 };
++
++/// The four fixture files, tensors copied out as f32.
++const Fixtures = struct {
++    files: [4]st.File,
++    arena: std.heap.ArenaAllocator,
++
++    const stems = [4][]const u8{ "gdp_b0", "mqa_b5", "moe_b6", "wide_b0" };
++
++    fn open(dir: []const u8) !Fixtures {
++        var f: Fixtures = .{ .files = undefined, .arena = .init(testing.allocator) };
++        errdefer f.arena.deinit();
++        for (&f.files, stems) |*x, stem| {
++            const path = try std.fmt.allocPrint(f.arena.allocator(), "{s}/{s}_bf16.safetensors", .{ dir, stem });
++            x.* = try st.File.open(testing.allocator, testing.io, path);
++        }
++        return f;
++    }
++
++    fn close(f: *Fixtures) void {
++        for (&f.files) |*x| x.close(testing.io);
++        f.arena.deinit();
++    }
++
++    /// Tensor `name` from whichever file holds it.
++    fn get(f: *Fixtures, comptime T: type, name: []const u8) ![]T {
++        for (&f.files) |*x| if (x.get(name)) |t| {
++            const out = try f.arena.allocator().alloc(T, t.bytes.len / @sizeOf(T));
++            @memcpy(std.mem.sliceAsBytes(out), t.bytes);
++            return out;
++        };
++        std.debug.print("fixture {s} is missing\n", .{name});
++        return error.MissingFixture;
++    }
++
++    fn f32s(f: *Fixtures, name: []const u8) ![]f32 {
++        return f.get(f32, name);
++    }
++};
++
++fn bf16(v: f32) u16 {
++    const u: u32 = @bitCast(v);
++    return @truncate((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
++}
++
++fn float(b: u16) f32 {
++    return @bitCast(@as(u32, b) << 16);
++}
++
++/// Columns [col, col + n) of `rows` bf16 rows `ld` wide, as f32.
++fn cols(a: std.mem.Allocator, src: []const u16, ld: usize, col: usize, n: usize) ![]f32 {
++    const out = try a.alloc(f32, rows * n);
++    for (0..rows) |r| for (0..n) |c| {
++        out[r * n + c] = float(src[r * ld + col + c]);
++    };
++    return out;
++}
++
++/// Bounds of one comparison: the worst error in bf16 steps of the wanted value, and the share more than one step off.
++const Bound = struct { steps: f32, share: f32 };
++const tight: Bound = .{ .steps = 8, .share = 0.01 };
++
++/// got against want in bf16 steps of the value, or of the rms below it: cancellations near zero are not huge errors.
++fn expectClose(name: []const u8, want: []const f32, got: []const f32, b: Bound) !void {
++    try testing.expectEqual(want.len, got.len);
++    var sq: f64 = 0;
++    for (want) |w| sq += w * w;
++    const floor: f32 = @floatCast(@sqrt(sq / @as(f64, @floatFromInt(want.len))));
++    var worst: f32 = 0;
++    var at: usize = 0;
++    var over: usize = 0;
++    for (want, got, 0..) |w, g, i| {
++        const mag = @max(@abs(w), floor, std.math.floatMin(f32));
++        const step = std.math.ldexp(@as(f32, 1), std.math.ilogb(mag) - 7);
++        const d = if (std.math.isNan(g)) std.math.inf(f32) else @abs(g - w) / step;
++        if (d > 1) over += 1;
++        if (d > worst) {
++            worst = d;
++            at = i;
++        }
++    }
++    const share = @as(f32, @floatFromInt(over)) / @as(f32, @floatFromInt(want.len));
++    std.debug.print("{s}: {d} values, worst {d:.2} steps at {d} (want {e}, got {e}), {d:.4} over one step\n", .{
++        name, want.len, worst, at, want[at], got[at], share,
++    });
++    if (worst > b.steps or share > b.share) {
++        std.debug.print("  ^ out of bounds: {d} steps, {d} share\n", .{ b.steps, b.share });
++        failures += 1;
++    }
++}
++
++/// Comparisons out of bounds so far: every comparison prints before the test fails.
++var failures: usize = 0;
++
++fn expectBf16(a: std.mem.Allocator, name: []const u8, want: []const f32, got: []const u16, b: Bound) !void {
++    const g = try a.alloc(f32, want.len);
++    for (g, got[0..want.len]) |*x, y| x.* = float(y);
++    try expectClose(name, want, g, b);
++}
++
++/// Fixture streams [6, 3, 3072] into S as bf16 (exact: the reference rounds them).
++fn setStreams(f: *forward.Forward, want: []const f32) void {
++    for (f.host(u16, .s)[0..want.len], want) |*x, w| x.* = bf16(w);
++}
++
++fn setRows(f: *forward.Forward, b: forward.Buf, want: []const f32) void {
++    for (f.host(u16, b)[0..want.len], want) |*x, w| x.* = bf16(w);
++}
++
++const Rig = struct {
++    m: *Model,
++    s: State,
++    f: forward.Forward,
++    fx: Fixtures,
++    arena: std.heap.ArenaAllocator,
++
++    fn init(snap: []const u8, dir: []const u8) !*Rig {
++        const r = try testing.allocator.create(Rig);
++        errdefer testing.allocator.destroy(r);
++        var why: []const u8 = "";
++        r.m = Model.open(testing.allocator, testing.io, snap, &why) catch |e| {
++            std.debug.print("open: {s}\n", .{why});
++            return e;
++        };
++        r.s = try State.init(r.m.device, &r.m.config, 64);
++        r.f = try forward.Forward.init(r.m, &r.s);
++        r.fx = try Fixtures.open(dir);
++        r.arena = .init(testing.allocator);
++        return r;
++    }
++
++    fn deinit(r: *Rig) void {
++        r.arena.deinit();
++        r.fx.close();
++        r.f.deinit();
++        r.s.deinit();
++        r.m.close();
++        testing.allocator.destroy(r);
++    }
++
++    fn want(r: *Rig, name: []const u8) ![]f32 {
++        return r.fx.f32s(name);
++    }
++
++    fn bf(r: *Rig, name: []const u8, b: forward.Buf, bound: Bound) !void {
++        try expectBf16(r.arena.allocator(), name, try r.want(name), r.f.host(u16, b), bound);
++    }
++
++    fn col(r: *Rig, name: []const u8, b: forward.Buf, ld: usize, at: usize, bound: Bound) !void {
++        const w = try r.want(name);
++        try expectClose(name, w, try cols(r.arena.allocator(), r.f.host(u16, b), ld, at, w.len / rows), bound);
++    }
++
++    fn fp(r: *Rig, name: []const u8, b: forward.Buf, bound: Bound) !void {
++        const w = try r.want(name);
++        try expectClose(name, w, r.f.host(f32, b)[0..w.len], bound);
++    }
++};
++
++// Unset TF_M5_SNAPSHOT or TF_M5_FIXTURES skips; TF_M5_BLOCKS (every sublayer's streams) adds each block alone.
++test "mistral5 metal forward: blocks 0, 1, 5 and 6 and the last logits against the bf16 fixtures" {
++    const snap = testing.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    const dir = testing.environ.getPosix("TF_M5_FIXTURES") orelse return error.SkipZigTest;
++    const r = try Rig.init(snap, dir);
++    defer r.deinit();
++    const f = &r.f;
++    const a = r.arena.allocator();
++
++    // GDP block 0 (sublayer 0) from the fixture's streams.
++    r.s.reset();
++    setStreams(f, try r.want("L0.streams_in"));
++    try f.part(rows, 0, 1);
++    try r.bf("L0.x", .x, tight);
++    const ld = gdp.channels + gdp.out_width + gdp.heads + gdp.betas;
++    try r.col("L0.q", .proj, ld, 0, tight);
++    try r.col("L0.k", .proj, ld, gdp.q_width, tight);
++    try r.col("L0.v", .proj, ld, gdp.q_width + gdp.k_width, tight);
++    try r.col("L0.gate", .proj, ld, gdp.channels, tight);
++    try r.col("L0.decay", .proj, ld, gdp.channels + gdp.out_width, tight);
++    try r.col("L0.beta", .proj, ld, gdp.channels + gdp.out_width + gdp.heads, tight);
++    try r.bf("L0.conv_out", .conv, tight);
++    try r.fp("L0.g", .g, tight);
++    try r.fp("L0.b", .b, tight);
++    try r.bf("L0.o", .o, tight);
++    try r.bf("L0.y", .y, tight);
++    try r.bf("L0.u", .u, tight);
++    try expectClose("L0.state", try r.want("L0.state"), r.s.rec.slice(f32, gdp.state_bytes / 4), tight);
++    try expectBf16(a, "L0.conv_state", try r.want("L0.conv_state"), r.s.conv.slice(u16, gdp.conv_state_bytes / 2), tight);
++    try r.bf("L0.streams_out", .s, tight);
++
++    // Dense FFN block 1 from the fixture's streams after block 0's mixer.
++    setStreams(f, try r.want("L0.streams_out"));
++    try f.part(rows, 1, 2);
++    try r.bf("L1.read.normed", .xf, tight);
++    try r.bf("L1.h", .h, tight);
++    try r.bf("L1.a", .a, tight);
++    try r.bf("L1.out", .u, tight);
++    try r.bf("L1.streams_out", .s, tight);
++
++    // Sparse MQA block 5, with the shortcut read for the MoE after it.
++    r.s.reset();
++    setStreams(f, try r.want("L5.streams_in"));
++    try f.part(rows, 5, 6);
++    try r.bf("L5.x", .x, tight);
++    try r.bf("L6.shortcut_read.normed", .xs, tight);
++    const qld = mqa.heads * mqa.head_dim + 2 * mqa.head_dim;
++    try r.col("L5.q", .qkv, qld, 0, tight);
++    try r.col("L5.k", .qkv, qld, mqa.heads * mqa.head_dim, tight);
++    try r.col("L5.v", .qkv, qld, mqa.heads * mqa.head_dim + mqa.head_dim, tight);
++    try r.bf("L5.idx.q_in", .q_in, tight);
++    try r.bf("L5.idx.qi", .qi, tight);
++    try r.bf("L5.idx.ki", .ki, tight);
++    // The reference scales the head weights after their bf16 rounding; the kernel does the same inside its scores.
++    const w = try cols(a, f.host(u16, .kiw), mqa.idx_dim + mqa.idx_heads, mqa.idx_dim, mqa.idx_heads);
++    for (w) |*x| x.* *= 1.0 / @sqrt(@as(f32, mqa.idx_dim * mqa.idx_heads));
++    try expectClose("L5.idx.w", try r.want("L5.idx.w"), w, tight);
++    try r.bf("L5.o", .o, tight);
++    try r.bf("L5.u", .u, tight);
++    try r.bf("L5.streams_out", .s, tight);
++
++    // MoE block 6 from the fixture's xs and the streams after block 5's mixer.
++    setStreams(f, try r.want("L5.streams_out"));
++    setRows(f, .xs, try r.want("L6.shortcut_read.normed"));
++    try f.part(rows, 6, 7);
++    try r.bf("L6.read.normed", .xf, tight);
++    try r.fp("L6.router_logits", .router, tight);
++    try expectPicks(r);
++    try r.bf("L6.r", .r, tight);
++    try r.bf("L6.routed_sum", .routed, tight);
++    try r.bf("L6.routed_normed", .rn, tight);
++    try r.bf("L6.shared.h", .h, tight);
++    try r.bf("L6.shared.a", .a, tight);
++    try r.bf("L6.shared.out", .u_shared, tight);
++    try r.bf("L6.routed_out", .u, tight);
++    try r.bf("L6.streams_out", .s, tight);
++
++    // The head alone from the reference's final streams.
++    setStreams(f, try r.want("final.streams"));
++    const vocab = r.m.config.vocab;
++    const want = try r.want("final.logits_last");
++    var out = try f.head(rows);
++    try r.bf("final.readout.normed", .head_y, tight);
++    try expectClose("final.logits_last", want, out.logits[(rows - 1) * vocab ..][0..vocab], tight);
++    try testing.expectEqual(argmax(want), out.ids[rows - 1]);
++
++    if (testing.environ.getPosix("TF_M5_BLOCKS")) |path| try eachBlock(r, path);
++
++    // The whole prompt in one call: steps apart grow to a few percent over 72 sublayers, so check the ranking.
++    r.s.reset();
++    out = try f.step(&prompt);
++    try expectTop(want, out.logits[(rows - 1) * vocab ..][0..vocab]);
++    try testing.expectEqual(0, failures);
++}
++
++/// Every block in turn from the reference's streams before it (TF_M5_BLOCKS: per-sublayer streams of the prompt).
++fn eachBlock(r: *Rig, path: []const u8) !void {
++    var taps = try st.File.open(testing.allocator, testing.io, path);
++    defer taps.close(testing.io);
++    const a = r.arena.allocator();
++    const subs = r.m.w.sublayers;
++    var i: usize = 0;
++    var name: [64]u8 = undefined;
++    while (i < subs.len) {
++        const end = if (i + 1 < subs.len and (subs[i + 1].part == .moe or subs[i + 1].part == .dense)) i + 2 else i + 1;
++        const before = taps.get(try std.fmt.bufPrint(&name, "L{d}.streams_in", .{i})) orelse return error.MissingFixture;
++        const after = taps.get(try std.fmt.bufPrint(&name, "L{d}.streams_out", .{end - 1})) orelse return error.MissingFixture;
++        r.s.reset();
++        const in = try a.alloc(f32, before.bytes.len / 4);
++        @memcpy(std.mem.sliceAsBytes(in), before.bytes);
++        setStreams(&r.f, in);
++        try r.f.part(rows, i, end);
++        const want = try a.alloc(f32, after.bytes.len / 4);
++        @memcpy(std.mem.sliceAsBytes(want), after.bytes);
++        const label = try std.fmt.allocPrint(a, "block {d}..{d} {t}", .{ i, end, subs[i].part });
++        try expectBf16(a, label, want, r.f.host(u16, .s), tight);
++        i = end;
++    }
++}
++
++/// The same greedy pick, the same top 20 but at most two, and the reference's top 20 logits within 1.
++fn expectTop(want: []const f32, got: []const f32) !void {
++    const w = top20(want);
++    const g = top20(got);
++    var shared: usize = 0;
++    var worst: f32 = 0;
++    for (w) |i| {
++        shared += @intFromBool(std.mem.indexOfScalar(u32, &g, i) != null);
++        worst = @max(worst, @abs(want[i] - got[i]));
++    }
++    std.debug.print("whole prompt: argmax {d} (reference {d}), {d} of the top 20 shared, worst top-20 logit off by {d:.3}\n", .{
++        g[0], w[0], shared, worst,
++    });
++    if (g[0] != w[0] or shared < 18 or worst > 1) failures += 1;
++}
++
++fn top20(x: []const f32) [20]u32 {
++    var out: [20]u32 = undefined;
++    for (&out, 0..) |*o, k| {
++        var best: ?u32 = null;
++        for (x, 0..) |v, i| {
++            if (std.mem.indexOfScalar(u32, out[0..k], @intCast(i)) != null) continue;
++            if (best == null or v > x[best.?]) best = @intCast(i);
++        }
++        o.* = best.?;
++    }
++    return out;
++}
++
++/// The picked experts as sets a row, and each one's weight.
++fn expectPicks(r: *Rig) !void {
++    const ids = try r.fx.get(i64, "L6.topk_ids");
++    const w = try r.want("L6.topk_weights");
++    const got_ids = r.f.host(u32, .pick_ids);
++    const got_w = r.f.host(f32, .pick_w);
++    for (0..rows) |row| for (0..moe.topk) |k| {
++        const want_id = ids[row * moe.topk + k];
++        const slot = for (0..moe.topk) |j| {
++            if (got_ids[row * moe.topk + j] == want_id) break j;
++        } else {
++            std.debug.print("row {d}: expert {d} not picked\n", .{ row, want_id });
++            return error.FixtureMismatch;
++        };
++        try testing.expectApproxEqRel(w[row * moe.topk + k], got_w[row * moe.topk + slot], 1e-5);
++    };
++    std.debug.print("L6.topk: every row picks the reference's {d} experts\n", .{moe.topk});
++}
++
++fn argmax(x: []const f32) u32 {
++    var best: usize = 0;
++    for (x, 0..) |v, i| if (v > x[best]) {
++        best = i;
++    };
++    return @intCast(best);
++}
+diff --git a/zig/src/families/mistral5/metal_glue.zig b/zig/src/families/mistral5/metal_glue.zig
+index c525667b0..76d08147f 100644
+--- a/zig/src/families/mistral5/metal_glue.zig
++++ b/zig/src/families/mistral5/metal_glue.zig
+@@ -126,12 +126,17 @@ pub fn encodeRelu2(p: *const Pipelines, enc: mtl.ComputeEncoder, h: Ref, a: Ref,
+ 
+ /// x [rows, k], W [n, k] -> y [rows, n], all BF16, fp32 sums; rows 1..16, k a multiple of 8.
+ pub fn encodeMatvec(p: *const Pipelines, enc: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, rows: u32, n: u32, k: u32) void {
+-    std.debug.assert(k % 8 == 0);
++    encodeMatvecLd(p, enc, x, w, y, n, rows, n, k);
++}
++
++/// As encodeMatvec, into n columns of a wider y: row r starts at y + r * ldy elements (ldy >= n).
++pub fn encodeMatvecLd(p: *const Pipelines, enc: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, ldy: u32, rows: u32, n: u32, k: u32) void {
++    std.debug.assert(k % 8 == 0 and ldy >= n);
+     const t = tier(rows);
+     enc.setPipeline(p.get(@fromBackingInt(@intCast(@backingInt(Kernel.m5_matvec_1_o4) + t))));
+     enc.setBuffer(x.buf, x.off, 0);
+     enc.setBuffer(w.buf, w.off, 1);
+-    enc.setValue(MatvecArgs{ .rows = rows, .n = n, .k = k, .ldy = n }, 2);
++    enc.setValue(MatvecArgs{ .rows = rows, .n = n, .k = k, .ldy = ldy }, 2);
+     enc.setBuffer(y.buf, y.off, 3);
+     // eight simdgroups a group, each one column; one row takes four adjacent columns a simdgroup
+     const columns: u32 = if (rows == 1) 32 else 8;
+diff --git a/zig/src/families/mistral5/metal_model.zig b/zig/src/families/mistral5/metal_model.zig
+new file mode 100644
+index 000000000..7d9f79e2f
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_model.zig
+@@ -0,0 +1,150 @@
++//! Mistral 5 on Metal: the device, its pipelines, and the checkpoint's shards bound in place as no-copy buffers.
++const std = @import("std");
++const mtl = @import("metal");
++const config = @import("config.zig");
++const weights = @import("weights.zig");
++const gdp = @import("metal_gdp.zig");
++const mqa = @import("metal_mqa.zig");
++const moe = @import("metal_moe.zig");
++const glue = @import("metal_glue.zig");
++
++/// A buffer and a byte offset into it; every kernel group takes this shape.
++pub const Ref = glue.Ref;
++
++/// The same buffer and offset as kernel group `T`'s own reference type.
++pub fn as(comptime T: type, r: Ref) T {
++    return .{ .buf = r.buf, .off = r.off };
++}
++
++pub const Pipelines = struct {
++    gdp: gdp.Pipelines,
++    mqa: mqa.Pipelines,
++    moe: moe.Pipelines,
++    glue: glue.Pipelines,
++
++    fn load(device: mtl.Device) !Pipelines {
++        var g = try gdp.Pipelines.load(device);
++        errdefer g.deinit();
++        var a = try mqa.Pipelines.load(device);
++        errdefer a.deinit();
++        var e = try moe.Pipelines.load(device);
++        errdefer e.deinit();
++        return .{ .gdp = g, .mqa = a, .moe = e, .glue = try glue.Pipelines.load(device) };
++    }
++
++    fn deinit(p: *Pipelines) void {
++        p.gdp.deinit();
++        p.mqa.deinit();
++        p.moe.deinit();
++        p.glue.deinit();
++    }
++};
++
++pub const Model = struct {
++    gpa: std.mem.Allocator,
++    config: config.Config,
++    w: weights.Weights,
++    device: mtl.Device,
++    queue: mtl.Queue,
++    p: Pipelines,
++    /// One no-copy buffer a shard, over its whole mapping, in `w.ck.files` order.
++    shards: []mtl.Buffer,
++    /// A buffer of `moe.experts` ExpertPtrs a sublayer, at each MoE sublayer's index; null elsewhere.
++    tables: []?mtl.Buffer,
++
++    /// Opens the checkpoint in `dir`, maps it, and binds every shard for the GPU; `why` names a refusal.
++    pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, why: *[]const u8) !*Model {
++        const m = try gpa.create(Model);
++        errdefer gpa.destroy(m);
++        m.gpa = gpa;
++        m.config = try config.Config.read(gpa, io, dir, why);
++        if (!fits(&m.config)) {
++            why.* = "mistral5: params.json is not the NemoChonk-Nano geometry the Metal kernels are built for";
++            return error.UnsupportedMistral5Geometry;
++        }
++        m.w = try weights.open(gpa, io, dir, &m.config, gpa, why);
++        errdefer m.w.deinit();
++        m.device = try mtl.Device.init();
++        errdefer m.device.deinit();
++        m.queue = try m.device.queue();
++        errdefer m.queue.deinit();
++        m.p = try Pipelines.load(m.device);
++        errdefer m.p.deinit();
++        m.shards = try bindShards(gpa, m.device, &m.w);
++        errdefer freeAll(gpa, m.shards);
++        m.tables = try gpa.alloc(?mtl.Buffer, m.w.sublayers.len);
++        @memset(m.tables, null);
++        errdefer freeTables(gpa, m.tables);
++        for (m.w.sublayers, m.tables) |s, *t| if (s.part == .moe) {
++            t.* = try m.expertTable(s.part.moe.experts);
++        };
++        return m;
++    }
++
++    pub fn close(m: *Model) void {
++        freeTables(m.gpa, m.tables);
++        freeAll(m.gpa, m.shards);
++        m.p.deinit();
++        m.queue.deinit();
++        m.device.deinit();
++        m.w.deinit();
++        m.gpa.destroy(m);
++    }
++
++    /// The shard buffer and offset holding `t`; kernels take 2-byte aligned BF16 and expert tensors.
++    pub fn ref(m: *const Model, t: weights.Tensor) !Ref {
++        const at = @intFromPtr(t.bytes.ptr);
++        for (m.w.ck.files.items, m.shards) |f, b| {
++            const base = @intFromPtr(f.map.memory.ptr);
++            if (at < base or at + t.bytes.len > base + f.map.memory.len) continue;
++            if ((at - base) % 2 != 0) return error.MisalignedTensor;
++            return .{ .buf = b, .off = at - base };
++        }
++        return error.TensorOutsideShards;
++    }
++
++    /// One layer's expert pointer table: GPU addresses of each expert's codes and scales in the shards.
++    fn expertTable(m: *Model, experts: []const weights.Expert) !mtl.Buffer {
++        const b = try m.device.buffer(moe.experts * @sizeOf(moe.ExpertPtrs), mtl.ResourceOptions.shared);
++        errdefer b.deinit();
++        for (b.slice(moe.ExpertPtrs, moe.experts), experts) |*o, e| {
++            const r = [4]Ref{ try m.ref(e.up.codes), try m.ref(e.up.scales), try m.ref(e.down.codes), try m.ref(e.down.scales) };
++            o.* = moe.expertPtrs(as(moe.Ref, r[0]), as(moe.Ref, r[1]), as(moe.Ref, r[2]), as(moe.Ref, r[3]));
++        }
++        return b;
++    }
++};
++
++/// Whether every kernel group's hard-coded geometry is this checkpoint's.
++pub fn fits(c: *const config.Config) bool {
++    return gdp.fits(c.gdp) and moe.fits(c) and c.dim == glue.dim and c.residual.streams == glue.streams and
++        c.heads == mqa.heads and c.kv_heads == 1 and c.head_dim == mqa.head_dim and c.dsa.heads == mqa.idx_heads and
++        c.dsa.head_dim == mqa.idx_dim and c.dsa.topk == mqa.topk and c.clamp == 16 and c.moe.shared == 1;
++}
++
++/// Each mapped shard as a shared no-copy buffer, its length rounded up to whole pages.
++fn bindShards(gpa: std.mem.Allocator, device: mtl.Device, w: *const weights.Weights) ![]mtl.Buffer {
++    const out = try gpa.alloc(mtl.Buffer, w.ck.files.items.len);
++    var made: usize = 0;
++    errdefer {
++        for (out[0..made]) |b| b.deinit();
++        gpa.free(out);
++    }
++    const page = std.heap.pageSize();
++    for (w.ck.files.items, out) |f, *b| {
++        const len = std.mem.alignForward(usize, f.map.memory.len, page);
++        b.* = try device.bufferNoCopy(@constCast(f.map.memory.ptr), len, mtl.ResourceOptions.shared);
++        made += 1;
++    }
++    return out;
++}
++
++fn freeAll(gpa: std.mem.Allocator, bufs: []mtl.Buffer) void {
++    for (bufs) |b| b.deinit();
++    gpa.free(bufs);
++}
++
++fn freeTables(gpa: std.mem.Allocator, tables: []?mtl.Buffer) void {
++    for (tables) |t| if (t) |b| b.deinit();
++    gpa.free(tables);
++}
+diff --git a/zig/src/families/mistral5/metal_state.zig b/zig/src/families/mistral5/metal_state.zig
+new file mode 100644
+index 000000000..59e04eb56
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_state.zig
+@@ -0,0 +1,81 @@
++//! One stream's Mistral 5 state on Metal: GDP conv and recurrent states, MQA and indexer caches, and its position.
++const std = @import("std");
++const mtl = @import("metal");
++const config = @import("config.zig");
++const gdp = @import("metal_gdp.zig");
++const mqa = @import("metal_mqa.zig");
++const Ref = @import("metal_model.zig").Ref;
++
++pub const State = struct {
++    /// [GDP blocks][3, channels] bf16: each GDP block's last three conv inputs.
++    conv: mtl.Buffer,
++    /// [GDP blocks][24, 64, 128] f32: each GDP block's recurrent state.
++    rec: mtl.Buffer,
++    /// [MQA blocks][capacity, 256] bf16 keys and values, [MQA blocks][capacity, 128] bf16 indexer keys.
++    k: mtl.Buffer,
++    v: mtl.Buffer,
++    ki: mtl.Buffer,
++    capacity: u32,
++    /// Tokens the stream holds; the next call's first row sits here.
++    pos: u32 = 0,
++
++    /// Zeroed state for `c`'s blocks, with room for `capacity` positions in each cache.
++    pub fn init(device: mtl.Device, c: *const config.Config, capacity: u32) !State {
++        const g: usize = c.count(.gdp);
++        const a: usize = c.count(.attention);
++        const bytes = [5]usize{
++            g * gdp.conv_state_bytes,
++            g * gdp.state_bytes,
++            a * capacity * mqa.head_dim * 2,
++            a * capacity * mqa.head_dim * 2,
++            a * capacity * mqa.idx_dim * 2,
++        };
++        var bufs: [5]mtl.Buffer = undefined;
++        var made: usize = 0;
++        errdefer for (bufs[0..made]) |b| b.deinit();
++        for (&bufs, bytes) |*b, n| {
++            b.* = try device.buffer(@max(n, 16), mtl.ResourceOptions.shared);
++            made += 1;
++        }
++        var s: State = .{ .conv = bufs[0], .rec = bufs[1], .k = bufs[2], .v = bufs[3], .ki = bufs[4], .capacity = capacity };
++        s.reset();
++        return s;
++    }
++
++    pub fn deinit(s: *State) void {
++        for (s.all()) |b| b.deinit();
++        s.* = undefined;
++    }
++
++    /// Back to an empty stream; the GPU must not be using the state.
++    pub fn reset(s: *State) void {
++        for (s.all()) |b| @memset(b.contents()[0..b.length()], 0);
++        s.pos = 0;
++    }
++
++    fn all(s: *const State) [5]mtl.Buffer {
++        return .{ s.conv, s.rec, s.k, s.v, s.ki };
++    }
++
++    /// GDP block `i`'s conv state (i counts GDP blocks only).
++    pub fn convAt(s: *const State, i: usize) Ref {
++        return .{ .buf = s.conv, .off = i * gdp.conv_state_bytes };
++    }
++
++    pub fn recAt(s: *const State, i: usize) Ref {
++        return .{ .buf = s.rec, .off = i * gdp.state_bytes };
++    }
++
++    /// MQA block `i`'s key cache (i counts MQA blocks only).
++    pub fn keysAt(s: *const State, i: usize) Ref {
++        return .{ .buf = s.k, .off = i * @as(usize, s.capacity) * mqa.head_dim * 2 };
++    }
++
++    pub fn valuesAt(s: *const State, i: usize) Ref {
++        return .{ .buf = s.v, .off = i * @as(usize, s.capacity) * mqa.head_dim * 2 };
++    }
++
++    pub fn indexKeysAt(s: *const State, i: usize) Ref {
++        return .{ .buf = s.ki, .off = i * @as(usize, s.capacity) * mqa.idx_dim * 2 };
++    }
++};
+diff --git a/zig/src/families/mistral5/metal_tests.zig b/zig/src/families/mistral5/metal_tests.zig
+index 703c02e67..346efd9dd 100644
+--- a/zig/src/families/mistral5/metal_tests.zig
++++ b/zig/src/families/mistral5/metal_tests.zig
+@@ -4,4 +4,5 @@ test {
+     _ = @import("metal_mqa_test.zig");
+     _ = @import("metal_moe_test.zig");
+     _ = @import("metal_glue_test.zig");
++    _ = @import("metal_forward_test.zig");
+ }
+diff --git a/zig/src/families/mistral5/mistral5.zig b/zig/src/families/mistral5/mistral5.zig
+index 4696fac72..75c7c085f 100644
+--- a/zig/src/families/mistral5/mistral5.zig
++++ b/zig/src/families/mistral5/mistral5.zig
+@@ -1,4 +1,4 @@
+-//! Native Mistral 5 (NemoChonk-Nano): params.json admission and the consolidated weight map; no forward yet.
++//! Native Mistral 5 (NemoChonk-Nano): params.json admission and the weight map; the Metal forward is metal_forward.zig.
+ pub const config = @import("config.zig");
+ pub const weights = @import("weights.zig");
+ pub const info = @import("info.zig");

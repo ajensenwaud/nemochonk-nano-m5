@@ -1,0 +1,151 @@
+From 533a546e61b0647fb896a6a4455e261b18ccdeb9 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 16:52:35 +1100
+Subject: [PATCH 06/47] mistral5: room for its Metal kernels and their device
+ tests
+
+- Four kernel sources, registered: GDP, sparse MQA, latent MoE, glue
+- test-mistral5-metal runs their tests on this Mac's GPU
+---
+ zig/build/metal_server.zig                    | 3 +++
+ zig/kernels/metal/mistral5/gdp.metal          | 3 +++
+ zig/kernels/metal/mistral5/glue.metal         | 3 +++
+ zig/kernels/metal/mistral5/moe.metal          | 3 +++
+ zig/kernels/metal/mistral5/mqa.metal          | 3 +++
+ zig/kernels/metal/sources.zig                 | 6 ++++++
+ zig/src/families/mistral5/metal_gdp_test.zig  | 4 ++++
+ zig/src/families/mistral5/metal_glue_test.zig | 4 ++++
+ zig/src/families/mistral5/metal_moe_test.zig  | 4 ++++
+ zig/src/families/mistral5/metal_mqa_test.zig  | 4 ++++
+ zig/src/families/mistral5/metal_tests.zig     | 7 +++++++
+ 11 files changed, 44 insertions(+)
+ create mode 100644 zig/kernels/metal/mistral5/gdp.metal
+ create mode 100644 zig/kernels/metal/mistral5/glue.metal
+ create mode 100644 zig/kernels/metal/mistral5/moe.metal
+ create mode 100644 zig/kernels/metal/mistral5/mqa.metal
+ create mode 100644 zig/src/families/mistral5/metal_gdp_test.zig
+ create mode 100644 zig/src/families/mistral5/metal_glue_test.zig
+ create mode 100644 zig/src/families/mistral5/metal_moe_test.zig
+ create mode 100644 zig/src/families/mistral5/metal_mqa_test.zig
+ create mode 100644 zig/src/families/mistral5/metal_tests.zig
+
+diff --git a/zig/build/metal_server.zig b/zig/build/metal_server.zig
+index 1999c0bfe..859e2d4bf 100644
+--- a/zig/build/metal_server.zig
++++ b/zig/build/metal_server.zig
+@@ -105,6 +105,9 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
+     const m5_host = b.createModule(.{ .root_source_file = b.path("zig/src/native/mistral5.zig"), .target = target, .optimize = .Debug, .link_libc = true, .imports = &.{ .{ .name = "engine_api", .module = api }, .{ .name = "tensorfold", .module = engine } } });
+     const mistral5 = b.step("test-mistral5", "Mistral 5's params.json, weight map, info and serve refusal, without a device");
+     for ([_]*std.Build.Module{ m5_family, m5_host }) |module| mistral5.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
++    // its Metal kernels against host references on this Mac's GPU (the engine's own test target reaches every family)
++    const m5_metal = b.createModule(.{ .root_source_file = b.path("zig/src/families/mistral5/metal_tests.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "metal", .module = engine.import_table.get("metal").? }, .{ .name = "kernel_sources", .module = engine.import_table.get("kernel_sources").? } } });
++    b.step("test-mistral5-metal", "Mistral 5's Metal kernels against host references on this Mac's GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m5_metal })).step);
+     const embed_host = b.step("test-qwen3-metal-host", "Qwen3 Metal embedding geometry, batch bounds and native refusals without GPU work");
+     const embed_air = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metal", b.fmt("-std={s}", .{mlxMetalStd(b)}), "-fno-fast-math", "-c" });
+     embed_air.addFileArg(b.path("zig/kernels/metal/qwen3/heads.metal"));
+diff --git a/zig/kernels/metal/mistral5/gdp.metal b/zig/kernels/metal/mistral5/gdp.metal
+new file mode 100644
+index 000000000..702e4f627
+--- /dev/null
++++ b/zig/kernels/metal/mistral5/gdp.metal
+@@ -0,0 +1,3 @@
++// Mistral 5 (NemoChonk-Nano): gdp kernels.
++#include <metal_stdlib>
++using namespace metal;
+diff --git a/zig/kernels/metal/mistral5/glue.metal b/zig/kernels/metal/mistral5/glue.metal
+new file mode 100644
+index 000000000..d76a09f0c
+--- /dev/null
++++ b/zig/kernels/metal/mistral5/glue.metal
+@@ -0,0 +1,3 @@
++// Mistral 5 (NemoChonk-Nano): glue kernels.
++#include <metal_stdlib>
++using namespace metal;
+diff --git a/zig/kernels/metal/mistral5/moe.metal b/zig/kernels/metal/mistral5/moe.metal
+new file mode 100644
+index 000000000..73b82c10c
+--- /dev/null
++++ b/zig/kernels/metal/mistral5/moe.metal
+@@ -0,0 +1,3 @@
++// Mistral 5 (NemoChonk-Nano): moe kernels.
++#include <metal_stdlib>
++using namespace metal;
+diff --git a/zig/kernels/metal/mistral5/mqa.metal b/zig/kernels/metal/mistral5/mqa.metal
+new file mode 100644
+index 000000000..ee1464a6f
+--- /dev/null
++++ b/zig/kernels/metal/mistral5/mqa.metal
+@@ -0,0 +1,3 @@
++// Mistral 5 (NemoChonk-Nano): mqa kernels.
++#include <metal_stdlib>
++using namespace metal;
+diff --git a/zig/kernels/metal/sources.zig b/zig/kernels/metal/sources.zig
+index 91bcc0275..9c3e24d4f 100644
+--- a/zig/kernels/metal/sources.zig
++++ b/zig/kernels/metal/sources.zig
+@@ -65,6 +65,12 @@ pub const lfm2 = @embedFile("lfm2/lfm2.metal") ++ @embedFile("lfm2/lfm2_segments
+ pub const lfm2_attn_nax = @embedFile("lfm2/lfm2_attn_nax.metal");
+ pub const nemotron_prompt_masked = @import("nemotron/prompt_masked.zig");
+ 
++/// Mistral 5 (NemoChonk-Nano): the GDP mixer, sparse MQA with its indexer, the latent MoE and the glue between them.
++pub const mistral5_gdp = @embedFile("mistral5/gdp.metal");
++pub const mistral5_mqa = @embedFile("mistral5/mqa.metal");
++pub const mistral5_moe = @embedFile("mistral5/moe.metal");
++pub const mistral5_glue = @embedFile("mistral5/glue.metal");
++
+ pub const lfm3 = @embedFile("lfm3/ops.metal");
+ pub const lfm3_attention = @embedFile("lfm3/attention.metal");
+ pub const lfm3_image_rows = @embedFile("lfm3/image_rows.metal");
+diff --git a/zig/src/families/mistral5/metal_gdp_test.zig b/zig/src/families/mistral5/metal_gdp_test.zig
+new file mode 100644
+index 000000000..15e6fe7ca
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_gdp_test.zig
+@@ -0,0 +1,4 @@
++//! Mistral 5 gdp kernels on the GPU against a host reference.
++const std = @import("std");
++
++test "mistral5 metal gdp: placeholder" {}
+diff --git a/zig/src/families/mistral5/metal_glue_test.zig b/zig/src/families/mistral5/metal_glue_test.zig
+new file mode 100644
+index 000000000..c03654be5
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_glue_test.zig
+@@ -0,0 +1,4 @@
++//! Mistral 5 glue kernels on the GPU against a host reference.
++const std = @import("std");
++
++test "mistral5 metal glue: placeholder" {}
+diff --git a/zig/src/families/mistral5/metal_moe_test.zig b/zig/src/families/mistral5/metal_moe_test.zig
+new file mode 100644
+index 000000000..fb7490750
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_moe_test.zig
+@@ -0,0 +1,4 @@
++//! Mistral 5 moe kernels on the GPU against a host reference.
++const std = @import("std");
++
++test "mistral5 metal moe: placeholder" {}
+diff --git a/zig/src/families/mistral5/metal_mqa_test.zig b/zig/src/families/mistral5/metal_mqa_test.zig
+new file mode 100644
+index 000000000..5df93afe0
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_mqa_test.zig
+@@ -0,0 +1,4 @@
++//! Mistral 5 mqa kernels on the GPU against a host reference.
++const std = @import("std");
++
++test "mistral5 metal mqa: placeholder" {}
+diff --git a/zig/src/families/mistral5/metal_tests.zig b/zig/src/families/mistral5/metal_tests.zig
+new file mode 100644
+index 000000000..703c02e67
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_tests.zig
+@@ -0,0 +1,7 @@
++//! Mistral 5's Metal kernel tests, one file a kernel group, run by `zig build test-mistral5-metal`.
++test {
++    _ = @import("metal_gdp_test.zig");
++    _ = @import("metal_mqa_test.zig");
++    _ = @import("metal_moe_test.zig");
++    _ = @import("metal_glue_test.zig");
++}

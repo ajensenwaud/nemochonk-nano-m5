@@ -1,0 +1,316 @@
+From e89602e9e0d938dc022fac691b32b39ff88489cc Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:40:03 +1100
+Subject: [PATCH 19/47] mistral5: one forward over source or pack weights,
+ chosen at load
+
+- a dir with .tffp6 shards loads as a pack; without, the source path is unchanged
+- TFP6 linears, head and routed experts where the pack has them
+---
+ zig/src/families/mistral5/metal_forward.zig | 107 ++++++++++++++------
+ zig/src/families/mistral5/metal_model.zig   |  37 ++++++-
+ 2 files changed, 108 insertions(+), 36 deletions(-)
+
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+index ed2c298c2..069fad2fd 100644
+--- a/zig/src/families/mistral5/metal_forward.zig
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -8,6 +8,7 @@ const gdp = @import("metal_gdp.zig");
+ const mqa = @import("metal_mqa.zig");
+ const moe = @import("metal_moe.zig");
+ const glue = @import("metal_glue.zig");
++const tk = @import("metal_tfq_kernels.zig");
+ const State = @import("metal_state.zig").State;
+ 
+ const Ref = model.Ref;
+@@ -77,10 +78,13 @@ pub const Buf = enum {
+     a,
+     /// fp32 logits [rows, vocab].
+     logits,
++    /// TFQ pack: a TFP6 projection's rotated input [rows, widest input] f32; each pick's latent [rows, 10, 768].
++    xrot,
++    rr,
+ };
+ const buf_count = @typeInfo(Buf).@"enum".field_names.len;
+ 
+-fn bytes(b: Buf, c: *const config.Config, capacity: usize) usize {
++fn bytes(b: Buf, c: *const config.Config, capacity: usize, xrot_k: usize) usize {
+     const hidden = @max(c.hidden_dim, c.moe.hidden);
+     const e = moe.scratchBytes(R);
+     return R * switch (b) {
+@@ -106,6 +110,8 @@ fn bytes(b: Buf, c: *const config.Config, capacity: usize) usize {
+         .ey => e.y / R,
+         .h, .a => hidden * 2,
+         .logits => @as(usize, c.vocab) * 4,
++        .xrot => xrot_k * 4,
++        .rr => moe.topk * moe.latent * 2,
+     };
+ }
+ 
+@@ -116,13 +122,17 @@ pub const Forward = struct {
+     m: *const model.Model,
+     st: *State,
+     bufs: [buf_count]mtl.Buffer,
++    /// The widest TFP6 input `xrot` holds; 0 without a pack.
++    xrot_k: u32,
+ 
+     pub fn init(m: *const model.Model, st: *State) !Forward {
+-        var f: Forward = .{ .m = m, .st = st, .bufs = undefined };
++        const xrot_k: u32 = if (m.pack) |p| p.max_k else 0;
++        var f: Forward = .{ .m = m, .st = st, .bufs = undefined, .xrot_k = xrot_k };
+         var made: usize = 0;
+         errdefer for (f.bufs[0..made]) |x| x.deinit();
+         for (&f.bufs, 0..) |*x, i| {
+-            x.* = try m.device.buffer(bytes(@fromBackingInt(@intCast(i)), &m.config, st.capacity), mtl.ResourceOptions.shared);
++            const n = bytes(@fromBackingInt(@intCast(i)), &m.config, st.capacity, xrot_k);
++            x.* = try m.device.buffer(@max(n, 16), mtl.ResourceOptions.shared);
+             made += 1;
+         }
+         return f;
+@@ -184,6 +194,11 @@ pub const Forward = struct {
+     fn encodeHead(f: *Forward, enc: mtl.ComputeEncoder, rows: u32) !void {
+         const m = f.m;
+         glue.encodeRead(&m.p.glue, enc, f.ref(.s), try m.ref(m.w.readout), try m.ref(m.w.norm), f.ref(.head_y), rows);
++        if (m.w.output.tfp6) |i| {
++            try f.packed6(enc, i, .head_y, D, f.ref(.logits), m.config.vocab, .f32, rows);
++            enc.barrier();
++            return glue.encodeArgmax(&m.p.glue, enc, f.ref(.logits), f.ref(.out_ids), rows, m.config.vocab);
++        }
+         const w = try m.ref(m.w.output.weight);
+         glue.encodeHead(&m.p.glue, enc, f.ref(.head_y), w, f.ref(.logits), f.ref(.out_ids), rows, m.config.vocab, D);
+     }
+@@ -246,12 +261,12 @@ pub const Forward = struct {
+             .moe => |*e| {
+                 try f.read(enc, s.link.read, s.norm, .xf, rows);
+                 try f.routed(enc, e, @intCast(i), rows);
+-                try f.ffn(enc, e.shared_up.weight, e.shared_down.weight, f.m.config.moe.hidden, .u_shared, rows);
++                try f.ffn(enc, e.shared_up, e.shared_down, f.m.config.moe.hidden, .u_shared, rows);
+                 try f.write(enc, s.link, true, rows);
+             },
+             .dense => |*d| {
+                 try f.read(enc, s.link.read, s.norm, .xf, rows);
+-                try f.ffn(enc, d.up.weight, d.down.weight, f.m.config.hidden_dim, .u, rows);
++                try f.ffn(enc, d.up, d.down, f.m.config.hidden_dim, .u, rows);
+                 try f.write(enc, s.link, false, rows);
+             },
+         };
+@@ -270,13 +285,22 @@ pub const Forward = struct {
+         glue.encodeWrite(&m.p.glue, enc, f.ref(.s), f.ref(.u), extra, try m.ref(link.write), try m.ref(link.retention), rows);
+     }
+ 
+-    /// y[:, col..col + n] of a row `ld` wide = x [rows, k] W^T.
+-    fn linear(f: *Forward, enc: mtl.ComputeEncoder, x: Buf, w: weights.Tensor, y: Buf, col: usize, ld: u32, rows: u32, k: u32) !void {
+-        const n: u32 = @intCast(w.shape[0]);
+-        std.debug.assert(w.shape[1] == k and col + n <= ld);
++    /// y[:, col..col + n] of a row `ld` wide = x [rows, k] W^T, W BF16 or the pack's TFP6.
++    fn linear(f: *Forward, enc: mtl.ComputeEncoder, x: Buf, w: weights.Linear, y: Buf, col: usize, ld: u32, rows: u32, k: u32) !void {
++        const n: u32 = @intCast(w.weight.shape[0]);
++        std.debug.assert(w.weight.shape[1] == k and col + n <= ld);
+         var out = f.ref(y);
+         out.off += col * 2;
+-        glue.encodeMatvecLd(&f.m.p.glue, enc, f.ref(x), try f.m.ref(w), out, ld, rows, n, k);
++        if (w.tfp6) |i| return f.packed6(enc, i, x, k, out, ld, .bf16, rows);
++        glue.encodeMatvecLd(&f.m.p.glue, enc, f.ref(x), try f.m.ref(w.weight), out, ld, rows, n, k);
++    }
++
++    /// out [rows, n] (row stride ldy) = x [rows, ldx] W^T for the pack's TFP6 projection `i`.
++    fn packed6(f: *Forward, enc: mtl.ComputeEncoder, i: u32, x: Buf, ldx: u32, out: Ref, ldy: u32, t: tk.Out, rows: u32) !void {
++        const d = f.m.dense(i);
++        if (d.meta.c > f.xrot_k) return error.Mistral5Tfp6TooWide;
++        const b: tk.Linear = .{ .x = as(tk.Ref, f.ref(x)), .ldx = ldx, .xrot = as(tk.Ref, f.ref(.xrot)), .y = as(tk.Ref, out), .ldy = ldy, .out = t };
++        tk.encodeLinear(&f.m.tfq.?, enc, d.shard, d.meta, b, rows);
+     }
+ 
+     /// Section 4: G1, G2 into one projection row, G3-G8 by the GDP kernels, G9 into u.
+@@ -286,7 +310,7 @@ pub const Forward = struct {
+         const parts = [_]struct { weights.Linear, usize }{
+             .{ g.q, 0 }, .{ g.k, gdp_k }, .{ g.v, gdp_v }, .{ g.gate, gdp_gate }, .{ g.decay, gdp_decay }, .{ g.beta, gdp_beta },
+         };
+-        for (parts) |pt| try f.linear(enc, .x, pt[0].weight, .proj, pt[1], gdp_ld, rows, D);
++        for (parts) |pt| try f.linear(enc, .x, pt[0], .proj, pt[1], gdp_ld, rows, D);
+         const proj = f.ref(.proj);
+         const at = struct {
+             fn col(r: Ref, c: usize) gdp.At {
+@@ -306,7 +330,7 @@ pub const Forward = struct {
+         gdp.encodeRecur(p, enc, as(gdp.At, f.ref(.conv)), gb[0], gb[1], as(gdp.At, f.st.recAt(gi)), as(gdp.At, f.ref(.o)), rows);
+         const o_norm = as(gdp.At, try m.ref(g.out_norm));
+         gdp.encodeGatedNorm(p, enc, as(gdp.At, f.ref(.o)), at(proj, gdp_gate), gdp_ld, o_norm, as(gdp.At, f.ref(.y)), rows);
+-        try f.linear(enc, .y, g.out.weight, .u, 0, D, rows, gdp.out_width);
++        try f.linear(enc, .y, g.out, .u, 0, D, rows, gdp.out_width);
+     }
+ 
+     /// Section 5: A1 and the indexer's projections by matvec; norms, cache, scores, top-k and A4 by the MQA kernels.
+@@ -315,14 +339,14 @@ pub const Forward = struct {
+         const p = &m.p.mqa;
+         const ix = &a.indexer;
+         const R5 = mqa.Ref;
+-        try f.linear(enc, .x, a.q.weight, .qkv, 0, mqa_ld, rows, D);
+-        try f.linear(enc, .x, a.k.weight, .qkv, mqa_q, mqa_ld, rows, D);
+-        try f.linear(enc, .x, a.v.weight, .qkv, mqa_q + mqa.head_dim, mqa_ld, rows, D);
++        try f.linear(enc, .x, a.q, .qkv, 0, mqa_ld, rows, D);
++        try f.linear(enc, .x, a.k, .qkv, mqa_q, mqa_ld, rows, D);
++        try f.linear(enc, .x, a.v, .qkv, mqa_q + mqa.head_dim, mqa_ld, rows, D);
+         const qn = .{ as(R5, try m.ref(ix.q_norm)), as(R5, try m.ref(ix.q_norm_bias)) };
+         mqa.encodeLayerNorm(p, enc, as(R5, f.ref(.x)), D, qn[0], qn[1], as(R5, f.ref(.q_in)), rows, D);
+-        try f.linear(enc, .q_in, ix.q.weight, .qi, 0, mqa.idx_heads * mqa.idx_dim, rows, D);
+-        try f.linear(enc, .x, ix.k.weight, .kiw, 0, kiw_ld, rows, D);
+-        try f.linear(enc, .x, ix.weights.weight, .kiw, mqa.idx_dim, kiw_ld, rows, D);
++        try f.linear(enc, .q_in, ix.q, .qi, 0, mqa.idx_heads * mqa.idx_dim, rows, D);
++        try f.linear(enc, .x, ix.k, .kiw, 0, kiw_ld, rows, D);
++        try f.linear(enc, .x, ix.weights, .kiw, mqa.idx_dim, kiw_ld, rows, D);
+         const kn = .{ as(R5, try m.ref(ix.k_norm)), as(R5, try m.ref(ix.k_norm_bias)) };
+         mqa.encodeLayerNorm(p, enc, as(R5, f.ref(.kiw)), kiw_ld, kn[0], kn[1], as(R5, f.ref(.ki)), rows, mqa.idx_dim);
+         const qkv = f.ref(.qkv);
+@@ -338,7 +362,7 @@ pub const Forward = struct {
+         mqa.encodeTopK(p, enc, as(R5, f.ref(.scores)), as(R5, f.ref(.idx)), as(R5, f.ref(.count)), pos, rows);
+         const sel = .{ as(R5, f.ref(.idx)), as(R5, f.ref(.count)) };
+         mqa.encodeAttend(p, enc, as(R5, qkv), mqa_ld, kc, vc, sel[0], sel[1], as(R5, f.ref(.o)), rows);
+-        try f.linear(enc, .o, a.out.weight, .u, 0, D, rows, mqa_q);
++        try f.linear(enc, .o, a.out, .u, 0, D, rows, mqa_q);
+     }
+ 
+     /// Section 8, E1-E8, from xs into u; the shared expert (E9) is the caller's.
+@@ -350,23 +374,42 @@ pub const Forward = struct {
+         moe.encodeRouter(p, enc, as(M, f.ref(.xs)), as(M, try m.ref(e.router.weight)), logits, rows);
+         const picks = .{ as(M, f.ref(.pick_ids)), as(M, f.ref(.pick_w)) };
+         moe.encodeSelect(p, enc, logits, as(M, try m.ref(e.bias)), picks[0], picks[1], rows, m.config.moe.routed_scale);
+-        try f.linear(enc, .xs, e.down.weight, .r, 0, moe.latent, rows, D);
+-        const table: M = .{ .buf = m.tables[at] orelse return error.Mistral5NoExpertTable };
+-        moe.encodeExperts(p, enc, .{
+-            .r = as(M, f.ref(.r)),
+-            .ids = picks[0],
+-            .weights = picks[1],
+-            .table = table,
+-            .act = as(M, f.ref(.act)),
+-            .y = as(M, f.ref(.ey)),
+-            .out = as(M, f.ref(.routed)),
+-        }, rows, m.config.clamp);
++        try f.linear(enc, .xs, e.down, .r, 0, moe.latent, rows, D);
++        if (e.tfp6) |i| {
++            f.packedExperts(enc, m.packedExperts(i), picks[0], rows);
++            moe.encodeCombine(p, enc, as(M, f.ref(.ey)), picks[1], as(M, f.ref(.routed)), rows);
++        } else {
++            const table: M = .{ .buf = m.tables[at] orelse return error.Mistral5NoExpertTable };
++            moe.encodeExperts(p, enc, .{
++                .r = as(M, f.ref(.r)),
++                .ids = picks[0],
++                .weights = picks[1],
++                .table = table,
++                .act = as(M, f.ref(.act)),
++                .y = as(M, f.ref(.ey)),
++                .out = as(M, f.ref(.routed)),
++            }, rows, m.config.clamp);
++        }
+         glue.encodeRmsNorm(&m.p.glue, enc, f.ref(.routed), try m.ref(e.latent_norm), f.ref(.rn), rows, moe.latent, m.config.norm_eps);
+-        try f.linear(enc, .rn, e.up.weight, .u, 0, D, rows, moe.latent);
++        try f.linear(enc, .rn, e.up, .u, 0, D, rows, moe.latent);
++    }
++
++    /// E5 from the pack's TFP6 experts: act = relu(c tanh(r W1_e^T / c))^2 (bf16), ey = act W2_e^T (f32), a row a pick.
++    fn packedExperts(f: *Forward, enc: mtl.ComputeEncoder, x: tk.Experts, ids: moe.Ref, rows: u32) void {
++        const m = f.m;
++        const tp = &m.tfq.?;
++        const T = tk.Ref;
++        const k = moe.topk;
++        tk.encodeSpread(tp, enc, as(T, f.ref(.r)), as(T, f.ref(.rr)), rows, k, moe.latent);
++        const up: tk.Picks = .{ .x = as(T, f.ref(.rr)), .ids = .{ .buf = ids.buf, .off = ids.off }, .out = as(T, f.ref(.act)), .rows = rows, .topk = k };
++        tk.encodeExperts(tp, enc, x, true, up, moe.hidden, moe.latent);
++        glue.encodeRelu2(&m.p.glue, enc, f.ref(.act), f.ref(.act), rows * k, moe.hidden);
++        const down: tk.Picks = .{ .x = up.out, .ids = up.ids, .out = as(T, f.ref(.ey)), .rows = rows, .topk = k };
++        tk.encodeExperts(tp, enc, x, false, down, moe.latent, moe.hidden);
+     }
+ 
+     /// Section 7 on xf: h = xf W1^T, a = relu(16 tanh(h / 16))^2, out = a W2^T.
+-    fn ffn(f: *Forward, enc: mtl.ComputeEncoder, up: weights.Tensor, down: weights.Tensor, hidden: u32, out: Buf, rows: u32) !void {
++    fn ffn(f: *Forward, enc: mtl.ComputeEncoder, up: weights.Linear, down: weights.Linear, hidden: u32, out: Buf, rows: u32) !void {
+         try f.linear(enc, .xf, up, .h, 0, hidden, rows, D);
+         glue.encodeRelu2(&f.m.p.glue, enc, f.ref(.h), f.ref(.a), rows, hidden);
+         try f.linear(enc, .a, down, out, 0, D, rows, hidden);
+diff --git a/zig/src/families/mistral5/metal_model.zig b/zig/src/families/mistral5/metal_model.zig
+index 7d9f79e2f..46673d8f3 100644
+--- a/zig/src/families/mistral5/metal_model.zig
++++ b/zig/src/families/mistral5/metal_model.zig
+@@ -7,6 +7,8 @@ const gdp = @import("metal_gdp.zig");
+ const mqa = @import("metal_mqa.zig");
+ const moe = @import("metal_moe.zig");
+ const glue = @import("metal_glue.zig");
++const tfq = @import("metal_tfq.zig");
++const tk = @import("metal_tfq_kernels.zig");
+ 
+ /// A buffer and a byte offset into it; every kernel group takes this shape.
+ pub const Ref = glue.Ref;
+@@ -49,10 +51,13 @@ pub const Model = struct {
+     p: Pipelines,
+     /// One no-copy buffer a shard, over its whole mapping, in `w.ck.files` order.
+     shards: []mtl.Buffer,
+-    /// A buffer of `moe.experts` ExpertPtrs a sublayer, at each MoE sublayer's index; null elsewhere.
++    /// A buffer of `moe.experts` ExpertPtrs a sublayer, at each MXFP4 MoE sublayer's index; null elsewhere.
+     tables: []?mtl.Buffer,
++    /// A TFQ pack's TFP6 shards and the kernels that read them; null for the source checkpoint.
++    pack: ?*tfq.Pack,
++    tfq: ?tk.Pipelines,
+ 
+-    /// Opens the checkpoint in `dir`, maps it, and binds every shard for the GPU; `why` names a refusal.
++    /// Opens the checkpoint or TFQ pack in `dir`, maps it, and binds every shard for the GPU; `why` names a refusal.
+     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, why: *[]const u8) !*Model {
+         const m = try gpa.create(Model);
+         errdefer gpa.destroy(m);
+@@ -62,7 +67,9 @@ pub const Model = struct {
+             why.* = "mistral5: params.json is not the NemoChonk-Nano geometry the Metal kernels are built for";
+             return error.UnsupportedMistral5Geometry;
+         }
+-        m.w = try weights.open(gpa, io, dir, &m.config, gpa, why);
++        m.pack = try tfq.Pack.open(gpa, io, dir, &m.config, gpa, why);
++        errdefer if (m.pack) |p| p.close();
++        m.w = try weights.openWith(gpa, io, dir, &m.config, if (m.pack) |p| &p.names else null, gpa, why);
+         errdefer m.w.deinit();
+         m.device = try mtl.Device.init();
+         errdefer m.device.deinit();
+@@ -72,10 +79,16 @@ pub const Model = struct {
+         errdefer m.p.deinit();
+         m.shards = try bindShards(gpa, m.device, &m.w);
+         errdefer freeAll(gpa, m.shards);
++        m.tfq = null;
++        if (m.pack) |p| {
++            try p.bind(m.device);
++            m.tfq = try tk.Pipelines.load(m.device);
++        }
++        errdefer if (m.tfq) |*t| t.deinit();
+         m.tables = try gpa.alloc(?mtl.Buffer, m.w.sublayers.len);
+         @memset(m.tables, null);
+         errdefer freeTables(gpa, m.tables);
+-        for (m.w.sublayers, m.tables) |s, *t| if (s.part == .moe) {
++        for (m.w.sublayers, m.tables) |s, *t| if (s.part == .moe and s.part.moe.tfp6 == null) {
+             t.* = try m.expertTable(s.part.moe.experts);
+         };
+         return m;
+@@ -83,6 +96,8 @@ pub const Model = struct {
+ 
+     pub fn close(m: *Model) void {
+         freeTables(m.gpa, m.tables);
++        if (m.tfq) |*t| t.deinit();
++        if (m.pack) |p| p.close();
+         freeAll(m.gpa, m.shards);
+         m.p.deinit();
+         m.queue.deinit();
+@@ -91,6 +106,20 @@ pub const Model = struct {
+         m.gpa.destroy(m);
+     }
+ 
++    /// The pack's TFP6 projection `i` (a Linear's `tfp6`).
++    pub fn dense(m: *const Model, i: u32) struct { shard: *const tfq.Shard, meta: tfq.Meta } {
++        const p = m.pack.?;
++        const d = p.dense.items[i];
++        return .{ .shard = p.shardOf(d.shard), .meta = d.meta };
++    }
++
++    /// The pack's routed-expert shard `i` (a Moe's `tfp6`).
++    pub fn packedExperts(m: *const Model, i: u32) tk.Experts {
++        const p = m.pack.?;
++        const e = p.experts.items[i];
++        return .{ .shard = p.shardOf(e.shard), .descs = e.buf.?, .experts = moe.experts };
++    }
++
+     /// The shard buffer and offset holding `t`; kernels take 2-byte aligned BF16 and expert tensors.
+     pub fn ref(m: *const Model, t: weights.Tensor) !Ref {
+         const at = @intFromPtr(t.bytes.ptr);

@@ -1,0 +1,56 @@
+From ce906070d7a171c4e2d4b1c04254252e9425f8af Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 16:08:05 +1100
+Subject: [PATCH 02/47] tokenizer: Tekken's split pieces against the regex
+ crate
+
+- Nine strings split as tekken.json's pattern splits them
+- The tokenizer suite runs Tekken's tests
+---
+ zig/src/core/tokenizer/tekken.zig         | 23 +++++++++++++++++++++++
+ zig/src/core/tokenizer/tokenizer_test.zig |  1 +
+ 2 files changed, 24 insertions(+)
+
+diff --git a/zig/src/core/tokenizer/tekken.zig b/zig/src/core/tokenizer/tekken.zig
+index ac0d58a57..e41304995 100644
+--- a/zig/src/core/tokenizer/tekken.zig
++++ b/zig/src/core/tokenizer/tekken.zig
+@@ -378,3 +378,26 @@ test "tekken: digit grouping and round-trip encode/decode" {
+     defer a.free(decoded);
+     try std.testing.expectEqualStrings("hi", decoded);
+ }
++
++fn expectPieces(s: []const u8, want: []const []const u8) !void {
++    var i: usize = 0;
++    var n: usize = 0;
++    while (nextPiece(s, i)) |e| : (i = e) {
++        try std.testing.expect(n < want.len);
++        try std.testing.expectEqualStrings(want[n], s[i..e]);
++        n += 1;
++    }
++    try std.testing.expectEqual(want.len, n);
++}
++
++test "tekken: pieces match the v15 pattern run by the regex crate" {
++    try expectPieces("Hello  world\n\n  x", &.{ "Hello", " ", " world", "\n\n", " ", " x" });
++    try expectPieces("a, b!!\n/c", &.{ "a", ",", " b", "!!\n/", "c" });
++    try expectPieces("x123456y", &.{ "x", "123", "456", "y" });
++    try expectPieces("  \tend", &.{ "  ", "\tend" });
++    try expectPieces("ÉCOLE École", &.{ "ÉCOLE", " École" });
++    try expectPieces("日本語です", &.{"日本語です"});
++    try expectPieces("a\r\n\r\nb", &.{ "a", "\r\n\r\n", "b" });
++    try expectPieces("don't", &.{ "don", "'t" });
++    try expectPieces("e\u{301}t\u{e9}", &.{"e\u{301}t\u{e9}"});
++}
+diff --git a/zig/src/core/tokenizer/tokenizer_test.zig b/zig/src/core/tokenizer/tokenizer_test.zig
+index 3a0260a19..6abb11400 100644
+--- a/zig/src/core/tokenizer/tokenizer_test.zig
++++ b/zig/src/core/tokenizer/tokenizer_test.zig
+@@ -355,6 +355,7 @@ test {
+     // the rest of the module's files with tests, so test-tokenizer-host reaches each however lazily it is analyzed
+     _ = @import("regex.zig");
+     _ = @import("steps.zig");
++    _ = @import("tekken.zig");
+     _ = @import("tiktoken.zig");
+     _ = @import("unicode.zig");
+ }

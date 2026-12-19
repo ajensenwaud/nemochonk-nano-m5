@@ -1,0 +1,73 @@
+From 6826fe5305c8f7777965befdf7eb256ffb038d3d Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:17:17 +1100
+Subject: [PATCH 22/47] mistral5: a pack may sit beside the source shards
+
+- BF16 copies of the pack's TFP6 projections are left unread
+- a layer without moe_L<NN>.tffp6 keeps its MXFP4 experts
+---
+ zig/src/families/mistral5/weights.zig      | 11 +++++++++-
+ zig/src/families/mistral5/weights_test.zig | 24 ++++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/mistral5/weights.zig b/zig/src/families/mistral5/weights.zig
+index 3da9d4579..66308c474 100644
+--- a/zig/src/families/mistral5/weights.zig
++++ b/zig/src/families/mistral5/weights.zig
+@@ -370,6 +370,14 @@ fn shards(a: std.mem.Allocator, io: std.Io, dir: []const u8, map: std.json.Objec
+     return names.items;
+ }
+ 
++/// Whether `name` is a BF16 weight the pack holds as TFP6: a pack may sit beside the full source shards, left unread.
++fn packed6(q: ?*const Quantized, name: []const u8) bool {
++    const x = q orelse return false;
++    if (!std.mem.endsWith(u8, name, ".weight")) return false;
++    const base = name[0 .. name.len - ".weight".len];
++    return x.linears.contains(base) or (std.mem.eql(u8, base, "output") and x.linears.contains("lm_head"));
++}
++
+ /// Every tensor `index_file` names in `dir`, by sublayer; `why` (in `a`) names a missing or misshaped one.
+ pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const config.Config, a: std.mem.Allocator, why: *[]const u8) !Weights {
+     return openWith(gpa, io, dir, c, null, a, why);
+@@ -407,7 +415,8 @@ pub fn openWith(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const c
+     w.mtp = if (c.mtp != null) try l.mtp(arena) else null;
+     w.vision = if (c.vision) |v| try l.vision(arena, v) else null;
+     for (w.ck.files.items) |*f| for (f.names.keys()) |k| {
+-        if (!w.ck.used.contains(k)) return l.fail("{s} in {s} is not part of the mistral5 layout", .{ k, std.fs.path.basename(f.path) });
++        if (w.ck.used.contains(k) or packed6(q, k)) continue;
++        return l.fail("{s} in {s} is not part of the mistral5 layout", .{ k, std.fs.path.basename(f.path) });
+     };
+     w.tensors = map.count();
+     w.qscales = l.qscales;
+diff --git a/zig/src/families/mistral5/weights_test.zig b/zig/src/families/mistral5/weights_test.zig
+index d9eff45b5..2cbc85869 100644
+--- a/zig/src/families/mistral5/weights_test.zig
++++ b/zig/src/families/mistral5/weights_test.zig
+@@ -301,3 +301,27 @@ test "mistral5 weights: a pack's TFP6 projections and experts stand in for missi
+     try std.testing.expectError(error.BadMistral5Checkpoint, weights.openWith(std.testing.allocator, io, dir, &c, &q, a, &why));
+     try std.testing.expectEqualStrings("mistral5: TFP6 output is [16, 64]; expected [16, 32]", why);
+ }
++
++test "mistral5 weights: source shards beside a pack's TFP6 dense: BF16 copies left unread, MXFP4 experts kept" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var sink: Sink = .{ .a = a };
++    try sink.checkpoint();
++    try write(a, io, tmp.dir, sink.list.items, null);
++    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
++    const c = tiny();
++    var q: weights.Quantized = .{ .index = weights.index_file };
++    try q.linears.put(a, "layers.0.attention.wq", .{ .index = 0, .out = 16, .in = 32 });
++    try q.linears.put(a, "output", .{ .index = 1, .out = 16, .in = 32 });
++    var why: []const u8 = "";
++    var w = try weights.openWith(std.testing.allocator, io, dir, &c, &q, a, &why);
++    defer w.deinit();
++    try std.testing.expectEqual(@as(?u32, 0), w.sublayers[0].part.gdp.q.tfp6);
++    try std.testing.expectEqual(@as(?u32, 1), w.output.tfp6);
++    const e = w.sublayers[2].part.moe;
++    try std.testing.expect(e.tfp6 == null and e.experts.len == 4);
++}

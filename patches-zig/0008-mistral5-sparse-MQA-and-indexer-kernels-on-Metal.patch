@@ -1,0 +1,727 @@
+From 890d6b1e74225c0b41d6a26e0033de31a32e9198 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:04:42 +1100
+Subject: [PATCH 08/47] mistral5: sparse MQA and indexer kernels on Metal
+
+- LayerNorm, cache writes, index scores, exact top-2048, attention over the kept keys
+- Checked at 5 to 5,000 keys; top-k ties by position up to 1M keys
+---
+ zig/kernels/metal/mistral5/mqa.metal         | 241 ++++++++++++-
+ zig/src/families/mistral5/metal_mqa.zig      | 117 +++++++
+ zig/src/families/mistral5/metal_mqa_test.zig | 335 ++++++++++++++++++-
+ 3 files changed, 690 insertions(+), 3 deletions(-)
+ create mode 100644 zig/src/families/mistral5/metal_mqa.zig
+
+diff --git a/zig/kernels/metal/mistral5/mqa.metal b/zig/kernels/metal/mistral5/mqa.metal
+index ee1464a6f..e693104ac 100644
+--- a/zig/kernels/metal/mistral5/mqa.metal
++++ b/zig/kernels/metal/mistral5/mqa.metal
+@@ -1,3 +1,242 @@
+-// Mistral 5 (NemoChonk-Nano): mqa kernels.
++// Mistral 5 sparse MQA (MODEL_SPEC section 5): BF16 between ops, fp32 inside; buffer layouts in metal_mqa.zig.
+ #include <metal_stdlib>
+ using namespace metal;
++
++// The pinned geometry: 16 query heads over one KV head of 256, the indexer's 4 heads of 128, top 2048 keys.
++constant constexpr uint HEADS = 16;
++constant constexpr uint HD = 256;
++constant constexpr uint IH = 4;
++constant constexpr uint ID = 128;
++constant constexpr uint TOPK = 2048;
++// Threads a threadgroup for every kernel here (8 simdgroups of 32).
++constant constexpr uint TG = 256;
++// Attention scale 256^-0.5, and the indexer weight scale 128^-0.5 * 4^-0.5 (I5 without the FP8 q scale).
++constant constexpr float ATTN_SCALE = 0.0625f;
++constant constexpr float IDX_SCALE = 0.044194173824159216f;
++
++struct m5_ln_args {
++  uint width;
++  uint x_ld;
++  float eps;
++};
++
++struct m5_cache_args {
++  uint pos;
++  uint kv_ld;
++};
++
++struct m5_score_args {
++  uint pos;
++  uint rows;
++  uint w_ld;
++};
++
++struct m5_topk_args {
++  uint pos;
++  uint rows;
++};
++
++struct m5_attend_args {
++  uint q_ld;
++};
++
++// Sum of v over the threadgroup; every thread gets the total. The first barrier guards reuse of tmp.
++inline float m5_tg_sum(float v, threadgroup float* tmp, uint lid) {
++  v = simd_sum(v);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (lid % 32 == 0) tmp[lid / 32] = v;
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  float t = 0.0f;
++  for (uint i = 0; i < TG / 32; ++i) t += tmp[i];
++  return t;
++}
++
++// Maximum of v over the threadgroup; every thread gets it.
++inline float m5_tg_max(float v, threadgroup float* tmp, uint lid) {
++  v = simd_max(v);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (lid % 32 == 0) tmp[lid / 32] = v;
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  float t = tmp[0];
++  for (uint i = 1; i < TG / 32; ++i) t = max(t, tmp[i]);
++  return t;
++}
++
++// Exclusive prefix sum of v over the threadgroup in thread order; `total` gets the sum of all.
++inline uint m5_tg_scan(uint v, threadgroup uint* tmp, uint lid, thread uint& total) {
++  const uint pre = simd_prefix_exclusive_sum(v);
++  const uint sum = simd_sum(v);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (lid % 32 == 0) tmp[lid / 32] = sum;
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  uint base = 0;
++  total = 0;
++  for (uint i = 0; i < TG / 32; ++i) {
++    if (i < lid / 32) base += tmp[i];
++    total += tmp[i];
++  }
++  return base + pre;
++}
++
++// An unsigned key that orders as the float does; -0 and +0 share a key, so they tie.
++inline uint m5_order_key(float f) {
++  const uint u = as_type<uint>(f == 0.0f ? 0.0f : f);
++  return (u & 0x80000000u) != 0 ? ~u : (u | 0x80000000u);
++}
++
++// LayerNorm with weight and bias (I1, I4): one threadgroup a row, x [rows, x_ld] (first width used), y [rows, width].
++[[kernel]] void m5_mqa_layer_norm(const device bfloat* x [[buffer(0)]], const device bfloat* w [[buffer(1)]],
++                                  const device bfloat* b [[buffer(2)]], device bfloat* y [[buffer(3)]],
++                                  constant m5_ln_args& a [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
++                                  uint lid [[thread_position_in_threadgroup]]) {
++  threadgroup float tmp[TG / 32];
++  const device bfloat* xr = x + ulong(row) * a.x_ld;
++  float s = 0.0f;
++  for (uint i = lid; i < a.width; i += TG) s += float(xr[i]);
++  const float mean = m5_tg_sum(s, tmp, lid) / float(a.width);
++  float v = 0.0f;
++  for (uint i = lid; i < a.width; i += TG) {
++    const float d = float(xr[i]) - mean;
++    v += d * d;
++  }
++  const float inv = precise::rsqrt(m5_tg_sum(v, tmp, lid) / float(a.width) + a.eps);
++  device bfloat* yr = y + ulong(row) * a.width;
++  for (uint i = lid; i < a.width; i += TG) yr[i] = bfloat((float(xr[i]) - mean) * inv * float(w[i]) + float(b[i]));
++}
++
++// Append row r's k, v (row stride kv_ld) and ki (dense) at cache position pos + r. Grid (2 * HD + ID, rows).
++[[kernel]] void m5_mqa_cache_write(const device ushort* k [[buffer(0)]], const device ushort* v [[buffer(1)]],
++                                   const device ushort* ki [[buffer(2)]], device ushort* kc [[buffer(3)]],
++                                   device ushort* vc [[buffer(4)]], device ushort* kic [[buffer(5)]],
++                                   constant m5_cache_args& a [[buffer(6)]], uint2 gid [[thread_position_in_grid]]) {
++  const uint i = gid.x;
++  const ulong r = gid.y;
++  const ulong at = ulong(a.pos) + r;
++  if (i < HD) {
++    kc[at * HD + i] = k[r * a.kv_ld + i];
++  } else if (i < 2 * HD) {
++    vc[at * HD + (i - HD)] = v[r * a.kv_ld + (i - HD)];
++  } else if (i < 2 * HD + ID) {
++    kic[at * ID + (i - 2 * HD)] = ki[r * ID + (i - 2 * HD)];
++  }
++}
++
++// Index score (I6), one thread a (key s, row r): sum_h w[r,h] * scale * relu(qi[r,h] . ki[s]), -inf past pos + r.
++[[kernel]] void m5_mqa_index_score(const device bfloat* qi [[buffer(0)]], const device bfloat* w [[buffer(1)]],
++                                   const device bfloat* kic [[buffer(2)]], device float* scores [[buffer(3)]],
++                                   constant m5_score_args& a [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
++  const uint s = gid.x;
++  const uint r = gid.y;
++  const uint n = a.pos + a.rows;
++  if (s >= n || r >= a.rows) return;
++  device float* out = scores + ulong(r) * n + s;
++  if (s > a.pos + r) {
++    *out = -INFINITY;
++    return;
++  }
++  const device bfloat* kr = kic + ulong(s) * ID;
++  const device bfloat* qr = qi + ulong(r) * IH * ID;
++  float score = 0.0f;
++  for (uint h = 0; h < IH; ++h) {
++    float dot = 0.0f;
++    for (uint d = 0; d < ID; ++d) dot += float(qr[h * ID + d]) * float(kr[d]);
++    score += float(w[ulong(r) * a.w_ld + h]) * IDX_SCALE * max(dot, 0.0f);
++  }
++  *out = score;
++}
++
++// Top-k (I6), one threadgroup a row: radix select of the TOPK-th key, then the kept positions written in order.
++[[kernel]] void m5_mqa_topk(const device float* scores [[buffer(0)]], device uint* idx [[buffer(1)]],
++                            device uint* count [[buffer(2)]], constant m5_topk_args& a [[buffer(3)]],
++                            uint row [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {
++  threadgroup atomic_uint hist[256];
++  threadgroup uint tmp[TG / 32];
++  threadgroup uint pick[2];
++  const uint n = a.pos + row + 1;
++  const device float* sc = scores + ulong(row) * (a.pos + a.rows);
++  device uint* out = idx + ulong(row) * TOPK;
++  if (n <= TOPK) {
++    for (uint s = lid; s < n; s += TG) out[s] = s;
++    if (lid == 0) count[row] = n;
++    return;
++  }
++  // Find the TOPK-th largest key digit by digit; `need` ends as how many keys equal to it are kept.
++  uint prefix = 0, mask = 0, need = TOPK;
++  for (int shift = 24; shift >= 0; shift -= 8) {
++    for (uint i = lid; i < 256; i += TG) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint s = lid; s < n; s += TG) {
++      const uint key = m5_order_key(sc[s]);
++      if ((key & mask) == prefix) atomic_fetch_add_explicit(&hist[(key >> shift) & 255u], 1u, memory_order_relaxed);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (lid == 0) {
++      uint above = 0, digit = 255;
++      while (true) {
++        const uint h = atomic_load_explicit(&hist[digit], memory_order_relaxed);
++        if (above + h >= need || digit == 0) break;
++        above += h;
++        --digit;
++      }
++      pick[0] = digit;
++      pick[1] = need - above;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    prefix |= pick[0] << shift;
++    mask |= 255u << shift;
++    need = pick[1];
++  }
++  // Keep every key above the threshold and the first `need` equal to it, writing positions in order.
++  uint written = 0, equal_seen = 0;
++  for (uint base = 0; base < n; base += TG) {
++    const uint s = base + lid;
++    const bool valid = s < n;
++    const uint key = valid ? m5_order_key(sc[s]) : 0u;
++    const bool equal = valid && key == prefix;
++    uint equal_total, kept_total;
++    const uint equal_rank = m5_tg_scan(equal ? 1u : 0u, tmp, lid, equal_total);
++    const bool keep = valid && (key > prefix || (equal && equal_seen + equal_rank < need));
++    const uint at = m5_tg_scan(keep ? 1u : 0u, tmp, lid, kept_total);
++    if (keep) out[written + at] = s;
++    written += kept_total;
++    equal_seen += equal_total;
++  }
++  if (lid == 0) count[row] = TOPK;
++}
++
++// Attention (A4), one threadgroup a (head, row): p = softmax(q . K[idx] / 16) in fp32, o = p V[idx], a dim a thread.
++[[kernel]] void m5_mqa_attend(const device bfloat* q [[buffer(0)]], const device bfloat* kc [[buffer(1)]],
++                              const device bfloat* vc [[buffer(2)]], const device uint* idx [[buffer(3)]],
++                              const device uint* count [[buffer(4)]], device bfloat* o [[buffer(5)]],
++                              constant m5_attend_args& a [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
++                              uint2 tid [[thread_position_in_threadgroup]]) {
++  threadgroup float qs[HD];
++  threadgroup float p[TOPK];
++  threadgroup float tmp[TG / 32];
++  const uint lid = tid.x;
++  const uint head = group.x;
++  const uint row = group.y;
++  qs[lid] = float(q[ulong(row) * a.q_ld + head * HD + lid]);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  const uint n = count[row];
++  const device uint* ids = idx + ulong(row) * TOPK;
++  float best = -INFINITY;
++  for (uint j = lid; j < n; j += TG) {
++    const device bfloat* kr = kc + ulong(ids[j]) * HD;
++    float dot = 0.0f;
++    for (uint d = 0; d < HD; ++d) dot += qs[d] * float(kr[d]);
++    p[j] = dot * ATTN_SCALE;
++    best = max(best, p[j]);
++  }
++  best = m5_tg_max(best, tmp, lid);
++  float sum = 0.0f;
++  for (uint j = lid; j < n; j += TG) {
++    p[j] = precise::exp(p[j] - best);
++    sum += p[j];
++  }
++  // The sum's barriers also publish every p[j] to the whole threadgroup.
++  sum = m5_tg_sum(sum, tmp, lid);
++  float acc = 0.0f;
++  for (uint j = 0; j < n; ++j) acc += p[j] * float(vc[ulong(ids[j]) * HD + lid]);
++  o[(ulong(row) * HEADS + head) * HD + lid] = bfloat(acc / sum);
++}
+diff --git a/zig/src/families/mistral5/metal_mqa.zig b/zig/src/families/mistral5/metal_mqa.zig
+new file mode 100644
+index 000000000..112a41adb
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_mqa.zig
+@@ -0,0 +1,117 @@
++//! Mistral 5 sparse MQA on Metal (MODEL_SPEC section 5): indexer LayerNorm, cache append, scores, top-k, attention.
++const std = @import("std");
++const mtl = @import("metal");
++const sources = @import("kernel_sources");
++
++/// The geometry mqa.metal hard-codes.
++pub const dim = 3072;
++pub const heads = 16;
++pub const head_dim = 256;
++pub const idx_heads = 4;
++pub const idx_dim = 128;
++pub const topk = 2048;
++pub const idx_eps: f32 = 1e-6;
++/// Rows a call takes at most (decode sizes).
++pub const max_rows = 16;
++
++const threads = 256;
++
++/// A buffer and a byte offset into it.
++pub const Ref = struct {
++    buf: mtl.Buffer,
++    off: usize = 0,
++};
++
++const Kernel = enum { layer_norm, cache_write, index_score, topk, attend };
++const kernel_names = @typeInfo(Kernel).@"enum".field_names;
++
++const LnArgs = extern struct { width: u32, x_ld: u32, eps: f32 };
++const CacheArgs = extern struct { pos: u32, kv_ld: u32 };
++const ScoreArgs = extern struct { pos: u32, rows: u32, w_ld: u32 };
++const TopkArgs = extern struct { pos: u32, rows: u32 };
++const AttendArgs = extern struct { q_ld: u32 };
++
++/// Rows of a call are one stream's tokens at positions pos..pos + rows; callers order the encodes and own buffers.
++pub const Pipelines = struct {
++    list: [kernel_names.len]mtl.Pipeline,
++
++    pub fn load(device: mtl.Device) !Pipelines {
++        const lib = try mtl.Library.fromSource(device, sources.mistral5_mqa, mtl.CompileOptions.mlx());
++        defer lib.deinit();
++        var out: Pipelines = undefined;
++        var loaded: usize = 0;
++        errdefer for (out.list[0..loaded]) |p| p.deinit();
++        inline for (kernel_names, 0..) |name, i| {
++            out.list[i] = try mtl.Pipeline.init(device, lib, "m5_mqa_" ++ name, false);
++            loaded += 1;
++            if (out.list[i].maxThreads() < threads) return error.Mistral5MqaThreadgroupTooSmall;
++        }
++        return out;
++    }
++
++    pub fn deinit(p: *Pipelines) void {
++        for (p.list) |x| x.deinit();
++    }
++
++    fn get(p: *const Pipelines, k: Kernel) mtl.Pipeline {
++        return p.list[@backingInt(k)];
++    }
++};
++
++fn checkRows(rows: u32) void {
++    std.debug.assert(rows >= 1 and rows <= max_rows);
++}
++
++/// LayerNorm with weight and bias, eps 1e-6 (I1 at width 3072, I4 at 128).
++pub fn encodeLayerNorm(p: *const Pipelines, enc: mtl.ComputeEncoder, x: Ref, x_ld: u32, w: Ref, b: Ref, y: Ref, rows: u32, width: u32) void {
++    // x [rows, x_ld] BF16 (first `width` columns), w and b [width] BF16, y [rows, width] BF16.
++    checkRows(rows);
++    std.debug.assert(x_ld >= width);
++    enc.setPipeline(p.get(.layer_norm));
++    for ([_]Ref{ x, w, b, y }, 0..) |r, i| enc.setBuffer(r.buf, r.off, i);
++    enc.setValue(LnArgs{ .width = width, .x_ld = x_ld, .eps = idx_eps }, 4);
++    enc.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(threads, 1, 1));
++}
++
++/// Append this call's keys and values to one stream's caches at positions pos..pos + rows.
++pub fn encodeCacheWrite(p: *const Pipelines, enc: mtl.ComputeEncoder, k: Ref, v: Ref, kv_ld: u32, ki: Ref, kc: Ref, vc: Ref, kic: Ref, pos: u32, rows: u32) void {
++    // k, v [rows, kv_ld] BF16 (first 256 columns), ki [rows, 128]; kc, vc [capacity, 256], kic [capacity, 128] BF16.
++    checkRows(rows);
++    std.debug.assert(kv_ld >= head_dim);
++    enc.setPipeline(p.get(.cache_write));
++    for ([_]Ref{ k, v, ki, kc, vc, kic }, 0..) |r, i| enc.setBuffer(r.buf, r.off, i);
++    enc.setValue(CacheArgs{ .pos = pos, .kv_ld = kv_ld }, 6);
++    enc.dispatchThreads(mtl.Size.of(2 * head_dim + idx_dim, rows, 1), mtl.Size.of(threads, 1, 1));
++}
++
++/// Indexer scores (I5 scale without FP8, I6) over the keys cached so far, this call's included.
++pub fn encodeIndexScore(p: *const Pipelines, enc: mtl.ComputeEncoder, qi: Ref, w: Ref, w_ld: u32, kic: Ref, scores: Ref, pos: u32, rows: u32) void {
++    // qi [rows, 4, 128], w [rows, w_ld], kic [capacity, 128] BF16; scores [rows, pos + rows] fp32, -inf past pos + r.
++    checkRows(rows);
++    std.debug.assert(w_ld >= idx_heads);
++    enc.setPipeline(p.get(.index_score));
++    for ([_]Ref{ qi, w, kic, scores }, 0..) |r, i| enc.setBuffer(r.buf, r.off, i);
++    enc.setValue(ScoreArgs{ .pos = pos, .rows = rows, .w_ld = w_ld }, 4);
++    enc.dispatchThreads(mtl.Size.of(@as(usize, pos) + rows, rows, 1), mtl.Size.of(threads, 1, 1));
++}
++
++/// Each row's top 2048 keys by score, ties to the lower position; a causal context of at most 2048 keeps every key.
++pub fn encodeTopK(p: *const Pipelines, enc: mtl.ComputeEncoder, scores: Ref, idx: Ref, count: Ref, pos: u32, rows: u32) void {
++    // scores [rows, pos + rows] fp32, idx [rows, 2048] u32 kept positions ascending (rest untouched), count [rows] u32.
++    checkRows(rows);
++    enc.setPipeline(p.get(.topk));
++    for ([_]Ref{ scores, idx, count }, 0..) |r, i| enc.setBuffer(r.buf, r.off, i);
++    enc.setValue(TopkArgs{ .pos = pos, .rows = rows }, 3);
++    enc.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(threads, 1, 1));
++}
++
++/// Sparse attention (A4): 16 query heads over the selected keys of the one KV head, NoPE, scale 1/16, fp32 softmax.
++pub fn encodeAttend(p: *const Pipelines, enc: mtl.ComputeEncoder, q: Ref, q_ld: u32, kc: Ref, vc: Ref, idx: Ref, count: Ref, o: Ref, rows: u32) void {
++    // q [rows, q_ld] (4096 used), kc, vc [capacity, 256], o [rows, 16, 256] BF16; idx [rows, 2048], count [rows] u32.
++    checkRows(rows);
++    std.debug.assert(q_ld >= heads * head_dim);
++    enc.setPipeline(p.get(.attend));
++    for ([_]Ref{ q, kc, vc, idx, count, o }, 0..) |r, i| enc.setBuffer(r.buf, r.off, i);
++    enc.setValue(AttendArgs{ .q_ld = q_ld }, 6);
++    enc.dispatchGroups(mtl.Size.of(heads, rows, 1), mtl.Size.of(threads, 1, 1));
++}
+diff --git a/zig/src/families/mistral5/metal_mqa_test.zig b/zig/src/families/mistral5/metal_mqa_test.zig
+index 5df93afe0..d641e9907 100644
+--- a/zig/src/families/mistral5/metal_mqa_test.zig
++++ b/zig/src/families/mistral5/metal_mqa_test.zig
+@@ -1,4 +1,335 @@
+-//! Mistral 5 mqa kernels on the GPU against a host reference.
++//! Mistral 5 sparse MQA kernels on the GPU against f64 host references written from MODEL_SPEC section 5.
+ const std = @import("std");
++const mtl = @import("metal");
++const mqa = @import("metal_mqa.zig");
+ 
+-test "mistral5 metal mqa: placeholder" {}
++const shared = mtl.ResourceOptions.shared;
++const a = std.testing.allocator;
++
++/// Fused q|k|v projection row as the assembler may lay it out; k, v and q are read from it by stride.
++const qkv_ld = mqa.heads * mqa.head_dim + 2 * mqa.head_dim;
++/// Fused indexer ki|w row: w sits after the 128 key columns.
++const kiw_ld = mqa.idx_dim + mqa.idx_heads;
++
++const Rig = struct {
++    device: mtl.Device,
++    queue: mtl.Queue,
++    p: mqa.Pipelines,
++
++    fn init() !Rig {
++        const device = mtl.Device.init() catch return error.SkipZigTest;
++        errdefer device.deinit();
++        const queue = try device.queue();
++        errdefer queue.deinit();
++        return .{ .device = device, .queue = queue, .p = try mqa.Pipelines.load(device) };
++    }
++
++    fn deinit(r: *Rig) void {
++        r.p.deinit();
++        r.queue.deinit();
++        r.device.deinit();
++    }
++
++    fn buffer(r: *Rig, comptime T: type, n: usize) !mtl.Buffer {
++        const b = try r.device.buffer(n * @sizeOf(T), shared);
++        @memset(b.slice(u8, n * @sizeOf(T)), 0);
++        return b;
++    }
++
++    fn begin(r: *Rig) struct { mtl.CommandBuffer, mtl.ComputeEncoder } {
++        const cb = r.queue.commandBuffer();
++        return .{ cb, cb.compute(.serial) };
++    }
++
++    fn finish(cb: mtl.CommandBuffer, e: mtl.ComputeEncoder) !void {
++        e.end();
++        cb.commit();
++        cb.wait();
++        if (cb.failure()) |_| return error.GpuFailed;
++    }
++};
++
++fn ref(b: mtl.Buffer) mqa.Ref {
++    return .{ .buf = b };
++}
++
++/// Round to BF16, nearest even.
++fn toBf16(x: f32) u16 {
++    const u: u32 = @bitCast(x);
++    if (std.math.isNan(x)) return @truncate((u >> 16) | 0x40);
++    return @truncate((u + 0x7fff + ((u >> 16) & 1)) >> 16);
++}
++
++fn fromBf16(x: u16) f32 {
++    return @bitCast(@as(u32, x) << 16);
++}
++
++fn noise(rand: std.Random, out: []u16, scale: f32, offset: f32) void {
++    for (out) |*v| v.* = toBf16((rand.float(f32) * 2 - 1) * scale + offset);
++}
++
++/// GPU BF16 `got` against the unrounded host value: one rounding (half a BF16 ulp) plus fp32 reordering slack.
++fn expectBf16Near(got: u16, want: f64) !void {
++    const g: f64 = fromBf16(got);
++    const tol = (1.0 / 256.0 + 1e-5) * @abs(want) + 1e-5;
++    if (@abs(g - want) > tol) {
++        std.debug.print("got {d}, want {d}, tolerance {d}\n", .{ g, want, tol });
++        return error.TestExpectedApproxEqAbs;
++    }
++}
++
++fn hostLayerNorm(x: []const u16, w: []const u16, b: []const u16, y: []f64) void {
++    var sum: f64 = 0;
++    for (x) |v| sum += fromBf16(v);
++    const mean = sum / @as(f64, @floatFromInt(x.len));
++    var sq: f64 = 0;
++    for (x) |v| sq += (fromBf16(v) - mean) * (fromBf16(v) - mean);
++    const inv = 1 / @sqrt(sq / @as(f64, @floatFromInt(x.len)) + mqa.idx_eps);
++    for (y, x, w, b) |*o, v, wv, bv| o.* = (fromBf16(v) - mean) * inv * fromBf16(wv) + fromBf16(bv);
++}
++
++test "mistral5 metal mqa: LayerNorm matches the host at widths 3072 and 128, rows 1, 3 and 16" {
++    var r = try Rig.init();
++    defer r.deinit();
++    var prng = std.Random.DefaultPrng.init(5);
++    const rand = prng.random();
++    // Width 128 reads the indexer key from a fused ki|w row, so its input stride is wider than the width.
++    for ([_][2]u32{ .{ mqa.dim, mqa.dim }, .{ mqa.idx_dim, kiw_ld } }) |shape| for ([_]u32{ 1, 3, 16 }) |rows| {
++        const width, const ld = shape;
++        errdefer std.debug.print("LayerNorm width {d} rows {d}\n", .{ width, rows });
++        const x = try r.buffer(u16, rows * ld);
++        defer x.deinit();
++        const w = try r.buffer(u16, width);
++        defer w.deinit();
++        const b = try r.buffer(u16, width);
++        defer b.deinit();
++        const y = try r.buffer(u16, rows * width);
++        defer y.deinit();
++        noise(rand, x.slice(u16, rows * ld), 3, 0.7);
++        noise(rand, w.slice(u16, width), 1.5, 0);
++        noise(rand, b.slice(u16, width), 0.5, 0);
++        const cb, const e = r.begin();
++        mqa.encodeLayerNorm(&r.p, e, ref(x), ld, ref(w), ref(b), ref(y), rows, width);
++        try Rig.finish(cb, e);
++        const want = try a.alloc(f64, width);
++        defer a.free(want);
++        for (0..rows) |row| {
++            hostLayerNorm(x.slice(u16, rows * ld)[row * ld ..][0..width], w.slice(u16, width), b.slice(u16, width), want);
++            for (y.slice(u16, rows * width)[row * width ..][0..width], want) |g, h| try expectBf16Near(g, h);
++        }
++    };
++}
++
++/// Host top-k of one row's scores over keys 0..n: the kept positions in ascending order, as encodeTopK lists them.
++fn hostTopK(scores: []const f32, n: usize, out: []u32) !usize {
++    if (n <= mqa.topk) {
++        for (out[0..n], 0..) |*o, s| o.* = @intCast(s);
++        return n;
++    }
++    const order = try a.alloc(u32, n);
++    defer a.free(order);
++    for (order, 0..) |*o, s| o.* = @intCast(s);
++    // A stable sort by descending score: equal scores (+0 and -0 too) keep position order.
++    const By = struct {
++        sc: []const f32,
++        fn before(c: @This(), x: u32, y: u32) bool {
++            return c.sc[x] > c.sc[y] or (c.sc[x] == c.sc[y] and x < y);
++        }
++    };
++    std.sort.pdq(u32, order, By{ .sc = scores }, By.before);
++    @memcpy(out[0..mqa.topk], order[0..mqa.topk]);
++    std.sort.pdq(u32, out[0..mqa.topk], {}, std.sort.asc(u32));
++    return mqa.topk;
++}
++
++fn expectTopK(scores: []const f32, n: usize, got_idx: []const u32, got_count: u32) !void {
++    var want: [mqa.topk]u32 = undefined;
++    const count = try hostTopK(scores, n, &want);
++    try std.testing.expectEqual(@as(u32, @intCast(count)), got_count);
++    try std.testing.expectEqualSlices(u32, want[0..count], got_idx[0..count]);
++}
++
++/// Index score (I5 without FP8, I6) of `qi` [4, 128], `w` [4] against key `k` [128], and its fp32 error scale.
++fn hostScore(qi: []const u16, w: []const u16, k: []const u16) [2]f64 {
++    const scale = 1.0 / @sqrt(128.0) / 2.0;
++    var score: f64 = 0;
++    var mag: f64 = 0;
++    for (0..mqa.idx_heads) |h| {
++        var dot: f64 = 0;
++        var abs: f64 = 0;
++        for (0..mqa.idx_dim) |d| {
++            const t = @as(f64, fromBf16(qi[h * mqa.idx_dim + d])) * fromBf16(k[d]);
++            dot += t;
++            abs += @abs(t);
++        }
++        const wh = @as(f64, fromBf16(w[h])) * scale;
++        score += wh * @max(dot, 0);
++        mag += @abs(wh) * abs;
++    }
++    return .{ score, mag };
++}
++
++/// One query head over the listed keys: softmax(q . K / 16) V in f64.
++fn hostAttend(q: []const u16, kc: []const u16, vc: []const u16, ids: []const u32, out: []f64) !void {
++    const p = try a.alloc(f64, ids.len);
++    defer a.free(p);
++    var best: f64 = -std.math.inf(f64);
++    for (p, ids) |*x, s| {
++        var dot: f64 = 0;
++        for (0..mqa.head_dim) |d| dot += @as(f64, fromBf16(q[d])) * fromBf16(kc[s * mqa.head_dim + d]);
++        x.* = dot / 16;
++        best = @max(best, x.*);
++    }
++    var sum: f64 = 0;
++    for (p) |*x| {
++        x.* = @exp(x.* - best);
++        sum += x.*;
++    }
++    @memset(out, 0);
++    for (p, ids) |x, s| {
++        for (out, 0..) |*o, d| o.* += x * fromBf16(vc[s * mqa.head_dim + d]);
++    }
++    for (out) |*o| o.* /= sum;
++}
++
++/// One call of `rows` tokens leaving `keys` cached: all four ops in one serial encoder, each checked on the host.
++fn runCall(r: *Rig, rand: std.Random, keys: u32, rows: u32) !void {
++    const pos = keys - rows;
++    const cap = keys + 1; // one spare row: the write must not touch it
++    const hd = mqa.head_dim;
++    const id = mqa.idx_dim;
++    const qkv = try r.buffer(u16, rows * qkv_ld);
++    defer qkv.deinit();
++    const ki = try r.buffer(u16, rows * id);
++    defer ki.deinit();
++    const qi = try r.buffer(u16, rows * mqa.idx_heads * id);
++    defer qi.deinit();
++    const kiw = try r.buffer(u16, rows * kiw_ld);
++    defer kiw.deinit();
++    const kc = try r.buffer(u16, cap * hd);
++    defer kc.deinit();
++    const vc = try r.buffer(u16, cap * hd);
++    defer vc.deinit();
++    const kic = try r.buffer(u16, cap * id);
++    defer kic.deinit();
++    const scores = try r.buffer(f32, rows * keys);
++    defer scores.deinit();
++    const idx = try r.buffer(u32, rows * mqa.topk);
++    defer idx.deinit();
++    const count = try r.buffer(u32, rows);
++    defer count.deinit();
++    const o = try r.buffer(u16, rows * mqa.heads * hd);
++    defer o.deinit();
++
++    noise(rand, qkv.slice(u16, rows * qkv_ld), 1, 0);
++    // Larger queries make the softmax peaked rather than flat.
++    for (0..rows) |row| noise(rand, qkv.slice(u16, rows * qkv_ld)[row * qkv_ld ..][0 .. mqa.heads * hd], 4, 0);
++    noise(rand, ki.slice(u16, rows * id), 2, 0);
++    noise(rand, qi.slice(u16, rows * mqa.idx_heads * id), 1, 0);
++    noise(rand, kiw.slice(u16, rows * kiw_ld), 1, 0);
++    noise(rand, kc.slice(u16, cap * hd), 1, 0);
++    noise(rand, vc.slice(u16, cap * hd), 1, 0);
++    noise(rand, kic.slice(u16, cap * id), 2, 0);
++
++    // The caches as they must read after the write.
++    const want_kc = try a.dupe(u16, kc.slice(u16, cap * hd));
++    defer a.free(want_kc);
++    const want_vc = try a.dupe(u16, vc.slice(u16, cap * hd));
++    defer a.free(want_vc);
++    const want_kic = try a.dupe(u16, kic.slice(u16, cap * id));
++    defer a.free(want_kic);
++    const src = qkv.slice(u16, rows * qkv_ld);
++    for (0..rows) |row| {
++        const at = pos + row;
++        @memcpy(want_kc[at * hd ..][0..hd], src[row * qkv_ld + mqa.heads * hd ..][0..hd]);
++        @memcpy(want_vc[at * hd ..][0..hd], src[row * qkv_ld + mqa.heads * hd + hd ..][0..hd]);
++        @memcpy(want_kic[at * id ..][0..id], ki.slice(u16, rows * id)[row * id ..][0..id]);
++    }
++
++    const cb, const e = r.begin();
++    const k_ref = mqa.Ref{ .buf = qkv, .off = mqa.heads * hd * 2 };
++    const v_ref = mqa.Ref{ .buf = qkv, .off = (mqa.heads + 1) * hd * 2 };
++    mqa.encodeCacheWrite(&r.p, e, k_ref, v_ref, qkv_ld, ref(ki), ref(kc), ref(vc), ref(kic), pos, rows);
++    const w_ref = mqa.Ref{ .buf = kiw, .off = id * 2 };
++    mqa.encodeIndexScore(&r.p, e, ref(qi), w_ref, kiw_ld, ref(kic), ref(scores), pos, rows);
++    mqa.encodeTopK(&r.p, e, ref(scores), ref(idx), ref(count), pos, rows);
++    mqa.encodeAttend(&r.p, e, ref(qkv), qkv_ld, ref(kc), ref(vc), ref(idx), ref(count), ref(o), rows);
++    try Rig.finish(cb, e);
++
++    try std.testing.expectEqualSlices(u16, want_kc, kc.slice(u16, cap * hd));
++    try std.testing.expectEqualSlices(u16, want_vc, vc.slice(u16, cap * hd));
++    try std.testing.expectEqualSlices(u16, want_kic, kic.slice(u16, cap * id));
++
++    const sc = scores.slice(f32, rows * keys);
++    const ids = idx.slice(u32, rows * mqa.topk);
++    const counts = count.slice(u32, rows);
++    const out = try a.alloc(f64, hd);
++    defer a.free(out);
++    for (0..rows) |row| {
++        const n = pos + row + 1;
++        const row_sc = sc[row * keys ..][0..keys];
++        const qrow = qi.slice(u16, rows * mqa.idx_heads * id)[row * mqa.idx_heads * id ..][0 .. mqa.idx_heads * id];
++        const wrow = kiw.slice(u16, rows * kiw_ld)[row * kiw_ld + id ..][0..mqa.idx_heads];
++        for (row_sc, 0..) |g, s| {
++            if (s >= n) {
++                try std.testing.expect(g == -std.math.inf(f32));
++                continue;
++            }
++            const want, const mag = hostScore(qrow, wrow, want_kic[s * id ..][0..id]);
++            try std.testing.expectApproxEqAbs(want, @as(f64, g), 1e-5 * mag + 1e-30);
++        }
++        // Top-k from the GPU's own scores, so the comparison is exact.
++        try expectTopK(row_sc, n, ids[row * mqa.topk ..][0..mqa.topk], counts[row]);
++        const list = ids[row * mqa.topk ..][0..counts[row]];
++        for (0..mqa.heads) |h| {
++            try hostAttend(src[row * qkv_ld + h * hd ..][0..hd], want_kc, want_vc, list, out);
++            for (o.slice(u16, rows * mqa.heads * hd)[(row * mqa.heads + h) * hd ..][0..hd], out) |g, w| try expectBf16Near(g, w);
++        }
++    }
++}
++
++test "mistral5 metal mqa: cache write, index scores, top-k and attention match the host at 5 to 5000 keys" {
++    var r = try Rig.init();
++    defer r.deinit();
++    var prng = std.Random.DefaultPrng.init(1863);
++    for ([_]u32{ 5, 2047, 2049, 5000 }) |keys| for ([_]u32{ 1, 3, 16 }) |rows| {
++        errdefer std.debug.print("keys {d} rows {d}\n", .{ keys, rows });
++        // Fewer keys than rows: the call starts the stream at position 0.
++        try runCall(&r, prng.random(), @max(keys, rows), rows);
++    };
++}
++
++test "mistral5 metal mqa: top-k breaks ties by position, at 2049, 5000 and 1,048,576 keys" {
++    var r = try Rig.init();
++    defer r.deinit();
++    var prng = std.Random.DefaultPrng.init(42);
++    const rand = prng.random();
++    // Few distinct scores, signed zeros among them, so the 2048th key always sits in a run of ties.
++    const values = [_]f32{ -2, -1, -0.0, 0.0, 1, 2 };
++    for ([_][2]u32{ .{ 2049, 16 }, .{ 5000, 3 }, .{ 1 << 20, 2 } }) |shape| {
++        const keys, const rows = shape;
++        errdefer std.debug.print("ties: keys {d} rows {d}\n", .{ keys, rows });
++        const pos = keys - rows;
++        const scores = try r.buffer(f32, rows * keys);
++        defer scores.deinit();
++        const idx = try r.buffer(u32, rows * mqa.topk);
++        defer idx.deinit();
++        const count = try r.buffer(u32, rows);
++        defer count.deinit();
++        const sc = scores.slice(f32, rows * keys);
++        // Positives are rare enough that the cut falls among the zeros at 5000 keys and among the ones at 2^20.
++        for (sc) |*s| s.* = switch (rand.uintLessThan(u32, 1000)) {
++            0 => values[5],
++            1...3 => values[4],
++            4...450 => values[2 + rand.uintLessThan(usize, 2)],
++            else => values[rand.uintLessThan(usize, 2)],
++        };
++        const cb, const e = r.begin();
++        mqa.encodeTopK(&r.p, e, ref(scores), ref(idx), ref(count), pos, rows);
++        try Rig.finish(cb, e);
++        const ids = idx.slice(u32, rows * mqa.topk);
++        for (0..rows) |row| {
++            try expectTopK(sc[row * keys ..][0..keys], pos + row + 1, ids[row * mqa.topk ..][0..mqa.topk], count.slice(u32, rows)[row]);
++        }
++    }
++}

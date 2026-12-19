@@ -1,0 +1,241 @@
+From cb49beb68748316c938c2c753c4914cdf12174fc Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 06:28:20 +1100
+Subject: [PATCH 40/47] mistral5: serve images with --vision
+
+- image_url parts become [IMG] rows, one piece a token row
+- the lane runs the tower when a stream opens; forward and MTP take the rows
+- the --vision refusal goes
+---
+ zig/src/families/mistral5/metal_forward.zig |  7 ++++
+ zig/src/families/mistral5/metal_lane.zig    | 26 +++++++++++++
+ zig/src/families/mistral5/metal_mtp.zig     |  5 +++
+ zig/src/native/mistral5.zig                 | 42 ++++++++++++++++-----
+ 4 files changed, 70 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+index 7428354b2..01b869c6c 100644
+--- a/zig/src/families/mistral5/metal_forward.zig
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -12,6 +12,7 @@ const tk = @import("metal_tfq_kernels.zig");
+ const moe_block = @import("metal_forward_moe.zig");
+ const state = @import("metal_state.zig");
+ const State = state.State;
++const ImageRows = @import("metal_vision_rows.zig").Rows;
+ 
+ const Ref = model.Ref;
+ const as = model.as;
+@@ -178,6 +179,8 @@ pub const Forward = struct {
+     enc: mtl.ComputeEncoder = undefined,
+     /// Whether this call keeps each row's GDP state for `State.keep` (a verify window).
+     framing: bool = false,
++    /// The stream's image rows, put in place of its [IMG] token rows after the embedding.
++    images: ?*const ImageRows = null,
+ 
+     pub fn init(m: *const model.Model, st: *State) !Forward {
+         var f: Forward = .{ .m = m, .st = st, .bufs = undefined };
+@@ -229,6 +232,10 @@ pub const Forward = struct {
+             errdefer f.enc.end();
+             glue.encodeEmbed(&m.p.glue, f.enc, try m.ref(m.w.embed), f.ref(.ids), f.ref(.s), rows);
+             f.enc.barrier();
++            if (f.images) |r| {
++                r.encodeStreams(f.enc, f.ref(.s), f.st.pos, rows);
++                f.enc.barrier();
++            }
+             _ = try f.stage("embed");
+             try f.encodeRange(rows, 0, m.w.sublayers.len);
+             try f.encodeHead(f.enc, rows);
+diff --git a/zig/src/families/mistral5/metal_lane.zig b/zig/src/families/mistral5/metal_lane.zig
+index c26b23242..c51e44485 100644
+--- a/zig/src/families/mistral5/metal_lane.zig
++++ b/zig/src/families/mistral5/metal_lane.zig
+@@ -5,6 +5,8 @@ const model = @import("metal_model.zig");
+ const fwd = @import("metal_forward.zig");
+ const mtp = @import("metal_mtp.zig");
+ const state = @import("metal_state.zig");
++const vision = @import("metal_vision.zig");
++const image_rows = @import("metal_vision_rows.zig");
+ const State = state.State;
+ const D = @import("metal_glue.zig").dim;
+ const be = lanes.backend;
+@@ -24,8 +26,17 @@ const Slot = struct {
+     /// Drafts the head holds for the next window.
+     held: [mtp.max_depth]u32 = undefined,
+     held_n: u32 = 0,
++    /// The stream's image rows while it holds images; the forward reads them through `f.images`.
++    images: ?image_rows.Rows = null,
++
++    fn dropImages(s: *Slot) void {
++        s.f.images = null;
++        if (s.images) |*r| r.deinit();
++        s.images = null;
++    }
+ 
+     fn deinit(s: *Slot) void {
++        s.dropImages();
+         if (s.head) |*h| h.deinit();
+         s.f.deinit();
+         s.st.deinit();
+@@ -44,6 +55,8 @@ pub const Lanes = struct {
+     costs: [state.max_window]lanes.config.Cost = undefined,
+     timed: bool = false,
+     head_ms: f64 = 0,
++    /// The vision tower when served with --vision; a stream with images needs it.
++    tower: ?*vision.Tower = null,
+ 
+     /// `streams` slots of `capacity` positions each; `drafts` loads the MTP head when the checkpoint has one.
+     pub fn init(gpa: std.mem.Allocator, m: *const model.Model, streams: u32, capacity: u32, drafts: bool) !*Lanes {
+@@ -144,6 +157,7 @@ pub const Lanes = struct {
+             slot.at = 0;
+             slot.rows = 0;
+             slot.held_n = 0;
++            if (s.images.len > 0) try l.encodeImages(slot, s);
+             s.cached = 0;
+             s.fill_at.store(0, .monotonic);
+             return slot;
+@@ -151,6 +165,17 @@ pub const Lanes = struct {
+         return error.NoFreeMistral5Slot;
+     }
+ 
++    /// The tower's rows for the stream's images, put in place of its [IMG] rows; an image's later pieces are its rows.
++    fn encodeImages(l: *Lanes, slot: *Slot, s: *Stream) !void {
++        const t = l.tower orelse return error.Mistral5ImagesWithoutVision;
++        var list: std.ArrayList(image_rows.Image) = .empty;
++        defer list.deinit(l.gpa);
++        for (s.images) |im| if (im.pixels.len > 0) try list.append(l.gpa, .{ .pixels = im.pixels, .gh = im.gh, .gw = im.gw });
++        errdefer slot.stream = null;
++        slot.images = try image_rows.Rows.init(t, s.prompt(), list.items);
++        slot.f.images = &slot.images.?;
++    }
++
+     fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
+         while (!try prefillStep(ptr, s, 0)) {}
+     }
+@@ -270,6 +295,7 @@ pub const Lanes = struct {
+     fn release(ptr: *anyopaque, s: *Stream) void {
+         const l = cast(ptr);
+         const slot = l.slotOf(s) catch return;
++        slot.dropImages();
+         slot.stream = null;
+         slot.at = 0;
+         slot.rows = 0;
+diff --git a/zig/src/families/mistral5/metal_mtp.zig b/zig/src/families/mistral5/metal_mtp.zig
+index fd50d3941..624cc97a0 100644
+--- a/zig/src/families/mistral5/metal_mtp.zig
++++ b/zig/src/families/mistral5/metal_mtp.zig
+@@ -119,6 +119,11 @@ pub const Head = struct {
+         // The forward's encoder is concurrent: a barrier after each step the next one reads.
+         glue.encodeMtpIn(g, f.enc, try m.ref(m.w.embed), toks, hidden, ldh, try m.ref(w.norm_e), try m.ref(w.norm_h), f.ref(.cat), rows, eps);
+         f.enc.barrier();
++        // row r's token sits at pos + 1 + r: an image row there takes the token's place, as vLLM's MTP merges it
++        if (f.images) |r| {
++            r.encodeCat(f.enc, f.ref(.cat), try m.ref(w.norm_e), eps, pos + 1, rows);
++            f.enc.barrier();
++        }
+         try f.linear(f.enc, .cat, w.linear, .x0, 0, D, rows, 2 * D);
+         glue.encodeRmsNorm(g, f.enc, f.ref(.x0), try m.ref(w.attention_norm), f.ref(.x), rows, D, eps);
+         glue.encodeRmsNorm(g, f.enc, f.ref(.x0), try m.ref(w.moe.pre_norm), f.ref(.xs), rows, D, eps);
+diff --git a/zig/src/native/mistral5.zig b/zig/src/native/mistral5.zig
+index d08f90373..43fa72627 100644
+--- a/zig/src/native/mistral5.zig
++++ b/zig/src/native/mistral5.zig
+@@ -5,7 +5,8 @@ const tf = @import("tensorfold");
+ const m5 = tf.mistral5;
+ const lanes = tf.lanes;
+ 
+-pub const vision_refusal = "mistral5: image input needs the Pixtral tower, not built on Metal yet: serve without --vision";
++/// [IMG], [IMG_BREAK] and [IMG_END]: the template writes the first once an image, the rows break on the others.
++const markers = [_]u32{ m5.image.img, m5.image.img_break, m5.image.img_end };
+ 
+ /// Positions a stream holds when --context is not given.
+ const default_context = 32768;
+@@ -14,7 +15,9 @@ const default_lanes = 4;
+ 
+ const Host = struct {
+     gpa: std.mem.Allocator,
++    io: std.Io,
+     model: *m5.metal_model.Model,
++    tower: ?*m5.metal_vision.Tower,
+     back: *m5.metal_lane.Lanes,
+     config: lanes.Config,
+     clock: lanes.backend.WallClock,
+@@ -27,17 +30,14 @@ const Host = struct {
+         h.core.deinit();
+         h.config.deinit(h.gpa);
+         h.back.deinit();
++        if (h.tower) |t| t.deinit();
+         h.model.close();
+         h.gpa.destroy(h);
+     }
+ };
+ 
+-/// Refuses images, params.json the family is not built for and a context it cannot hold; else loads and serves.
++/// Refuses params.json the family is not built for and a context it cannot hold; else loads and serves.
+ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+-    if (o.vision != null) {
+-        problem.* = vision_refusal;
+-        return null;
+-    }
+     if (try o.slideRefusal(a, "Macs")) |why| {
+         problem.* = why;
+         return null;
+@@ -63,9 +63,17 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
+     const h = try gpa.create(Host);
+     errdefer gpa.destroy(h);
+     h.gpa = gpa;
++    h.io = io;
+     h.model = model;
++    h.tower = if (o.vision != null) m5.metal_vision.Tower.init(gpa, model) catch |e| {
++        if (e == error.OutOfMemory) return e;
++        problem.* = try std.fmt.allocPrint(a, "mistral5: --vision cannot load the Pixtral tower ({s}); it needs the checkpoint's tower and a GPU with tensor units", .{@errorName(e)});
++        return null;
++    } else null;
++    errdefer if (h.tower) |t| t.deinit();
+     h.back = try m5.metal_lane.Lanes.init(gpa, model, streams, @intCast(window), o.drafts);
+     errdefer h.back.deinit();
++    h.back.tower = h.tower;
+     try h.back.time(io);
+     h.config = try lanes.Config.init(gpa, h.back.facts(), m5.metal_forward.max_rows, m5.metal_forward.max_rows - 1);
+     errdefer h.config.deinit(gpa);
+@@ -79,14 +87,30 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
+         .prefill_step = m5.metal_forward.max_rows,
+         .decode_share = o.decode_share,
+         .reasoning_optional = true,
++        .vision = if (o.vision) |v| .{ .ctx = h, .prepare = prepareImage, .image_token = m5.image.img, .markers = &markers, .image_tokens = v.image_tokens, .max_images = v.max_images, .image_share = v.image_share, .explain = m5.image.explain } else null,
+     });
+     try h.host.start();
+     const drafts = if (h.back.drafting()) "MTP drafts, depth 3" else "no drafts";
+-    std.log.info("mistral5: {d} streams of {d} positions, {s}", .{ streams, window, drafts });
++    std.log.info("mistral5: {d} streams of {d} positions, {s}{s}", .{ streams, window, drafts, if (h.tower != null) ", images" else "" });
+     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h };
+ }
+ 
+-test "mistral5: serve refuses images, params.json it is not built for, a context past it, and missing weights" {
++/// mistral-common's pixels, one piece a token row: the first carries the image, each row ends [IMG_BREAK] or [IMG_END].
++fn prepareImage(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
++    const h: *Host = @ptrCast(@alignCast(ctx));
++    const p = try m5.image.prepare(h.io, a, bytes, max_tokens);
++    const pieces = try a.alloc(api.Piece, p.grid.h);
++    for (pieces, 0..) |*pc, r| pc.* = .{
++        .pixels = if (r == 0) p.pixels else &.{},
++        .gh = p.gh,
++        .gw = p.gw,
++        .tokens = p.grid.w,
++        .after = if (r + 1 == p.grid.h) markers[2..3] else markers[1..2],
++    };
++    return .{ .pixels = &.{}, .gh = p.gh, .gw = p.gw, .tokens = p.grid.w * p.grid.h, .hash = p.hash, .pieces = pieces };
++}
++
++test "mistral5: serve refuses params.json it is not built for, a context past it, and missing weights" {
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+@@ -96,8 +120,6 @@ test "mistral5: serve refuses images, params.json it is not built for, a context
+     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+     try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = m5.fixture });
+     var why: []const u8 = "";
+-    try std.testing.expect((try open(a, a, io, .{ .dir = dir, .model_type = "mistral5", .vision = .{} }, &why)) == null);
+-    try std.testing.expectEqualStrings(vision_refusal, why);
+     try std.testing.expect((try open(a, a, io, .{ .dir = dir, .model_type = "mistral5", .context = 1 << 21 }, &why)) == null);
+     try std.testing.expectEqualStrings("--context 2097152 is outside NemoChonk-Nano's 1 to 1048576 tokens", why);
+     try std.testing.expect((try open(a, a, io, .{ .dir = dir, .model_type = "mistral5" }, &why)) == null);

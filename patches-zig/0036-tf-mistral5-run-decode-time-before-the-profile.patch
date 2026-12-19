@@ -1,0 +1,24 @@
+From 6db3b20f688aa94e1c196e669a32b5c8027cb11f Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 03:08:03 +1100
+Subject: [PATCH 36/47] tf-mistral5-run: decode time before the profile
+
+- the plain decode figure no longer includes the profiled tokens
+---
+ zig/tools/mistral5_run.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/tools/mistral5_run.zig b/zig/tools/mistral5_run.zig
+index d868c1ac2..b592b4db7 100644
+--- a/zig/tools/mistral5_run.zig
++++ b/zig/tools/mistral5_run.zig
+@@ -90,8 +90,8 @@ pub fn main(init: std.process.Init) !void {
+         if (args.stop == id.*) break;
+     }
+     new = new[0..made];
+-    if (args.profile > 0) try profile(&f, next, args.profile);
+     const decode = now(io) - t1;
++    if (args.profile > 0) try profile(&f, next, args.profile);
+     const per_token = if (made > 0) decode / @as(f64, @floatFromInt(made)) else 0;
+ 
+     std.debug.print("prompt {d} tokens, prefill {d:.3} s ({d}-row chunks)\n", .{ args.ids.len, prefill, args.chunk });

@@ -1,0 +1,10 @@
+*.pyc
+.venv/
+__pycache__/
+logs/
+models/
+packs/
+results/recon/download.log
+scripts/local.sh
+# DocVQA item images: 151 MiB, rebuilt by tools/evals/freeze_images.py, sha256 in items-docvqa.json
+results/evals/items/images/docvqa/

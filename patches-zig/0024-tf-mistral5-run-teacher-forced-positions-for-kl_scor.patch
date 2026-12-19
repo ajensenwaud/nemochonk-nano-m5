@@ -1,0 +1,227 @@
+From a923653dc9e40070a42b9fb6ae924f60146465dc Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:17:17 +1100
+Subject: [PATCH 24/47] tf-mistral5-run: teacher-forced positions for
+ kl_score.py, --stop
+
+- --rows/--positions/--top: one line a scored position, fp32 log-softmax over the vocabulary
+- --stop ends a decode at an id
+---
+ zig/tools/mistral5_positions.zig | 79 ++++++++++++++++++++++++++++++++
+ zig/tools/mistral5_run.zig       | 62 +++++++++++++++++++++++--
+ 2 files changed, 136 insertions(+), 5 deletions(-)
+ create mode 100644 zig/tools/mistral5_positions.zig
+
+diff --git a/zig/tools/mistral5_positions.zig b/zig/tools/mistral5_positions.zig
+new file mode 100644
+index 000000000..6984e48c7
+--- /dev/null
++++ b/zig/tools/mistral5_positions.zig
+@@ -0,0 +1,79 @@
++//! Teacher-forced log-probabilities for kl_score.py: one JSON line a scored position, from frozen rows of ids.
++const std = @import("std");
++const m5 = @import("mistral5_metal");
++
++/// One frozen row: {"row", "domain", "ids"} in a rows.jsonl line.
++pub const Row = struct { row: u32, domain: []const u8, ids: []const u32 };
++
++pub fn readRows(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]Row {
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 30));
++    var out: std.ArrayList(Row) = .empty;
++    var lines = std.mem.tokenizeScalar(u8, text, '\n');
++    while (lines.next()) |line| {
++        if (std.mem.trim(u8, line, " \r\t").len == 0) continue;
++        try out.append(a, try std.json.parseFromSliceLeaky(Row, a, line, .{ .ignore_unknown_fields = true }));
++    }
++    return out.items;
++}
++
++/// Each row from an empty stream, `chunk` ids a call; position p scores ids[p] by fp32 log-softmax of the prior logits.
++pub fn dump(a: std.mem.Allocator, io: std.Io, f: *m5.forward.Forward, rows: []const Row, chunk: u32, top: usize, path: []const u8) !void {
++    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
++    defer file.close(io);
++    const vocab = f.m.config.vocab;
++    var buf: std.Io.Writer.Allocating = .init(a);
++    const best = try a.alloc(Pick, top);
++    for (rows) |r| {
++        if (r.ids.len > f.st.capacity) return error.RowPastContext;
++        f.st.reset();
++        var at: usize = 0;
++        while (at < r.ids.len) {
++            const n = @min(chunk, r.ids.len - at);
++            const out = try f.step(r.ids[at..][0..n]);
++            for (0..n) |i| {
++                const p = at + i + 1;
++                if (p >= r.ids.len) break;
++                const logits = out.logits[i * vocab ..][0..vocab];
++                const lse = logSumExp(logits);
++                topK(logits, best);
++                const w = &buf.writer;
++                try w.print("{{\"row\": {d}, \"domain\": \"{s}\", \"pos\": {d}, \"true\": {d:.6}, \"top\": [", .{ r.row, r.domain, p, logits[r.ids[p]] - lse });
++                for (best, 0..) |b, k| try w.print("{s}[{d}, {d:.6}]", .{ if (k > 0) ", " else "", b.id, b.v - lse });
++                try w.writeAll("]}\n");
++            }
++            at += n;
++        }
++        try file.writeStreamingAll(io, buf.written());
++        buf.clearRetainingCapacity();
++        std.debug.print("row {d} ({s}): {d} positions\n", .{ r.row, r.domain, r.ids.len - 1 });
++    }
++}
++
++const Pick = struct { id: u32, v: f32 };
++
++/// log(sum(exp(x))) in fp32, summed in f64.
++fn logSumExp(x: []const f32) f32 {
++    const V = @Vector(16, f32);
++    var hi: f32 = -std.math.inf(f32);
++    for (x) |v| hi = @max(hi, v);
++    var sum: f64 = 0;
++    var i: usize = 0;
++    while (i + 16 <= x.len) : (i += 16) {
++        const v: V = x[i..][0..16].*;
++        sum += @reduce(.Add, @exp(v - @as(V, @splat(hi))));
++    }
++    while (i < x.len) : (i += 1) sum += @exp(x[i] - hi);
++    return hi + @as(f32, @floatCast(@log(sum)));
++}
++
++/// The `out.len` largest of `x`, largest first, the lower id on a tie.
++fn topK(x: []const f32, out: []Pick) void {
++    var n: usize = 0;
++    for (x, 0..) |v, id| {
++        if (n == out.len and !(v > out[n - 1].v)) continue;
++        var j = @min(n, out.len - 1);
++        while (j > 0 and v > out[j - 1].v) : (j -= 1) out[j] = out[j - 1];
++        out[j] = .{ .id = @intCast(id), .v = v };
++        n = @min(n + 1, out.len);
++    }
++}
+diff --git a/zig/tools/mistral5_run.zig b/zig/tools/mistral5_run.zig
+index 67562be33..d868c1ac2 100644
+--- a/zig/tools/mistral5_run.zig
++++ b/zig/tools/mistral5_run.zig
+@@ -1,12 +1,16 @@
+ //! Greedy decode on Mistral 5's Metal forward: prefill in chunks of up to 16 rows, then one token a call.
+ const std = @import("std");
+ const m5 = @import("mistral5_metal");
++const positions_dump = @import("mistral5_positions.zig");
+ 
+ const usage =
+-    \\usage: tf-mistral5-run <snapshot> (--ids 1,2599,... | --ref ref.json) [--new 16] [--chunk 16]
++    \\usage: tf-mistral5-run <snapshot> (--ids 1,2599,... | --ref ref.json) [--new 16] [--chunk 16] [--stop id]
+     \\                      [--context 4096] [--json out.json] [--logits out.f32]
++    \\       tf-mistral5-run <snapshot> --rows rows.jsonl --positions out.jsonl [--top 32] [--chunk 16]
++    \\  --profile N: after the decode, N more tokens with each stage on its own command buffer; GPU ms by stage
+     \\  --ref reads prompt_ids from a tools/ref dump; --json writes ids, top-20 logits a position and timings
+     \\  --logits writes every position's fp32 logits [positions, vocab], little-endian, for KL against another run
++    \\  --stop ends the decode after that id; --rows scores frozen rows teacher-forced, kl_score.py's position lines
+     \\
+ ;
+ 
+@@ -20,6 +24,11 @@ const Args = struct {
+     context: u32 = 4096,
+     json: ?[]const u8 = null,
+     logits: ?[]const u8 = null,
++    stop: ?u32 = null,
++    rows: ?[]const u8 = null,
++    positions: ?[]const u8 = null,
++    top: usize = 32,
++    profile: u32 = 0,
+ };
+ 
+ /// One position's record: the id fed there and the top 20 [id, logit] for the next token.
+@@ -42,6 +51,13 @@ pub fn main(init: std.process.Init) !void {
+     defer st.deinit();
+     var f = try m5.forward.Forward.init(m, &st);
+     defer f.deinit();
++    if (args.rows) |path| {
++        const rows = try positions_dump.readRows(a, io, path);
++        const t = now(io);
++        try positions_dump.dump(a, io, &f, rows, args.chunk, args.top, args.positions.?);
++        std.debug.print("{d} rows in {d:.1} s ({d}-row chunks) -> {s}\n", .{ rows.len, now(io) - t, args.chunk, args.positions.? });
++        return;
++    }
+     const vocab = m.config.vocab;
+     var positions: std.ArrayList(Position) = .empty;
+     var all: std.ArrayList(f32) = .empty;
+@@ -61,22 +77,27 @@ pub fn main(init: std.process.Init) !void {
+     const prefill = now(io) - t0;
+ 
+     // Decode: feed each new token, as the reference does, so every new token has its own position record.
+-    const new = try a.alloc(u32, args.new);
++    var new = try a.alloc(u32, args.new);
+     const t1 = now(io);
++    var made: usize = 0;
+     for (new) |*id| {
+         id.* = next;
+         const out = try f.step(&.{id.*});
+         try positions.append(a, record(id.*, out.logits[0..vocab]));
+         if (args.logits != null) try all.appendSlice(a, out.logits[0..vocab]);
+         next = out.ids[0];
++        made += 1;
++        if (args.stop == id.*) break;
+     }
++    new = new[0..made];
++    if (args.profile > 0) try profile(&f, next, args.profile);
+     const decode = now(io) - t1;
+-    const per_token = if (args.new > 0) decode / @as(f64, @floatFromInt(args.new)) else 0;
++    const per_token = if (made > 0) decode / @as(f64, @floatFromInt(made)) else 0;
+ 
+     std.debug.print("prompt {d} tokens, prefill {d:.3} s ({d}-row chunks)\n", .{ args.ids.len, prefill, args.chunk });
+     std.debug.print("new ids:", .{});
+     for (new) |id| std.debug.print(" {d}", .{id});
+-    std.debug.print("\ndecode {d:.1} ms a token over {d} tokens\n", .{ per_token * 1000, args.new });
++    std.debug.print("\ndecode {d:.1} ms a token over {d} tokens\n", .{ per_token * 1000, made });
+     if (args.json) |path| {
+         const text = try json(a, args, if (m.pack != null) "tfq pack" else "source", new, positions.items, prefill, per_token);
+         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text });
+@@ -88,6 +109,26 @@ pub fn main(init: std.process.Init) !void {
+     }
+ }
+ 
++/// `n` decode steps from `first`, each stage timed alone on the GPU; prints ms a token by stage, largest first.
++fn profile(f: *m5.forward.Forward, first: u32, n: u32) !void {
++    var p: m5.forward.Profile = .{};
++    f.prof = &p;
++    defer f.prof = null;
++    var next = first;
++    for (0..n) |_| next = (try f.step(&.{next})).ids[0];
++    var order: [m5.forward.Profile.max_stages]usize = undefined;
++    for (order[0..p.n], 0..) |*o, i| o.* = i;
++    std.mem.sort(usize, order[0..p.n], &p, struct {
++        fn gt(q: *const m5.forward.Profile, x: usize, y: usize) bool {
++            return q.seconds[x] > q.seconds[y];
++        }
++    }.gt);
++    var total: f64 = 0;
++    for (p.seconds[0..p.n]) |s| total += s;
++    std.debug.print("profile over {d} tokens: {d:.2} ms a token of GPU time, stages on their own command buffers\n", .{ n, total * 1e3 / @as(f64, @floatFromInt(n)) });
++    for (order[0..p.n]) |i| std.debug.print("  {s:<12} {d:8.3} ms  {d:5.1} %\n", .{ p.names[i], p.seconds[i] * 1e3 / @as(f64, @floatFromInt(n)), 100 * p.seconds[i] / total });
++}
++
+ fn parse(a: std.mem.Allocator, io: std.Io, argv: []const [:0]const u8) !Args {
+     if (argv.len < 2) return error.Usage;
+     var out: Args = .{ .snapshot = argv[1], .ids = &.{} };
+@@ -109,9 +150,20 @@ fn parse(a: std.mem.Allocator, io: std.Io, argv: []const [:0]const u8) !Args {
+             out.json = v;
+         } else if (std.mem.eql(u8, k, "--logits")) {
+             out.logits = v;
++        } else if (std.mem.eql(u8, k, "--stop")) {
++            out.stop = try std.fmt.parseInt(u32, v, 10);
++        } else if (std.mem.eql(u8, k, "--rows")) {
++            out.rows = v;
++        } else if (std.mem.eql(u8, k, "--positions")) {
++            out.positions = v;
++        } else if (std.mem.eql(u8, k, "--profile")) {
++            out.profile = try std.fmt.parseInt(u32, v, 10);
++        } else if (std.mem.eql(u8, k, "--top")) {
++            out.top = try std.fmt.parseInt(usize, v, 10);
+         } else return error.Usage;
+     }
+-    if (i != argv.len or out.ids.len == 0) return error.Usage;
++    if (i != argv.len or (out.rows == null) == (out.ids.len == 0) or (out.rows == null) != (out.positions == null)) return error.Usage;
++    if (out.top < 1) return error.Usage;
+     if (out.chunk < 1 or out.chunk > m5.forward.max_rows) return error.Usage;
+     if (out.ids.len + out.new > out.context) return error.ContextTooSmall;
+     return out;

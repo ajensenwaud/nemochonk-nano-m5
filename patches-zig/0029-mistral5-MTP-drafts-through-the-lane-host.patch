@@ -1,0 +1,478 @@
+From a75864d0c4b349eac292b91b220526f6d2665769 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:44:55 +1100
+Subject: [PATCH 29/47] mistral5: MTP drafts through the lane host
+
+- Lanes: a head a slot; facts .mtp, .speculate, 3 drafts, windows of 4 rows, measured window and head-step costs.
+- Prompt calls absorb each row whose next token is known; draft absorbs kept rows (or the prompt's last) and chains.
+- verify runs pending + held drafts as one window, each row drawn at its position; keep rolls back a prefix.
+- Sampled streams draw drafts with the stream's keyed sampler at the row's position; greedy chains stay on the GPU.
+- serve drafts by default for mistral5; --no-drafts serves plain.
+- Test (TF_M5_SNAPSHOT): lane-core drafted rounds give plain rounds' tokens, greedy and sampled, source and pack.
+---
+ zig/src/families/mistral5/metal_lane.zig | 228 +++++++++++++++++++----
+ zig/src/native/mistral5.zig              |  10 +-
+ zig/src/native/mistral5_drafts_test.zig  |  62 ++++++
+ 3 files changed, 263 insertions(+), 37 deletions(-)
+ create mode 100644 zig/src/native/mistral5_drafts_test.zig
+
+diff --git a/zig/src/families/mistral5/metal_lane.zig b/zig/src/families/mistral5/metal_lane.zig
+index 97362b23c..c26b23242 100644
+--- a/zig/src/families/mistral5/metal_lane.zig
++++ b/zig/src/families/mistral5/metal_lane.zig
+@@ -1,19 +1,35 @@
+-//! Mistral 5 behind the lane core: a slot (state and forward scratch) a stream, prompt rows run 16 at most a call.
++//! Mistral 5 behind the lane core: a slot a stream; with the MTP head, rounds verify, keep a prefix, then draft.
+ const std = @import("std");
+ const lanes = @import("lanes");
+ const model = @import("metal_model.zig");
+ const fwd = @import("metal_forward.zig");
+-const State = @import("metal_state.zig").State;
++const mtp = @import("metal_mtp.zig");
++const state = @import("metal_state.zig");
++const State = state.State;
++const D = @import("metal_glue.zig").dim;
+ const be = lanes.backend;
+ const Stream = lanes.Stream;
+ 
+-/// One stream's state and forward scratch; `rows` is its last call's, whose last row gives the next draw.
++/// Conditional acceptance by depth until a stream has its own, from tools/ref's six prompts (0.79, 0.53, 0.37).
++const draft_prior = [_]f64{ 0.79, 0.67, 0.7 };
++
++/// One stream's state, forward scratch and head; `rows` is its last call's, whose rows give the draws.
+ const Slot = struct {
+     st: State,
+     f: fwd.Forward,
++    head: ?mtp.Head = null,
+     stream: ?*Stream = null,
+     at: usize = 0,
+     rows: u32 = 0,
++    /// Drafts the head holds for the next window.
++    held: [mtp.max_depth]u32 = undefined,
++    held_n: u32 = 0,
++
++    fn deinit(s: *Slot) void {
++        if (s.head) |*h| h.deinit();
++        s.f.deinit();
++        s.st.deinit();
++    }
+ };
+ 
+ pub const Lanes = struct {
+@@ -24,24 +40,30 @@ pub const Lanes = struct {
+     /// The sampler's candidates, the whole vocabulary (engine thread only).
+     values: []f64,
+     ids: []u64,
++    /// Window ms by rows and one chained head step, timed at load (`time`); empty until then.
++    costs: [state.max_window]lanes.config.Cost = undefined,
++    timed: bool = false,
++    head_ms: f64 = 0,
+ 
+-    /// `streams` slots of `capacity` positions each.
+-    pub fn init(gpa: std.mem.Allocator, m: *const model.Model, streams: u32, capacity: u32) !*Lanes {
++    /// `streams` slots of `capacity` positions each; `drafts` loads the MTP head when the checkpoint has one.
++    pub fn init(gpa: std.mem.Allocator, m: *const model.Model, streams: u32, capacity: u32, drafts: bool) !*Lanes {
+         const l = try gpa.create(Lanes);
+         errdefer gpa.destroy(l);
+         l.* = .{ .gpa = gpa, .m = m, .slots = try gpa.alloc(Slot, streams), .capacity = capacity, .values = &.{}, .ids = &.{} };
+         errdefer gpa.free(l.slots);
+         var made: usize = 0;
+-        errdefer for (l.slots[0..made]) |*s| {
+-            s.f.deinit();
+-            s.st.deinit();
+-        };
++        errdefer for (l.slots[0..made]) |*s| s.deinit();
+         for (l.slots) |*s| {
+             s.* = .{ .st = try State.init(m.device, &m.config, capacity), .f = undefined };
+             s.f = fwd.Forward.init(m, &s.st) catch |e| {
+                 s.st.deinit();
+                 return e;
+             };
++            if (drafts and m.w.mtp != null) s.head = mtp.Head.init(&s.f) catch |e| {
++                s.f.deinit();
++                s.st.deinit();
++                return e;
++            };
+             made += 1;
+         }
+         l.values = try gpa.alloc(f64, m.config.vocab);
+@@ -52,22 +74,31 @@ pub const Lanes = struct {
+     }
+ 
+     pub fn deinit(l: *Lanes) void {
+-        for (l.slots) |*s| {
+-            s.f.deinit();
+-            s.st.deinit();
+-        }
++        for (l.slots) |*s| s.deinit();
+         l.gpa.free(l.slots);
+         l.gpa.free(l.values);
+         l.gpa.free(l.ids);
+         l.gpa.destroy(l);
+     }
+ 
+-    /// One row a stream a call, each stream its own forward: no drafts, no shared windows, every row exact.
++    pub fn drafting(l: *const Lanes) bool {
++        return l.slots.len > 0 and l.slots[0].head != null;
++    }
++
++    /// Each stream its own forward. With the head: windows of up to 4 rows, each row's bits a one-row step's.
+     pub fn facts(l: *const Lanes) lanes.Model {
++        const d = l.drafting();
+         return .{
+             .limit_shared_drafts = true,
+-            .exact_width = 1,
++            .exact_width = if (d) state.max_window else 1,
+             .copy_drafts = false,
++            .mtp = d,
++            .speculate = d,
++            .speculate_early = false,
++            .draft_prior = if (d) &draft_prior else &.{},
++            .drafts = if (d) mtp.max_depth else 1,
++            .window_costs = if (l.timed) &l.costs else &.{},
++            .mtp_step_ms = l.head_ms,
+             .hidden_rows = false,
+             .batch_rows = fwd.max_rows,
+             .max_streams = @intCast(l.slots.len),
+@@ -104,13 +135,15 @@ pub const Lanes = struct {
+     fn open(l: *Lanes, s: *Stream) !*Slot {
+         const ids = s.prompt();
+         if (ids.len == 0) return error.EmptyPrompt;
+-        if (ids.len + s.max_new + 1 > l.capacity) return error.Mistral5ContextFull;
++        if (ids.len + s.max_new + state.max_window > l.capacity) return error.Mistral5ContextFull;
+         for (ids) |id| if (id >= l.m.config.vocab) return error.TokenOutsideVocabulary;
+         for (l.slots) |*slot| if (slot.stream == null) {
+             slot.st.clear();
++            if (slot.head) |*h| h.pos = 0;
+             slot.stream = s;
+             slot.at = 0;
+             slot.rows = 0;
++            slot.held_n = 0;
+             s.cached = 0;
+             s.fill_at.store(0, .monotonic);
+             return slot;
+@@ -122,7 +155,7 @@ pub const Lanes = struct {
+         while (!try prefillStep(ptr, s, 0)) {}
+     }
+ 
+-    /// One call of the prompt pass: up to 16 rows, fewer when the host caps them; true once the prompt is in.
++    /// One prompt call of up to 16 rows (fewer when capped); the head absorbs each row whose next token is known.
+     fn prefillStep(ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool {
+         const l = cast(ptr);
+         const slot = l.slotOf(s) catch try l.open(s);
+@@ -132,6 +165,10 @@ pub const Lanes = struct {
+         const cap: usize = if (max_rows == 0) fwd.max_rows else @min(max_rows, fwd.max_rows);
+         const n = @min(cap, ids.len - slot.at);
+         _ = try slot.f.step(ids[slot.at..][0..n]);
++        if (slot.head) |*h| {
++            const known = if (slot.at + n == ids.len) n - 1 else n;
++            try h.draft(slot.f.ref(.head_y), ids[slot.at + 1 ..][0..known], &.{}, null);
++        }
+         slot.at += n;
+         slot.rows = @intCast(n);
+         s.fill_at.store(@intCast(slot.at), .monotonic);
+@@ -142,7 +179,7 @@ pub const Lanes = struct {
+         const l = cast(ptr);
+         const slot = try l.slotOf(s);
+         if (position != slot.st.pos) return error.InvalidMistral5Position;
+-        return l.draw(slot, s.sampling, position);
++        return l.draw(slot, slot.rows - 1, s.sampling, position);
+     }
+ 
+     fn queue(ptr: *anyopaque, s: *Stream, feed: be.Feed, position: u64) anyerror!u64 {
+@@ -155,7 +192,7 @@ pub const Lanes = struct {
+         };
+         _ = try slot.f.step(&.{token});
+         slot.rows = 1;
+-        return l.draw(slot, s.sampling, position);
++        return l.draw(slot, 0, s.sampling, position);
+     }
+ 
+     /// A drawn token's handle is the token itself.
+@@ -164,28 +201,70 @@ pub const Lanes = struct {
+         return @intCast(handle);
+     }
+ 
+-    /// Each stream's one-row window on its own forward, drawn at its position.
++    /// Each stream's window (pending row, held drafts, host drafts) on its own forward, each row drawn at its position.
+     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+         const l = cast(ptr);
+         if (windows.len != out.len) return error.InvalidMistral5Windows;
+         for (windows, out) |w, o| {
+-            if (w.rows() != 1 or w.parents != null or w.masks.len != 0) return error.UnsupportedMistral5Window;
++            if (w.parents != null or w.masks.len != 0 or w.early) return error.UnsupportedMistral5Window;
+             const slot = try l.slotOf(w.stream);
+-            if (w.positions.len != 1 or w.positions[0] != slot.st.pos + 1) return error.InvalidMistral5Position;
+-            if (o.sampled.len != 1 or o.drafts.len != 0) return error.InvalidMistral5Outputs;
+-            _ = try slot.f.step(&.{w.pending});
+-            slot.rows = 1;
+-            o.sampled[0] = @intCast(try l.draw(slot, w.stream.sampling, w.positions[0]));
++            const rows = w.rows();
++            if (rows > state.max_window or w.held > slot.held_n) return error.UnsupportedMistral5Window;
++            if (o.sampled.len != rows or o.drafts.len != rows - 1) return error.InvalidMistral5Outputs;
++            var toks: [state.max_window]u32 = undefined;
++            toks[0] = w.pending;
++            @memcpy(toks[1..][0..w.held], slot.held[0..w.held]);
++            @memcpy(toks[1 + w.held ..][0..w.tokens.len], w.tokens);
++            for (w.positions, 0..) |p, r| if (p != slot.st.pos + 1 + r) return error.InvalidMistral5Position;
++            _ = if (rows == 1) try slot.f.step(toks[0..1]) else try slot.f.window(toks[0..rows]);
++            slot.rows = @intCast(rows);
++            slot.held_n = 0;
++            @memcpy(o.drafts, toks[1..rows]);
++            for (o.sampled, w.positions, 0..) |*t, p, r| t.* = @intCast(try l.draw(slot, @intCast(r), w.stream.sampling, p));
+         }
+     }
+ 
+-    /// One-row windows keep their row: nothing rolls back.
+-    fn keep(_: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
+-        for (windows, paths) |w, path| if (w.rows() != 1 or path.len != 1 or path[0] != 0) return error.UnsupportedMistral5Window;
++    /// Each window rolled back to its kept prefix.
++    fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
++        const l = cast(ptr);
++        for (windows, paths) |w, path| {
++            for (path, 0..) |r, i| if (r != i) return error.UnsupportedMistral5Window;
++            const slot = try l.slotOf(w.stream);
++            if (path.len == 0 or path.len > slot.rows) return error.UnsupportedMistral5Window;
++            if (path.len < slot.rows) try slot.st.keep(@intCast(path.len)) else slot.st.last = null;
++        }
+     }
+ 
+-    fn draft(_: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+-        for (requests) |r| if (r.depth != 0) return error.Mistral5HasNoDraftHead;
++    /// The head absorbs each stream's kept rows (or the prompt's last row and the first token), then holds drafts.
++    fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
++        const l = cast(ptr);
++        for (requests) |r| {
++            if (r.early or r.lanes != null) return error.UnsupportedMistral5Draft;
++            const slot = try l.slotOf(r.stream);
++            const h = if (slot.head) |*x| x else return error.Mistral5HasNoDraftHead;
++            var one: [1]u32 = undefined;
++            const follow: []const u32 = if (r.rows) |path| blk: {
++                for (path, 0..) |x, i| if (x != i) return error.UnsupportedMistral5Draft;
++                if (path.len != r.follow.len) return error.InvalidMistral5Draft;
++                break :blk r.follow;
++            } else blk: {
++                one[0] = switch (r.first orelse return error.InvalidMistral5Draft) {
++                    .value => |v| v,
++                    .handle => |x| try read(ptr, x),
++                };
++                break :blk &one;
++            };
++            // the kept rows are the last call's first rows; the prompt's last row is its last
++            const from: u32 = if (r.rows == null) slot.rows - 1 else 0;
++            if (h.pos + follow.len != slot.st.pos) return error.Mistral5HeadOutOfStep;
++            var y = slot.f.ref(.head_y);
++            y.off += @as(usize, from) * D * 2;
++            const n = @min(r.depth, mtp.max_depth);
++            var by: Keyed = .{ .l = l, .s = undefined, .position = r.position };
++            const pick: ?mtp.Pick = if (r.stream.sampling) |s| if (s.temperature > 0) by.pick(s) else null else null;
++            try h.draft(y, follow, slot.held[0..n], pick);
++            slot.held_n = n;
++        }
+     }
+ 
+     fn release(ptr: *anyopaque, s: *Stream) void {
+@@ -194,19 +273,98 @@ pub const Lanes = struct {
+         slot.stream = null;
+         slot.at = 0;
+         slot.rows = 0;
++        slot.held_n = 0;
+     }
+ 
+-    /// The next token from the slot's last row: the GPU's greedy pick, else the shared keyed sampler on its logits.
+-    fn draw(l: *Lanes, slot: *Slot, sampling: ?lanes.Sampling, position: u64) !u64 {
+-        const row = slot.rows - 1;
++    /// The next token from row `row` of the slot's last call: the GPU's greedy pick, else the keyed sampler.
++    fn draw(l: *Lanes, slot: *Slot, row: u32, sampling: ?lanes.Sampling, position: u64) !u64 {
+         const greedy = slot.f.host(u32, .out_ids)[row];
+         const s = sampling orelse return greedy;
+         if (s.temperature <= 0) return greedy;
+         const vocab = l.m.config.vocab;
+-        for (l.values, slot.f.host(f32, .logits)[row * vocab ..][0..vocab]) |*v, x| {
++        return l.choose(slot.f.host(f32, .logits)[row * vocab ..][0..vocab], position, s);
++    }
++
++    /// The shared keyed sampler on fp32 logits.
++    fn choose(l: *Lanes, logits: []const f32, position: u64, s: lanes.Sampling) !u64 {
++        for (l.values, logits) |*v, x| {
+             if (!std.math.isFinite(x)) return error.NonfiniteMistral5Logits;
+             v.* = x;
+         }
+         return lanes.sampling.choose(l.gpa, l.values, l.ids, position, s);
+     }
++
++    /// Times windows of 1-4 rows and a chained head step on slot 0 (free), for the cost rule; before serving.
++    pub fn time(l: *Lanes, io: std.Io) !void {
++        if (!l.drafting() or l.capacity < 128) return;
++        const slot = &l.slots[0];
++        const h = &slot.head.?;
++        defer {
++            slot.st.clear();
++            h.pos = 0;
++        }
++        var prompt: [64]u32 = undefined;
++        for (&prompt, 0..) |*t, i| t.* = @intCast(1000 + 7 * i);
++        slot.st.clear();
++        h.pos = 0;
++        var at: usize = 0;
++        while (at < prompt.len) : (at += fwd.max_rows) {
++            _ = try slot.f.step(prompt[at..][0..fwd.max_rows]);
++            const known: usize = if (at + fwd.max_rows == prompt.len) fwd.max_rows - 1 else fwd.max_rows;
++            try h.draft(slot.f.ref(.head_y), prompt[at + 1 ..][0..known], &.{}, null);
++        }
++        var out: [mtp.max_depth]u32 = undefined;
++        var toks: [state.max_window]u32 = @splat(prompt[0]);
++        for (&l.costs, 1..) |*c, w| {
++            var best: f64 = std.math.inf(f64);
++            for (0..3) |_| {
++                const t0 = std.Io.Timestamp.now(io, .awake);
++                _ = if (w == 1) try slot.f.step(toks[0..1]) else try slot.f.window(toks[0..w]);
++                best = @min(best, ms(io, t0));
++                if (w > 1) try slot.st.keep(1);
++                // the head absorbs the kept row and drafts as the round's draft call would
++                try h.draft(slot.f.ref(.head_y), toks[0..1], out[0..1], null);
++                h.pos -= 1;
++            }
++            c.* = .{ .width = @intCast(w), .ms = best };
++        }
++        var one: f64 = std.math.inf(f64);
++        var deep: f64 = std.math.inf(f64);
++        for (0..3) |_| {
++            _ = try slot.f.step(toks[0..1]);
++            var t0 = std.Io.Timestamp.now(io, .awake);
++            try h.draft(slot.f.ref(.head_y), toks[0..1], out[0..1], null);
++            one = @min(one, ms(io, t0));
++            h.pos -= 1;
++            t0 = std.Io.Timestamp.now(io, .awake);
++            try h.draft(slot.f.ref(.head_y), toks[0..1], out[0..], null);
++            deep = @min(deep, ms(io, t0));
++        }
++        l.head_ms = @max(0.1, (deep - one) / @as(f64, mtp.max_depth - 1));
++        l.timed = true;
++        std.log.info("mistral5: windows of 1-4 rows {d:.1} / {d:.1} / {d:.1} / {d:.1} ms, head step {d:.2} ms (first {d:.2})", .{
++            l.costs[0].ms, l.costs[1].ms, l.costs[2].ms, l.costs[3].ms, l.head_ms, one,
++        });
++    }
++};
++
++/// The keyed sampler drawing a stream's drafts: draft j at the position its window row is drawn at.
++const Keyed = struct {
++    l: *Lanes,
++    s: lanes.Sampling,
++    position: u64,
++
++    fn pick(k: *Keyed, s: lanes.Sampling) mtp.Pick {
++        k.s = s;
++        return .{ .ctx = k, .call = call };
++    }
++
++    fn call(ctx: *anyopaque, logits: []const f32, j: u32) anyerror!u32 {
++        const k: *Keyed = @ptrCast(@alignCast(ctx));
++        return @intCast(try k.l.choose(logits, k.position + j, k.s));
++    }
+ };
++
++fn ms(io: std.Io, t0: std.Io.Timestamp) f64 {
++    return @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
++}
+diff --git a/zig/src/native/mistral5.zig b/zig/src/native/mistral5.zig
+index 0df028f89..d08f90373 100644
+--- a/zig/src/native/mistral5.zig
++++ b/zig/src/native/mistral5.zig
+@@ -64,8 +64,9 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
+     errdefer gpa.destroy(h);
+     h.gpa = gpa;
+     h.model = model;
+-    h.back = try m5.metal_lane.Lanes.init(gpa, model, streams, @intCast(window));
++    h.back = try m5.metal_lane.Lanes.init(gpa, model, streams, @intCast(window), o.drafts);
+     errdefer h.back.deinit();
++    try h.back.time(io);
+     h.config = try lanes.Config.init(gpa, h.back.facts(), m5.metal_forward.max_rows, m5.metal_forward.max_rows - 1);
+     errdefer h.config.deinit(gpa);
+     h.clock = .{ .io = io };
+@@ -80,7 +81,8 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
+         .reasoning_optional = true,
+     });
+     try h.host.start();
+-    std.log.info("mistral5: {d} streams of {d} positions", .{ streams, window });
++    const drafts = if (h.back.drafting()) "MTP drafts, depth 3" else "no drafts";
++    std.log.info("mistral5: {d} streams of {d} positions, {s}", .{ streams, window, drafts });
+     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h };
+ }
+ 
+@@ -105,3 +107,7 @@ test "mistral5: serve refuses images, params.json it is not built for, a context
+     try std.testing.expect((try open(a, a, io, .{ .dir = dir, .model_type = "mistral5" }, &why)) == null);
+     try std.testing.expectEqualStrings("mistral5: params.json dim is 4096; the Metal family is built for 3072", why);
+ }
++
++test {
++    _ = @import("mistral5_drafts_test.zig");
++}
+diff --git a/zig/src/native/mistral5_drafts_test.zig b/zig/src/native/mistral5_drafts_test.zig
+new file mode 100644
+index 000000000..177dbd4c7
+--- /dev/null
++++ b/zig/src/native/mistral5_drafts_test.zig
+@@ -0,0 +1,62 @@
++//! Drafted rounds through the lane core on the checkpoint or pack TF_M5_SNAPSHOT names: the same tokens as plain.
++const std = @import("std");
++const tf = @import("tensorfold");
++const m5 = tf.mistral5;
++const lanes = tf.lanes;
++
++const testing = std.testing;
++const a = testing.allocator;
++/// tools/ref's python prompt (drafts_python.json): its drafts land often, so rounds keep 1-4 rows.
++const python = [_]u32{
++    1,      2884,  36984, 86721, 1115,  175646, 1115,  1058,   3381,  40651, 15884, 50618,  1044,  2105,
++    109401, 5130,  3381,  40651, 15884, 50618,  1044,  2105,   16614, 1708,  1284,  19475,  87152, 115124,
++    24142,  58291, 1413,  1919,  4360,  33493,  1834,  4106,   56731, 1284,  1784,  1913,   58291, 1708,
++    1358,   1919,  13760, 1284,  58291, 1354,   33493, 175646, 1115,  1044,  4173,  102273, 45505, 1058,
++    45505,  1091,  1048,  9506,  1284,  69295,  1354,  1638,   31681, 1115,  1091,  1048,   37385, 1284,
++    1476,   4106,  1044,  3208,  1320,  58291,  1091,  1049,   1058,  33237, 1358,  5950,   17680, 1044,
++    5950,   21486, 1354,  69295, 26515, 1049,   1881,  1358,   1784,  4106,  9076,  5950,   21486, 1708,
++};
++
++const Run = struct { ids: []u32, drafted: u64, accepted: u64 };
++
++/// `new` tokens after `prompt` through the lane core, with or without the head; `sampling` null is greedy.
++fn run(m: *m5.metal_model.Model, prompt: []const u32, new: u32, drafts: bool, sampling: ?lanes.Sampling) !Run {
++    const back = try m5.metal_lane.Lanes.init(a, m, 1, 1024, drafts);
++    defer back.deinit();
++    try back.time(testing.io);
++    try testing.expectEqual(drafts, back.drafting());
++    var cfg = try lanes.Config.init(a, back.facts(), m5.metal_forward.max_rows, m5.metal_forward.max_rows - 1);
++    defer cfg.deinit(a);
++    var clock: lanes.backend.WallClock = .{ .io = testing.io };
++    var core = lanes.Engine.init(a, &cfg, back.backend(), clock.clock());
++    defer core.deinit();
++    var s = try lanes.Stream.init(a, .{ .id = "m5", .prompt = prompt, .max_new = new, .eos = &.{}, .sampling = sampling, .drafts = drafts });
++    defer s.deinit(a);
++    try core.addStream(&s);
++    while (!s.finished) try core.step();
++    return .{ .ids = try a.dupe(u32, s.emitted()), .drafted = s.drafted, .accepted = s.accepted };
++}
++
++// Unset TF_M5_SNAPSHOT skips. Greedy and sampled streams draft through the lane core and keep plain's tokens.
++test "mistral5 lanes: drafted rounds give plain rounds' tokens, greedy and sampled" {
++    const dir = testing.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    var why: []const u8 = "";
++    const m = m5.metal_model.Model.open(a, testing.io, dir, &why) catch |e| {
++        std.debug.print("open {s}: {s}\n", .{ dir, why });
++        return e;
++    };
++    defer m.close();
++    const new = 48;
++    for ([_]?lanes.Sampling{ null, .{ .seed = 7, .temperature = 0.8 } }) |sampling| {
++        const plain = try run(m, &python, new, false, sampling);
++        defer a.free(plain.ids);
++        const drafted = try run(m, &python, new, true, sampling);
++        defer a.free(drafted.ids);
++        std.debug.print("{s}: {d} tokens; drafted rounds kept {d} of {d} drafts\n", .{
++            if (sampling == null) "greedy" else "sampled", drafted.ids.len, drafted.accepted, drafted.drafted,
++        });
++        try testing.expectEqualSlices(u32, plain.ids, drafted.ids);
++        try testing.expectEqual(@as(usize, new), drafted.ids.len);
++        try testing.expect(drafted.drafted > 0);
++    }
++}

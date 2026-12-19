@@ -1,0 +1,580 @@
+From 0e76ba4fde1e6679fbe8e841e4128f1bfd3487f2 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:51:58 +1100
+Subject: [PATCH 15/47] mistral5: tekken.json text, chat and tool calls in the
+ server
+
+- mistral_text.zig: Tekken encode/decode, mistral-common chat as segments, think tokens as <think>/</think>
+- hf_text.zig: a checkpoint with tekken.json loads it, like Kimi's native text
+- tool_mistral.zig: [TOOL_CALLS]name[ARGS]{json} rewritten as DSML; tool_lfm2.dsml chains it
+- chat.zig is the server's mistral5_chat module; its tests run as a module of their own
+- test-mistral5-server: the text and tool-call tests from the server's unit tests
+---
+ zig/build/metal_server.zig              |   7 +-
+ zig/build/server.zig                    |   1 +
+ zig/src/families/mistral5/chat_test.zig |   4 +
+ zig/src/families/mistral5/mistral5.zig  |   4 -
+ zig/src/server/hf_text.zig              |  20 +-
+ zig/src/server/mistral_text.zig         | 244 ++++++++++++++++++++++++
+ zig/src/server/root.zig                 |   2 +
+ zig/src/server/tool_lfm2.zig            |  11 +-
+ zig/src/server/tool_mistral.zig         |  97 ++++++++++
+ 9 files changed, 379 insertions(+), 11 deletions(-)
+ create mode 100644 zig/src/server/mistral_text.zig
+ create mode 100644 zig/src/server/tool_mistral.zig
+
+diff --git a/zig/build/metal_server.zig b/zig/build/metal_server.zig
+index 00ab129b8..d8b6cd699 100644
+--- a/zig/build/metal_server.zig
++++ b/zig/build/metal_server.zig
+@@ -104,9 +104,14 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
+     const m5_family = b.createModule(.{ .root_source_file = b.path("zig/src/families/mistral5/mistral5.zig"), .target = target, .optimize = .Debug, .link_libc = true, .imports = &.{.{ .name = "core", .module = core }} });
+     const m5_host = b.createModule(.{ .root_source_file = b.path("zig/src/native/mistral5.zig"), .target = target, .optimize = .Debug, .link_libc = true, .imports = &.{ .{ .name = "engine_api", .module = api }, .{ .name = "tensorfold", .module = engine } } });
+     const mistral5 = b.step("test-mistral5", "Mistral 5's params.json, weight map, info and serve refusal, without a device");
+-    for ([_]*std.Build.Module{ m5_family, m5_host }) |module| mistral5.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
++    // its chat prompt (the server's mistral5_chat module) against mistral-common, a module of its own
++    const m5_chat = b.createModule(.{ .root_source_file = b.path("zig/src/families/mistral5/chat_test.zig"), .target = target, .optimize = .Debug, .link_libc = true, .imports = &.{.{ .name = "core", .module = core }} });
++    for ([_]*std.Build.Module{ m5_family, m5_host, m5_chat }) |module| mistral5.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+     // its Metal kernels against host references on this Mac's GPU (the engine's own test target reaches every family)
+     const m5_metal = b.createModule(.{ .root_source_file = b.path("zig/src/families/mistral5/metal_tests.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "metal", .module = engine.import_table.get("metal").? }, .{ .name = "kernel_sources", .module = engine.import_table.get("kernel_sources").? } } });
++    // its server text (tekken.json, mistral-common's chat) and tool-call rewrite, from the server's unit tests
++    const m5_server = b.addTest(.{ .root_module = server_tests, .filters = &.{ "mistral text:", "tool_mistral:", "tool_lfm2:" } });
++    b.step("test-mistral5-server", "Mistral 5's server text and tool calls, without a device").dependOn(&b.addRunArtifact(m5_server).step);
+     b.step("test-mistral5-metal", "Mistral 5's Metal kernels against host references on this Mac's GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m5_metal })).step);
+     // its greedy dev runner over the Metal forward (zig/tools/mistral5_run.zig), installed as tf-mistral5-run
+     const m5_forward = b.createModule(.{ .root_source_file = b.path("zig/src/families/mistral5/metal.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "metal", .module = engine.import_table.get("metal").? }, .{ .name = "kernel_sources", .module = engine.import_table.get("kernel_sources").? } } });
+diff --git a/zig/build/server.zig b/zig/build/server.zig
+index 37567a52e..abc6a5a26 100644
+--- a/zig/build/server.zig
++++ b/zig/build/server.zig
+@@ -98,6 +98,7 @@ pub fn addTo(
+     }));
+     m.addImport("uocr_chat", b.createModule(.{ .root_source_file = b.path("zig/src/families/uocr/chat.zig"), .target = target, .optimize = optimize }));
+     m.addImport("ernie5_5_chat", b.createModule(.{ .root_source_file = b.path("zig/src/families/ernie5_5/chat.zig"), .target = target, .optimize = optimize }));
++    m.addImport("mistral5_chat", b.createModule(.{ .root_source_file = b.path("zig/src/families/mistral5/chat.zig"), .target = target, .optimize = optimize }));
+     // the engines' own ZONOS3 family when the build has one (a file belongs to one module), else its host half alone
+     if (if (m.import_table.get("native_engines")) |engines| engines.import_table.get("zonos3") else null) |zonos3| {
+         const source = b.addWriteFiles().add("zonos_request.zig",
+diff --git a/zig/src/families/mistral5/chat_test.zig b/zig/src/families/mistral5/chat_test.zig
+index 26b6c15af..4eeb337c7 100644
+--- a/zig/src/families/mistral5/chat_test.zig
++++ b/zig/src/families/mistral5/chat_test.zig
+@@ -5,6 +5,10 @@ const Tekken = @import("core").tokenizer.mistral_tekken.Tekken;
+ const Value = std.json.Value;
+ const testing = std.testing;
+ 
++test {
++    _ = @import("chat_json.zig");
++}
++
+ const settings: chat.Settings = .{ .efforts = &.{ "low", "high", "max" }, .default_effort = "high", .json_schema = true };
+ 
+ /// The pieces joined, as mistral-common's `Tokenized.text` spells the prompt.
+diff --git a/zig/src/families/mistral5/mistral5.zig b/zig/src/families/mistral5/mistral5.zig
+index a921770d6..75c7c085f 100644
+--- a/zig/src/families/mistral5/mistral5.zig
++++ b/zig/src/families/mistral5/mistral5.zig
+@@ -2,8 +2,6 @@
+ pub const config = @import("config.zig");
+ pub const weights = @import("weights.zig");
+ pub const info = @import("info.zig");
+-/// The chat prompt as mistral-common builds it, for the server's Tekken text (server/mistral_text.zig).
+-pub const chat = @import("chat.zig");
+ /// NemoChonk-Nano's own params.json, for admission tests.
+ pub const fixture = @import("config_test.zig").fixture;
+ 
+@@ -11,6 +9,4 @@ test {
+     _ = info;
+     _ = @import("config_test.zig");
+     _ = @import("weights_test.zig");
+-    _ = @import("chat_json.zig");
+-    _ = @import("chat_test.zig");
+ }
+diff --git a/zig/src/server/hf_text.zig b/zig/src/server/hf_text.zig
+index 5ee3e1cdf..74d725d98 100644
+--- a/zig/src/server/hf_text.zig
++++ b/zig/src/server/hf_text.zig
+@@ -5,6 +5,7 @@ const template = @import("template");
+ const json = @import("json");
+ const model_text = @import("model_text.zig");
+ const KimiText = @import("kimi_text.zig").KimiText;
++const mistral_text = @import("mistral_text.zig");
+ const dsv41_chat = @import("dsv41_chat");
+ const dsv41 = if (@hasDecl(dsv41_chat, "template")) dsv41_chat.template else dsv41_chat;
+ const Value = json.Value;
+@@ -52,6 +53,7 @@ pub const HfText = struct {
+     arena: std.heap.ArenaAllocator,
+     tok: tokenizer.Tokenizer,
+     native_kimi: ?*KimiText = null,
++    native_mistral: ?*mistral_text.MistralText = null, // tekken.json and mistral-common's chat (mistral_text.zig)
+     source: []const u8 = "",
+     release_tokenizer_json: ?[]const u8 = null,
+     native_deepseek: bool = false,
+@@ -92,6 +94,19 @@ pub const HfText = struct {
+             };
+             return t;
+         };
++        const probed = if (probe == .object) if (probe.object.get("model_type")) |k| (if (k == .string) k.string else "") else "" else "";
++        if (mistral_text.wanted(io, a, dir, probed)) {
++            if (template_override != null) {
++                problem.* = "Mistral 5 renders chat as mistral-common does; --chat-template is unsupported";
++                return error.Load;
++            }
++            t.native_mistral = mistral_text.MistralText.load(gpa, io, dir) catch |err| {
++                if (err == error.OutOfMemory) return err;
++                problem.* = try std.fmt.allocPrint(pa, "cannot load tekken.json ({s})", .{@errorName(err)});
++                return error.Load;
++            };
++            return t;
++        }
+         const opened = try files.openTextTokenizer(io, a, gpa, try @import("zonos_request").release.tokenizerAt(a, io, dir), dir, probe, pa, problem);
+         t.tok = opened.tok;
+         t.release_tokenizer_json = if (opened.release) |b| b.json else null;
+@@ -200,7 +215,7 @@ pub const HfText = struct {
+     pub fn deinit(t: *HfText) void {
+         if (t.compiled) |*c| c.deinit();
+         if (t.tool_compiled) |*c| c.deinit();
+-        if (t.native_kimi) |kimi| kimi.deinit() else t.tok.deinit();
++        if (t.native_kimi) |kimi| kimi.deinit() else if (t.native_mistral) |m| m.deinit() else t.tok.deinit();
+         t.arena.deinit();
+         t.gpa.destroy(t);
+     }
+@@ -229,6 +244,7 @@ pub const HfText = struct {
+ 
+     pub fn text(t: *HfText) model_text.Text {
+         if (t.native_kimi) |kimi| return kimi.text();
++        if (t.native_mistral) |m| return m.text();
+         return .{ .exact_token_bytes = if (t.tok.decoder) |*d| d.tokenLocal() else false, .native_deepseek = t.native_deepseek and t.compiled == null, .native_inkling2 = t.native_inkling2 and (t.compiled != null or t.tool_compiled != null), .positional_without_tools = t.positional_without_tools, .positional_with_tools = t.positional_with_tools, .native_ernie = @import("hf_marks.zig").ernieActive(&t.tok), .deferred_native = @import("deferred_tools.zig").native(if (t.tool_source.len > 0) t.tool_source else t.source), .ctx = t, .vtable = &.{
+             .encode = encodeFn,
+             .decode = decodeFn,
+@@ -251,6 +267,7 @@ pub const HfText = struct {
+     }
+ 
+     pub fn identity(t: *const HfText, a: Allocator) Allocator.Error![32]u8 {
++        if (t.native_mistral) |m| return m.identity();
+         return if (t.native_kimi) |kimi| kimi.identity() else tokenizer.identity(&t.tok, a);
+     }
+ 
+@@ -349,6 +366,7 @@ pub const HfText = struct {
+ 
+     /// What renders chat, for the start-up line: an operator sees when a checkpoint's own Jinja goes unused.
+     pub fn renderer(t: *const HfText) []const u8 {
++        if (t.native_mistral != null) return "mistral-common's chat encoding over tekken.json";
+         if (t.native_deepseek) return if (t.unread_template) "the DeepSeek-V4.x encoder (encoding.py); the checkpoint's own chat template is not used, --chat-template FILE uses it" else "the DeepSeek-V4.x encoder (encoding.py)";
+         if (t.overridden) return "the --chat-template file";
+         if (t.release_tokenizer_json != null) return "the Qwen4 Ultra release assets or checkpoint override";
+diff --git a/zig/src/server/mistral_text.zig b/zig/src/server/mistral_text.zig
+new file mode 100644
+index 000000000..879a7b3c5
+--- /dev/null
++++ b/zig/src/server/mistral_text.zig
+@@ -0,0 +1,244 @@
++//! Mistral 5's tekken.json and mistral-common chat prompt behind the server's text interface.
++const std = @import("std");
++const tokenizer = @import("tokenizer");
++const json = @import("json");
++const chat = @import("mistral5_chat");
++const mt = @import("model_text.zig");
++const A = std.mem.Allocator;
++const Tekken = tokenizer.mistral_tekken.Tekken;
++
++/// Think tokens read as the spellings the server's reply parser splits on (reply_text.think_markers).
++const marks = [_][2][]const u8{ .{ "[THINK]", "<think>" }, .{ "[/THINK]", "</think>" } };
++
++/// Whether `dir` is read through tekken.json: a mistral5 checkpoint, or tekken.json without tokenizer.json.
++pub fn wanted(io: std.Io, a: A, dir: []const u8, model_type: []const u8) bool {
++    if (!exists(io, a, dir, "tekken.json")) return false;
++    return std.mem.eql(u8, model_type, "mistral5") or !exists(io, a, dir, "tokenizer.json");
++}
++
++fn exists(io: std.Io, a: A, dir: []const u8, name: []const u8) bool {
++    const path = std.fs.path.join(a, &.{ dir, name }) catch return false;
++    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
++    return true;
++}
++
++pub const MistralText = struct {
++    gpa: A,
++    arena: std.heap.ArenaAllocator,
++    tok: Tekken,
++    settings: chat.Settings,
++    eos: [1]u32,
++    effort_line: []const u8,
++
++    pub fn load(gpa: A, io: std.Io, dir: []const u8) !*MistralText {
++        const t = try gpa.create(MistralText);
++        errdefer gpa.destroy(t);
++        t.* = .{ .gpa = gpa, .arena = .init(gpa), .tok = undefined, .settings = .{}, .eos = undefined, .effort_line = "" };
++        errdefer t.arena.deinit();
++        const a = t.arena.allocator();
++        const path = try std.fs.path.join(a, &.{ dir, "tekken.json" });
++        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256 << 20));
++        defer gpa.free(bytes);
++        t.tok = try Tekken.parse(gpa, bytes);
++        errdefer t.tok.deinit();
++        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
++        t.settings = try chat.Settings.read(a, root);
++        t.eos = .{t.tok.specialId("</s>") orelse return error.BadTekken};
++        for ([_][]const u8{ "<s>", "[INST]", "[/INST]", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]" }) |s|
++            if (t.tok.specialId(s) == null) return error.BadTekken;
++        // the efforts as a template would name them, so the server reads its levels (fields.effortLevels)
++        var src: std.ArrayList(u8) = .empty;
++        try src.appendSlice(a, "native mistral-common v15 chat; reasoning_effort");
++        for (t.settings.efforts) |e| try src.print(a, " \"{s}\"", .{e});
++        t.effort_line = src.items;
++        return t;
++    }
++
++    pub fn deinit(t: *MistralText) void {
++        t.tok.deinit();
++        t.arena.deinit();
++        t.gpa.destroy(t);
++    }
++
++    pub fn identity(t: *const MistralText) [32]u8 {
++        var h = std.crypto.hash.sha2.Sha256.init(.{});
++        h.update("mistral-tekken-v15-chat-v1");
++        for (t.tok.tokens.items) |bytes| {
++            h.update(std.mem.asBytes(&@as(u64, bytes.len)));
++            h.update(bytes);
++        }
++        for (t.tok.specials.items) |s| {
++            h.update(std.mem.asBytes(&s.id));
++            h.update(s.content);
++        }
++        h.update(std.mem.sliceAsBytes(&t.eos));
++        return h.finalResult();
++    }
++
++    pub fn text(t: *MistralText) mt.Text {
++        return .{ .exact_token_bytes = true, .ctx = t, .vtable = &.{
++            .encode = encode,
++            .encode_plain = plain,
++            .encode_masked = masked,
++            .decode = decode,
++            .token_id = tokenId,
++            .token_string = tokenString,
++            .token_bytes = tokenBytes,
++            .token_piece = tokenPiece,
++            .vocab_size = vocab,
++            .eos_ids = eosIds,
++            .render = render,
++            .template_source = source,
++            .special = special,
++            .added = special,
++        } };
++    }
++
++    fn self(ctx: *anyopaque) *MistralText {
++        return @ptrCast(@alignCast(ctx));
++    }
++
++    /// Ids of `s`, control tokens matched when `allow`; the server's think spellings stand for their tokens.
++    fn encoded(ctx: *anyopaque, a: A, s: []const u8, allow: bool) mt.Error![]u32 {
++        const t = self(ctx);
++        if (allow) for (marks) |m| if (std.mem.eql(u8, s, m[1])) return a.dupe(u32, &.{t.tok.specialId(m[0]).?});
++        var view = t.tok;
++        view.a = a;
++        return view.encode(s, allow) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else error.Template;
++    }
++    fn encode(ctx: *anyopaque, a: A, s: []const u8, _: bool) mt.Error![]u32 {
++        return encoded(ctx, a, s, true);
++    }
++    fn plain(ctx: *anyopaque, a: A, s: []const u8) mt.Error![]u32 {
++        return encoded(ctx, a, s, false);
++    }
++    /// Request ranges encode as plain text, the template's text between them with its control tokens.
++    fn masked(ctx: *anyopaque, a: A, s: []const u8, spans: []const mt.Span, problem: *[]const u8) mt.Error![]u32 {
++        var out: std.ArrayList(u32) = .empty;
++        errdefer out.deinit(a);
++        var pos: usize = 0;
++        for (spans) |span| {
++            if (span[0] < pos or span[1] < span[0] or span[1] > s.len) {
++                problem.* = "invalid Mistral request byte provenance";
++                return error.Template;
++            }
++            try append(ctx, a, &out, s[pos..span[0]], true);
++            try append(ctx, a, &out, s[span[0]..span[1]], false);
++            pos = span[1];
++        }
++        try append(ctx, a, &out, s[pos..], true);
++        return out.toOwnedSlice(a);
++    }
++    fn append(ctx: *anyopaque, a: A, out: *std.ArrayList(u32), s: []const u8, allow: bool) mt.Error!void {
++        const ids = try encoded(ctx, a, s, allow);
++        defer a.free(ids);
++        try out.appendSlice(a, ids);
++    }
++
++    /// A token's own bytes: a control token's spelling (the think pair as the server spells it), else its vocab bytes.
++    fn piece(t: *const MistralText, id: u32) ?[]const u8 {
++        const tk = &t.tok;
++        if (id < tk.num_special_tokens) {
++            const i = tk.special_by_id.get(id) orelse return null;
++            const name = tk.specials.items[i].content;
++            for (marks) |m| if (std.mem.eql(u8, name, m[0])) return m[1];
++            return name;
++        }
++        const rank = id - tk.num_special_tokens;
++        return if (rank < tk.tokens.items.len) tk.tokens.items[rank] else null;
++    }
++    fn decode(ctx: *anyopaque, a: A, ids: []const u32) A.Error![]u8 {
++        var raw: std.ArrayList(u8) = .empty;
++        defer raw.deinit(a);
++        for (ids) |id| if (self(ctx).piece(id)) |p| try raw.appendSlice(a, p);
++        var out: std.ArrayList(u8) = .empty;
++        try tokenizer.unicode.appendLossy(&out, a, raw.items);
++        return out.toOwnedSlice(a);
++    }
++    fn tokenId(ctx: *anyopaque, p: []const u8) ?u32 {
++        const t = self(ctx);
++        for (marks) |m| if (std.mem.eql(u8, p, m[1])) return t.tok.specialId(m[0]);
++        if (t.tok.specialId(p)) |id| return id;
++        return if (t.tok.ranks.get(p)) |r| r + t.tok.num_special_tokens else null;
++    }
++    fn tokenString(ctx: *anyopaque, a: A, id: u32) A.Error![]u8 {
++        var out: std.ArrayList(u8) = .empty;
++        try tokenizer.unicode.appendLossy(&out, a, self(ctx).piece(id) orelse "");
++        return out.toOwnedSlice(a);
++    }
++    fn tokenBytes(ctx: *anyopaque, a: A, id: u32) A.Error!?[]u8 {
++        return if (self(ctx).piece(id)) |p| try a.dupe(u8, p) else null;
++    }
++    fn tokenPiece(ctx: *anyopaque, id: u32) ?[]const u8 {
++        return self(ctx).piece(id);
++    }
++    fn vocab(ctx: *anyopaque) u32 {
++        return self(ctx).tok.vocab_size;
++    }
++    fn eosIds(ctx: *anyopaque) []const u32 {
++        return &self(ctx).eos;
++    }
++    fn special(ctx: *anyopaque, id: u32) bool {
++        return id < self(ctx).tok.num_special_tokens;
++    }
++    fn source(ctx: *anyopaque) []const u8 {
++        return self(ctx).effort_line;
++    }
++
++    /// The chat as mistral-common encodes it: one segment a piece, control tokens matched only in their own.
++    fn render(ctx: *anyopaque, a: A, messages: json.Value, options: mt.RenderOptions, problem: *[]const u8) mt.Error!mt.Rendered {
++        const t = self(ctx);
++        const toStd = @import("hf_text.zig").toStd;
++        const o: chat.Options = .{
++            .tools = if (options.tools) |v| try toStd(a, v) else null,
++            .reasoning_effort = options.reasoning_effort,
++            .response_format = if (options.response_format) |v| try toStd(a, v) else null,
++            .add_generation_prompt = options.add_generation_prompt,
++            .settings = t.settings,
++        };
++        const pieces = chat.render(a, try toStd(a, messages), o, problem) catch |e| return switch (e) {
++            error.OutOfMemory => error.OutOfMemory,
++            error.Refused => error.Template,
++        };
++        var bytes: std.ArrayList(u8) = .empty;
++        var spans: std.ArrayList(mt.Span) = .empty;
++        const cuts = try a.alloc(mt.Segment, pieces.len);
++        for (pieces, cuts) |p, *cut| {
++            const start = bytes.items.len;
++            try bytes.appendSlice(a, p.text);
++            cut.* = .{ .end = bytes.items.len, .allow_special = p.special };
++            if (p.request) try spans.append(a, .{ start, bytes.items.len });
++        }
++        return .{ .text = bytes.items, .spans = spans.items, .segments = cuts };
++    }
++};
++
++test "mistral text: think tokens decode as the server's spellings and map back" {
++    const a = std.testing.allocator;
++    var buf: std.ArrayList(u8) = .empty;
++    defer buf.deinit(a);
++    try buf.appendSlice(a, "{\"config\":{\"default_num_special_tokens\":40,\"default_vocab_size\":297},\"special_tokens\":[");
++    const names = [_][]const u8{ "<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]" };
++    for (names, 0..) |n, i| try buf.print(a, "{s}{{\"rank\":{d},\"token_str\":\"{s}\"}}", .{ if (i > 0) "," else "", i, n });
++    try buf.appendSlice(a, "],\"vocab\":[");
++    for (0..256) |b| {
++        var b64: [4]u8 = undefined;
++        try buf.print(a, "{s}{{\"rank\":{d},\"token_bytes\":\"{s}\"}}", .{ if (b > 0) "," else "", b, std.base64.standard.Encoder.encode(&b64, &.{@intCast(b)}) });
++    }
++    try buf.appendSlice(a, "]}");
++    var t: MistralText = .{ .gpa = a, .arena = .init(a), .tok = try Tekken.parse(a, buf.items), .settings = .{}, .eos = .{2}, .effort_line = "" };
++    defer t.tok.deinit();
++    defer t.arena.deinit();
++    const text_ = t.text();
++    const got = try text_.decode(a, &.{ 7, 40 + 'r', 8, 40 + 'o', 40 + 'k', 5, 40 + 0xe2 });
++    defer a.free(got);
++    try std.testing.expectEqualStrings("<think>r</think>ok[TOOL_CALLS]\u{fffd}", got);
++    try std.testing.expectEqual(@as(?u32, 8), text_.tokenId("</think>"));
++    try std.testing.expectEqual(@as(?u32, 5), text_.tokenId("[TOOL_CALLS]"));
++    const ids = try text_.encode(a, "[INST]hi[/INST]", false);
++    defer a.free(ids);
++    try std.testing.expectEqualSlices(u32, &.{ 3, 40 + 'h', 40 + 'i', 4 }, ids);
++    const plain_ids = try text_.encodePlain(a, "[INST]");
++    defer a.free(plain_ids);
++    try std.testing.expectEqual(@as(usize, 6), plain_ids.len);
++}
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index 5348944de..d48317c99 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -33,6 +33,7 @@ test {
+     _ = @import("startup_receipt.zig");
+     _ = @import("kimi_prompt_test.zig");
+     _ = @import("kimi_text_test.zig");
++    _ = @import("mistral_text.zig");
+     _ = @import("kimi_reply_test.zig");
+     _ = @import("kimi_stream_test.zig");
+     _ = @import("kimi_http_test.zig");
+@@ -107,6 +108,7 @@ test {
+     _ = @import("tool_parse_bounds_test.zig");
+     _ = @import("tool_json_close.zig");
+     _ = @import("tool_lfm2.zig");
++    _ = @import("tool_mistral.zig");
+     _ = @import("tool_lfm2_stream_test.zig");
+     _ = @import("tool_minimax.zig");
+     _ = @import("tool_stream.zig");
+diff --git a/zig/src/server/tool_lfm2.zig b/zig/src/server/tool_lfm2.zig
+index fe34c2f73..a7925c61c 100644
+--- a/zig/src/server/tool_lfm2.zig
++++ b/zig/src/server/tool_lfm2.zig
+@@ -14,8 +14,9 @@ const dsml_open = reply_text.calls[2][0];
+ const dsml_close = reply_text.calls[2][1];
+ 
+ /// `text` with each complete block of offered calls as DSML; while streaming (not `finished`) each call as it ends.
+-pub fn dsml(a: Allocator, text: []const u8, tools: []const Value, finished: bool) Allocator.Error![]const u8 {
+-    if (tools.len == 0) return text;
++pub fn dsml(a: Allocator, raw: []const u8, tools: []const Value, finished: bool) Allocator.Error![]const u8 {
++    if (tools.len == 0) return raw;
++    const text = try @import("tool_mistral.zig").dsml(a, raw, tools, finished); // Mistral 5's calls, the same way
+     var at = reply_text.findTag(text, 0, open) orelse return text;
+     const schemas = try tool_params.schemas(a, tools);
+     var out: std.ArrayList(u8) = .empty;
+@@ -70,14 +71,14 @@ pub fn dsml(a: Allocator, text: []const u8, tools: []const Value, finished: bool
+ }
+ 
+ /// The invokes as one DSML envelope.
+-fn all(a: Allocator, out: *std.ArrayList(u8), invokes: []const []const u8) Allocator.Error!void {
++pub fn all(a: Allocator, out: *std.ArrayList(u8), invokes: []const []const u8) Allocator.Error!void {
+     try out.appendSlice(a, dsml_open);
+     for (invokes) |one| try out.appendSlice(a, one);
+     try out.appendSlice(a, "\n" ++ dsml_close);
+ }
+ 
+ /// Each invoke as an envelope of its own, so a call is whole markup as soon as it ends.
+-fn each(a: Allocator, out: *std.ArrayList(u8), invokes: []const []const u8) Allocator.Error!void {
++pub fn each(a: Allocator, out: *std.ArrayList(u8), invokes: []const []const u8) Allocator.Error!void {
+     for (invokes) |one| try all(a, out, &.{one});
+ }
+ 
+@@ -131,7 +132,7 @@ fn push(a: Allocator, list: *std.ArrayList([]const u8), name: []const u8, args:
+ }
+ 
+ /// One call as a DSML invoke, its arguments in order.
+-fn invoke(a: Allocator, out: *std.ArrayList(u8), name: []const u8, args: *json.Object) Allocator.Error!void {
++pub fn invoke(a: Allocator, out: *std.ArrayList(u8), name: []const u8, args: *json.Object) Allocator.Error!void {
+     try out.print(a, "\n<\u{ff5c}DSML\u{ff5c}invoke name=\"{s}\">", .{name});
+     for (args.keys(), args.values()) |k, v| {
+         if (v == .string) {
+diff --git a/zig/src/server/tool_mistral.zig b/zig/src/server/tool_mistral.zig
+new file mode 100644
+index 000000000..dc8e584a1
+--- /dev/null
++++ b/zig/src/server/tool_mistral.zig
+@@ -0,0 +1,97 @@
++//! Mistral 5's tool calls (`[TOOL_CALLS]name[ARGS]{json}`) rewritten as DSML, as vLLM's Mistral parser reads them.
++const std = @import("std");
++const json = @import("json");
++const lfm2 = @import("tool_lfm2.zig");
++const Value = json.Value;
++const Allocator = std.mem.Allocator;
++
++pub const open = "[TOOL_CALLS]";
++const args_tag = "[ARGS]";
++
++/// `text` with its calls as one DSML envelope; while streaming (not `finished`) each call once its arguments close.
++pub fn dsml(a: Allocator, text: []const u8, tools: []const Value, finished: bool) Allocator.Error![]const u8 {
++    if (tools.len == 0) return text;
++    const first = std.mem.indexOf(u8, text, open) orelse return text;
++    var invokes: std.ArrayList([]const u8) = .empty;
++    var at = first;
++    while (at < text.len) {
++        if (!std.mem.startsWith(u8, text[at..], open)) break; // text after a call's arguments: not a call
++        const name_at = at + open.len;
++        const next = std.mem.indexOfPos(u8, text, name_at, open);
++        const args_at = std.mem.indexOfPos(u8, text, name_at, args_tag) orelse break;
++        if (next != null and next.? < args_at) break;
++        const name = std.mem.trim(u8, text[name_at..args_at], " \t\r\n");
++        const body = args_at + args_tag.len;
++        // a call ends at the next call, at the text's end once finished, or where its JSON closes
++        const end = next orelse if (finished) text.len else (closeOf(text, body) orelse break);
++        const args = switch (try json.parseText(a, std.mem.trim(u8, text[body..end], " \t\r\n"))) {
++            .ok => |v| v,
++            .err => break,
++        };
++        if (name.len == 0 or args != .object) break;
++        var one: std.ArrayList(u8) = .empty;
++        try lfm2.invoke(a, &one, name, args.object);
++        try invokes.append(a, one.items);
++        at = if (next) |n| n else skipBlank(text, end);
++    }
++    if (invokes.items.len == 0) return if (finished) text else text[0..first];
++    var out: std.ArrayList(u8) = .empty;
++    try out.appendSlice(a, text[0..first]);
++    if (finished) try lfm2.all(a, &out, invokes.items) else try lfm2.each(a, &out, invokes.items);
++    return out.items;
++}
++
++fn skipBlank(text: []const u8, from: usize) usize {
++    var i = from;
++    while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
++    return i;
++}
++
++/// Where the JSON object or array at `from` (after blanks) closes, past its last byte; null while it is open.
++fn closeOf(text: []const u8, from: usize) ?usize {
++    var i = skipBlank(text, from);
++    if (i >= text.len or (text[i] != '{' and text[i] != '[')) return null;
++    var depth: usize = 0;
++    var quoted = false;
++    while (i < text.len) : (i += 1) {
++        const c = text[i];
++        if (quoted) {
++            if (c == '\\') i += 1 else if (c == '"') quoted = false;
++            continue;
++        }
++        switch (c) {
++            '"' => quoted = true,
++            '{', '[' => depth += 1,
++            '}', ']' => {
++                depth -= 1;
++                if (depth == 0) return i + 1;
++            },
++            else => {},
++        }
++    }
++    return null;
++}
++
++test "tool_mistral: calls become one DSML envelope, content before them kept, streaming holds an open call" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}]")).ok;
++    const list = tools.array;
++    const reply = "Let me check.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\", \"days\": 2}[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Rome\"}";
++    const done = try dsml(a, reply, list, true);
++    try std.testing.expect(std.mem.startsWith(u8, done, "Let me check.<\u{ff5c}DSML\u{ff5c}tool_calls>"));
++    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, done, "invoke name=\"get_weather\">"));
++    try std.testing.expect(std.mem.indexOf(u8, done, "string=\"true\">Rome<") != null);
++    try std.testing.expect(std.mem.indexOf(u8, done, "name=\"days\" string=\"false\">2<") != null);
++    const parsed = try @import("tool_parse.zig").parse(a, done, list, null);
++    try std.testing.expectEqual(@as(usize, 2), parsed.calls.?.len);
++    try std.testing.expectEqualStrings("Let me check.", std.mem.trim(u8, parsed.content, " \n"));
++    // streaming: the first call is whole once its object closes, the second held while it is open
++    const part = try dsml(a, reply[0 .. reply.len - 4], list, false);
++    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, part, "invoke name="));
++    try std.testing.expect(std.mem.indexOf(u8, part, "Rome") == null);
++    try std.testing.expectEqualStrings("Hi", try dsml(a, "Hi[TOOL_CALLS]get_wea", list, false));
++    try std.testing.expectEqualStrings("plain", try dsml(a, "plain", list, true));
++    try std.testing.expectEqualStrings("x[TOOL_CALLS]bad[ARGS]{oops", try dsml(a, "x[TOOL_CALLS]bad[ARGS]{oops", list, true));
++}

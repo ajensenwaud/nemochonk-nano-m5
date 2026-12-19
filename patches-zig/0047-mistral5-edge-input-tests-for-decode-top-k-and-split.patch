@@ -1,0 +1,151 @@
+From 5f4a23415b3282232c45ce7640f495a59bf8aeaf Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:38:22 +1100
+Subject: [PATCH 47/47] mistral5: edge-input tests for decode top-k and split
+ attention
+
+- top-k, short and long, on tied, NaN, +inf and -inf scores at rows ending 32765 to 32770: done in a bounded wait, equal picks
+- split decode attention on 0, 1, 128, 129 and 2048 keys with stale picks past each count: done, zeros at 0, finite elsewhere
+---
+ zig/src/families/mistral5/metal_edge_test.zig | 121 ++++++++++++++++++
+ zig/src/families/mistral5/metal_tests.zig     |   1 +
+ 2 files changed, 122 insertions(+)
+ create mode 100644 zig/src/families/mistral5/metal_edge_test.zig
+
+diff --git a/zig/src/families/mistral5/metal_edge_test.zig b/zig/src/families/mistral5/metal_edge_test.zig
+new file mode 100644
+index 000000000..86663e5b3
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_edge_test.zig
+@@ -0,0 +1,121 @@
++//! Decode top-k and split attention on edge inputs: each command buffer must finish in seconds, its picks valid.
++const std = @import("std");
++const mtl = @import("metal");
++const pk = @import("metal_prompt_kernels.zig");
++const mqa = @import("metal_mqa.zig");
++const pt = @import("metal_prompt_test.zig");
++
++const testing = std.testing;
++/// A healthy edge call takes milliseconds; a kernel that loops fails here, not at the server's ten minutes.
++const bound_ms = 20_000;
++
++/// Runs `body(enc)` on one concurrent encoder, as the decode forward does; fails past `bound_ms`.
++fn runBounded(r: *pt.Rig, ctx: anytype, comptime body: fn (@TypeOf(ctx), mtl.ComputeEncoder) void) !void {
++    const cb = r.queue.commandBuffer();
++    const enc = cb.compute(.concurrent);
++    body(ctx, enc);
++    enc.end();
++    cb.commit();
++    try cb.waitWithin(bound_ms);
++    if (cb.failure()) |why| {
++        std.debug.print("command buffer failed: {s}\n", .{why});
++        return error.GpuFailed;
++    }
++}
++
++const Topk = struct { p: *const pk.Pipelines, m: *const mqa.Pipelines, scores: mtl.Buffer, idx: [2]mtl.Buffer, count: [2]mtl.Buffer, picked: pk.Picked, pos: u32, rows: u32 };
++
++fn encodeTopk(c: *const Topk, enc: mtl.ComputeEncoder) void {
++    mqa.encodeTopK(c.m, enc, .{ .buf = c.scores }, .{ .buf = c.idx[0] }, .{ .buf = c.count[0] }, c.pos, c.rows);
++    enc.barrier();
++    pk.encodeTopkScores(c.p, enc, .{ .buf = c.scores }, .{ .buf = c.idx[1] }, .{ .buf = c.count[1] }, c.picked, c.pos, c.rows);
++}
++
++const Fill = enum { random, tied, nan, inf, neg_inf };
++
++test "mistral5 metal edges: decode top-k finishes on tied, NaN and inf scores across the long switch at 32768" {
++    var r = try pt.Rig.init();
++    defer r.deinit();
++    var mp = try mqa.Pipelines.load(r.device);
++    defer mp.deinit();
++    // Rows ending at 32765..32768 (short top-k), 32767..32770 (long), and one row each side of the switch.
++    const spans = [_][2]u32{ .{ 32764, 4 }, .{ 32766, 4 }, .{ 32767, 1 }, .{ 32768, 1 } };
++    var pb: [6]mtl.Buffer = undefined;
++    const lens = [6]usize{ 4 * pk.index_samples * 8, pk.index_samples * 256, 4 * 8, 4 * 4, 4 * pk.index_candidates * 4, 4 * pk.index_candidates * 4 };
++    for (&pb, lens) |*b, l| b.* = try r.buffer(u8, l);
++    defer for (pb) |b| b.deinit();
++    const picked: pk.Picked = .{ .samp = .{ .buf = pb[0] }, .kg = .{ .buf = pb[1] }, .theta = .{ .buf = pb[2] }, .cnt = .{ .buf = pb[3] }, .ck = .{ .buf = pb[4] }, .cp = .{ .buf = pb[5] } };
++    const scores = try r.buffer(f32, 4 * (32768 + 4));
++    defer scores.deinit();
++    var idx: [2]mtl.Buffer = undefined;
++    var count: [2]mtl.Buffer = undefined;
++    for (&idx, &count) |*x, *y| {
++        x.* = try r.buffer(u32, 4 * 2048);
++        y.* = try r.buffer(u32, 4);
++    }
++    defer for (idx, count) |x, y| {
++        x.deinit();
++        y.deinit();
++    };
++    var prng = std.Random.DefaultPrng.init(51);
++    for (spans) |span| for (std.enums.values(Fill)) |how| {
++        const pos = span[0];
++        const rows = span[1];
++        const n = pos + rows;
++        const s = scores.slice(f32, rows * n);
++        for (s, 0..) |*x, i| x.* = switch (how) {
++            .random => prng.random().float(f32),
++            .tied => 0.25,
++            // a third of the keys NaN or infinite, the rest random: a NaN keeps an order key of its own
++            .nan => if (i % 3 == 0) std.math.nan(f32) else prng.random().float(f32),
++            .inf => if (i % 3 == 0) std.math.inf(f32) else prng.random().float(f32),
++            .neg_inf => if (i % 3 == 0) -std.math.inf(f32) else prng.random().float(f32),
++        };
++        for (count) |c| @memset(c.slice(u32, 4), 0xDEAD);
++        const call: Topk = .{ .p = &r.p, .m = &mp, .scores = scores, .idx = idx, .count = count, .picked = picked, .pos = pos, .rows = rows };
++        runBounded(&r, &call, encodeTopk) catch |e| {
++            std.debug.print("top-k at pos {d}, {d} rows, {s} scores: {s}\n", .{ pos, rows, @tagName(how), @errorName(e) });
++            return e;
++        };
++        for (0..rows) |row| {
++            const want: u32 = @min(2048, pos + @as(u32, @intCast(row)) + 1);
++            for (idx, count) |x, y| {
++                try testing.expectEqual(want, y.slice(u32, 4)[row]);
++                const picks = x.slice(u32, 4 * 2048)[row * 2048 ..][0..want];
++                for (picks, 0..) |p, j| try testing.expect(p <= pos + row and (j == 0 or p > picks[j - 1]));
++            }
++            const a = idx[0].slice(u32, 4 * 2048)[row * 2048 ..][0..want];
++            try testing.expectEqualSlices(u32, a, idx[1].slice(u32, 4 * 2048)[row * 2048 ..][0..want]);
++        }
++    };
++}
++
++const Attend = struct { p: *const pk.Pipelines, q: mtl.Buffer, k: mtl.Buffer, v: mtl.Buffer, idx: mtl.Buffer, count: mtl.Buffer, o: mtl.Buffer, po: mtl.Buffer, pml: mtl.Buffer, rows: u32 };
++
++fn encodeAttend(c: *const Attend, enc: mtl.ComputeEncoder) void {
++    pk.encodeAttendSplit(c.p, enc, .{ .buf = c.q }, 4608, .{ .buf = c.k }, .{ .buf = c.v }, .{ .buf = c.idx }, .{ .buf = c.count }, .{ .buf = c.o }, .{ .buf = c.po }, .{ .buf = c.pml }, c.rows);
++}
++
++test "mistral5 metal edges: split decode attention finishes on 0, 1, 128, 129 and 2048 keys" {
++    var r = try pt.Rig.init();
++    defer r.deinit();
++    const rows = 5;
++    const keys = 4096;
++    const counts = [rows]u32{ 0, 1, 128, 129, 2048 };
++    var b: [8]mtl.Buffer = undefined;
++    const lens = [8]usize{ rows * 4608 * 2, keys * 256 * 2, keys * 256 * 2, rows * 2048 * 4, rows * 4, rows * 4096 * 2, rows * pk.attend_splits * 4096 * 4, rows * pk.attend_splits * 32 * 4 };
++    for (&b, lens) |*x, l| x.* = try r.buffer(u8, l);
++    defer for (b) |x| x.deinit();
++    pt.fill(61, b[0].slice(u16, rows * 4608));
++    pt.fill(62, b[1].slice(u16, keys * 256));
++    pt.fill(63, b[2].slice(u16, keys * 256));
++    // stale picks past each count: the kernel must read only the first `count`
++    for (b[3].slice(u32, rows * 2048), 0..) |*x, i| x.* = @intCast((i * 7) % keys);
++    @memcpy(b[4].slice(u32, rows), &counts);
++    @memset(b[5].slice(u16, rows * 4096), pt.bf16(1.0));
++    const call: Attend = .{ .p = &r.p, .q = b[0], .k = b[1], .v = b[2], .idx = b[3], .count = b[4], .o = b[5], .po = b[6], .pml = b[7], .rows = rows };
++    try runBounded(&r, &call, encodeAttend);
++    const o = b[5].slice(u16, rows * 4096);
++    for (o[0..4096]) |x| try testing.expectEqual(@as(f32, 0), pt.float(x));
++    for (o[4096..]) |x| try testing.expect(std.math.isFinite(pt.float(x)));
++}
+diff --git a/zig/src/families/mistral5/metal_tests.zig b/zig/src/families/mistral5/metal_tests.zig
+index 5968d17ff..9864f6eee 100644
+--- a/zig/src/families/mistral5/metal_tests.zig
++++ b/zig/src/families/mistral5/metal_tests.zig
+@@ -13,4 +13,5 @@ test {
+     _ = @import("metal_vision_test.zig");
+     _ = @import("metal_prompt_test.zig");
+     _ = @import("metal_prompt_model_test.zig");
++    _ = @import("metal_edge_test.zig");
+ }

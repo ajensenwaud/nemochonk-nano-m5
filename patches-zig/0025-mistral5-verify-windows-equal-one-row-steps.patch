@@ -1,0 +1,119 @@
+From 2b3944ae77616a2e76c33b5491fc9c76bd79aec8 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:18:04 +1100
+Subject: [PATCH 25/47] mistral5: verify windows equal one-row steps
+
+- Test: rows of a 2-16 row call against one-row steps on TF_M5_SNAPSHOT.
+- Greedy ids exact; logits bit for bit on the source and pack-d40-e35.
+---
+ zig/src/families/mistral5/metal_tests.zig     |  1 +
+ .../families/mistral5/metal_window_test.zig   | 90 +++++++++++++++++++
+ 2 files changed, 91 insertions(+)
+ create mode 100644 zig/src/families/mistral5/metal_window_test.zig
+
+diff --git a/zig/src/families/mistral5/metal_tests.zig b/zig/src/families/mistral5/metal_tests.zig
+index 5371c99c0..795b88702 100644
+--- a/zig/src/families/mistral5/metal_tests.zig
++++ b/zig/src/families/mistral5/metal_tests.zig
+@@ -7,4 +7,5 @@ test {
+     _ = @import("metal_forward_test.zig");
+     _ = @import("metal_tfq_test.zig");
+     _ = @import("metal_tfq_bench_test.zig");
++    _ = @import("metal_window_test.zig");
+ }
+diff --git a/zig/src/families/mistral5/metal_window_test.zig b/zig/src/families/mistral5/metal_window_test.zig
+new file mode 100644
+index 000000000..87daa1556
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_window_test.zig
+@@ -0,0 +1,90 @@
++//! Verify windows on the checkpoint or pack TF_M5_SNAPSHOT names: a call's rows against one-row steps.
++const std = @import("std");
++const forward = @import("metal_forward.zig");
++const Model = @import("metal_model.zig").Model;
++const State = @import("metal_state.zig").State;
++
++const testing = std.testing;
++const prompt = [_]u32{ 1, 2599, 9056, 1398, 10188, 1460 };
++/// Greedy steps the plain run records; the widest window checked.
++const steps = 16;
++
++pub const Rig = struct {
++    m: *Model,
++    s: State,
++    f: forward.Forward,
++
++    pub fn init(dir: []const u8) !*Rig {
++        const r = try testing.allocator.create(Rig);
++        errdefer testing.allocator.destroy(r);
++        var why: []const u8 = "";
++        r.m = Model.open(testing.allocator, testing.io, dir, &why) catch |e| {
++            std.debug.print("open {s}: {s}\n", .{ dir, why });
++            return e;
++        };
++        errdefer r.m.close();
++        r.s = try State.init(r.m.device, &r.m.config, 256);
++        errdefer r.s.deinit();
++        r.f = try forward.Forward.init(r.m, &r.s);
++        return r;
++    }
++
++    pub fn deinit(r: *Rig) void {
++        r.f.deinit();
++        r.s.deinit();
++        r.m.close();
++        testing.allocator.destroy(r);
++    }
++};
++
++/// Logits of one row against another: the largest difference and how many values differ at all.
++fn compare(want: []const f32, got: []const f32) struct { worst: f32, differ: usize } {
++    var worst: f32 = 0;
++    var differ: usize = 0;
++    for (want, got) |w, g| {
++        differ += @intFromBool(@as(u32, @bitCast(w)) != @as(u32, @bitCast(g)));
++        worst = @max(worst, @abs(w - g));
++    }
++    return .{ .worst = worst, .differ = differ };
++}
++
++// Unset TF_M5_SNAPSHOT skips. Rows of a 2..16-row call equal one-row steps: greedy ids exact, logits within bf16.
++test "mistral5 metal window: a call's rows equal one-row steps" {
++    const dir = testing.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    const r = try Rig.init(dir);
++    defer r.deinit();
++    const vocab = r.m.config.vocab;
++    const a = testing.allocator;
++    const plain = try a.alloc(f32, steps * vocab);
++    defer a.free(plain);
++    var fed: [steps]u32 = undefined;
++    var picks: [steps]u32 = undefined;
++
++    // One-row steps after the prompt: the token fed at each, its logits and greedy pick.
++    var next = (try r.f.step(&prompt)).ids[prompt.len - 1];
++    for (0..steps) |i| {
++        fed[i] = next;
++        const out = try r.f.step(&.{next});
++        @memcpy(plain[i * vocab ..][0..vocab], out.logits);
++        picks[i] = out.ids[0];
++        next = out.ids[0];
++    }
++
++    var exact = true;
++    for ([_]u32{ 2, 3, 4, 8, 16 }) |width| {
++        r.s.reset();
++        _ = try r.f.step(&prompt);
++        const out = try r.f.step(fed[0..width]);
++        try testing.expectEqual(prompt.len + width, r.s.pos);
++        for (0..width) |row| {
++            const c = compare(plain[row * vocab ..][0..vocab], out.logits[row * vocab ..][0..vocab]);
++            if (c.differ > 0) {
++                exact = false;
++                std.debug.print("width {d} row {d}: {d} logits differ, worst by {e}\n", .{ width, row, c.differ, c.worst });
++            }
++            try testing.expect(c.worst < 0.05);
++            try testing.expectEqual(picks[row], out.ids[row]);
++        }
++    }
++    std.debug.print("windows of 2-16 rows: greedy ids equal one-row steps; logits {s}\n", .{if (exact) "bit for bit" else "close"});
++}

@@ -1,0 +1,1608 @@
+From 89b1c5fd4a9c6c77ecffbb16b0bcbe8bee1c45ad Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 03:38:59 +1100
+Subject: [PATCH 32/47] mistral5: own TFP6 matvec and grouped TFP6 experts
+
+- Dense matvec for 1..16 rows: K split across threadgroups (shape-only split), each block decoded once for all rows,
+  two 16-row stripes a simdgroup, x rotated in the kernel; a finish pass sums splits in split order
+- Routed TFP6 experts: a threadgroup per (expert, block) runs for the expert's first pick and takes its later picks;
+  ReLU^2 fused into up; down split 4 ways; one pass sums splits, transforms and adds picks; no per-pick latent copy
+- Forward: projections grouped (project/projectMain/projectFinish) with barriers; encoder still serial
+- Arithmetic: split-K reorders the fp32 sums. Kernel tests within tolerance; rows of a call equal one-row steps
+  bit for bit (window test, both packs); drafted == plain on 6 prompts x 256
+- Greedy ids vs 2a33aa032 (6 x 256): e35-hc paris differs at token 44, prose at 173; emx prose at 14 (a 0.012
+  logit tie); golden paris/fib/fibseq 16-token ids unchanged on both packs
+- Plain tok/s, median of 3, 6 prompts: e35-hc 34.0 -> 60.5; emx 42.4 -> 58.6
+- Drafted depth 3, e35-hc: paris 25.2 -> 86.8, python 42.1 -> 99.8; window 4 rows 76 -> 30 ms, plain step 29.5 -> 16.5 ms
+---
+ zig/kernels/metal/mistral5/tfq.metal          |  10 -
+ zig/kernels/metal/mistral5/tfq_moe.metal      | 178 ++++++++++++++
+ zig/kernels/metal/mistral5/tfq_mv.metal       | 214 ++++++++++++++++
+ zig/kernels/metal/sources.zig                 |   4 +-
+ zig/src/families/mistral5/metal_forward.zig   | 183 +++++++++-----
+ .../mistral5/metal_moe_bench_test.zig         |  70 ++++++
+ zig/src/families/mistral5/metal_mtp.zig       |   5 +
+ zig/src/families/mistral5/metal_tests.zig     |   1 +
+ zig/src/families/mistral5/metal_tfq.zig       |   3 -
+ .../mistral5/metal_tfq_bench_test.zig         | 106 +++++---
+ .../families/mistral5/metal_tfq_kernels.zig   | 229 +++++++++++-------
+ zig/src/families/mistral5/metal_tfq_test.zig  | 138 ++++-------
+ 12 files changed, 854 insertions(+), 287 deletions(-)
+ delete mode 100644 zig/kernels/metal/mistral5/tfq.metal
+ create mode 100644 zig/kernels/metal/mistral5/tfq_moe.metal
+ create mode 100644 zig/kernels/metal/mistral5/tfq_mv.metal
+ create mode 100644 zig/src/families/mistral5/metal_moe_bench_test.zig
+
+diff --git a/zig/kernels/metal/mistral5/tfq.metal b/zig/kernels/metal/mistral5/tfq.metal
+deleted file mode 100644
+index ca0c2f305..000000000
+--- a/zig/kernels/metal/mistral5/tfq.metal
++++ /dev/null
+@@ -1,10 +0,0 @@
+-// Mistral 5's TFQ pack glue, appended to the shared TFP6 kernels (tfq6/).
+-
+-struct m5_spread_args { uint width, topk, pairs; };
+-
+-// rr[pair] = r[pair / topk]: each pick's own copy of its row's latent, as the TFP6 expert kernels read it.
+-[[kernel]] void m5_tfq_spread(const device bfloat* r [[buffer(0)]], device bfloat* rr [[buffer(1)]],
+-    constant m5_spread_args& a [[buffer(2)]], uint2 i [[thread_position_in_grid]]) {
+-  if (i.x >= a.width || i.y >= a.pairs) return;
+-  rr[ulong(i.y) * a.width + i.x] = r[ulong(i.y / a.topk) * a.width + i.x];
+-}
+diff --git a/zig/kernels/metal/mistral5/tfq_moe.metal b/zig/kernels/metal/mistral5/tfq_moe.metal
+new file mode 100644
+index 000000000..4f75378a3
+--- /dev/null
++++ b/zig/kernels/metal/mistral5/tfq_moe.metal
+@@ -0,0 +1,178 @@
++// Mistral 5's routed TFP6 experts: a threadgroup runs for an expert's first pick and takes its later picks along.
++
++constant constexpr uint M5Q_MAXR = 16;  // rows a call
++constant constexpr uint M5Q_CH = 8;  // most 128-column blocks a down split stages
++
++struct M5QMoeParams {
++  uint rows;     // rows of the call
++  uint topk;     // picks a row
++  uint n;        // output width (multiple of 128)
++  uint k;        // input width (multiple of 128)
++  uint bc_per;   // 128-column blocks a split (down)
++  uint splits;   // K splits (down)
++  float clamp;   // up's activation clamp
++  uint experts;  // experts a layer: down descriptors follow up's
++};
++
++// Picks from p on with pick p's expert (at most M5Q_MAXR: a row's ids are distinct); false if an earlier pick has it.
++inline bool m5q_members(const device uint* ids, uint p, uint picks, thread uint (&q)[M5Q_MAXR], thread uint& count) {
++  const uint e = ids[p];
++  for (uint i = 0; i < p; i++) {
++    if (ids[i] == e) return false;
++  }
++  count = 0;
++  for (uint i = p; i < picks && count < M5Q_MAXR; i++) {
++    if (ids[i] == e) q[count++] = i;
++  }
++  return true;
++}
++
++// m5_dot at the expert's rate: the rate_x2 7 build when it applies, else the any-rate decoder.
++template <uint NR>
++inline void m5q_dot(thread float (&acc)[M5_MV_S][NR], const device uint* W_rb, const device half* sc_row, uint r2,
++    uint b0, uint b1, const threadgroup float* xs, uint kw, uint nb, ushort sg, ushort lane) {
++  TFQ6_UNROLL for (uint s = 0u; s < M5_MV_S; ++s) TFQ6_UNROLL for (uint m = 0u; m < NR; ++m) acc[s][m] = 0.0f;
++  if (r2 == 7u) m5_dot<7u, NR>(acc, W_rb, sc_row, r2, b0, b1, xs, kw, nb, sg, lane);
++  else m5_dot<0u, NR>(acc, W_rb, sc_row, r2, b0, b1, xs, kw, nb, sg, lane);
++}
++
++// Up: act[pick] = bf16(relu(c tanh(h / c))^2), h = bf16(r[row] W1_e^T). Grid (n / 128, picks).
++template <uint NR>
++kernel void m5q_up_impl(
++    const device uint* W               [[buffer(0)]],
++    const device half* scales          [[buffer(1)]],
++    const device half* su_sv           [[buffer(2)]],
++    const device uchar* rb_rates       [[buffer(3)]],
++    const device ulong* rb_woffs       [[buffer(4)]],
++    const device Tfq6ExpertDesc* descs [[buffer(5)]],
++    const device bfloat* X             [[buffer(6)]],
++    const device uint* ids             [[buffer(7)]],
++    device bfloat* ACT                 [[buffer(8)]],
++    constant M5QMoeParams& P           [[buffer(9)]],
++    uint2 gid                          [[threadgroup_position_in_grid]],
++    ushort sg                          [[simdgroup_index_in_threadgroup]],
++    ushort lane                        [[thread_index_in_simdgroup]]) {
++  uint q[M5Q_MAXR], count;
++  if (!m5q_members(ids, gid.y, P.rows * P.topk, q, count)) return;
++  const Tfq6ExpertDesc d = descs[ids[gid.y]];
++  const uint rb = gid.x, n_bc = P.k >> 7, r0 = rb * 128u;
++  uint r2 = 6u;
++  const device uint* W_rb = tfq6_resolve_expert_rb(W, rb_rates, rb_woffs, d, rb, n_bc, r2);
++  const device half* sc_row = scales + ulong(d.sc_off) + ulong(rb) * n_bc;
++  const bool has_su = (d.flags & TFQ6_FLAG_HAS_SU) != 0u && d.su_off != TFQ6_NO_VEC;
++  const bool has_sv = (d.flags & TFQ6_FLAG_HAS_SV) != 0u && d.sv_off != TFQ6_NO_VEC;
++  threadgroup float xs[NR * 768];
++  threadgroup float ys[NR * 128];
++  for (uint g0 = 0u; g0 < count; g0 += NR) {
++    const uint nb = min(NR, count - g0);
++    uint src[NR];
++    TFQ6_UNROLL for (uint m = 0u; m < NR; ++m) src[m] = q[min(g0 + m, count - 1u)] / P.topk;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    m5_stage<NR>(xs, P.k, X, P.k, src, nb, 0u, n_bc, P.k, su_sv + d.su_off, has_su, sg, lane);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float acc[M5_MV_S][NR];
++    m5q_dot<NR>(acc, W_rb, sc_row, r2, 0u, n_bc, xs, P.k, nb, sg, lane);
++    m5_gather<NR>(acc, ys, nb, sg, lane);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint m = sg; m < nb; m += M5_MV_SG) {
++      const threadgroup float* y = ys + m * 128u;
++      float4 v = float4(y[lane], y[lane + 32u], y[lane + 64u], y[lane + 96u]);
++      tfq6_fwht128_simd4(v, lane);
++      if (has_sv) {
++        const device half* s = su_sv + d.sv_off + r0;
++        v *= float4(float(s[lane]), float(s[lane + 32u]), float(s[lane + 64u]), float(s[lane + 96u]));
++      }
++      device bfloat* a = ACT + ulong(q[g0 + m]) * P.n + r0;
++      TFQ6_UNROLL for (uint i = 0u; i < 4u; ++i) {
++        const float c = max(P.clamp * precise::tanh(float(bfloat(v[i])) / P.clamp), 0.0f);
++        a[lane + 32u * i] = bfloat(c * c);
++      }
++    }
++  }
++}
++
++// Down: split partials of y[pick] = act[pick] W2_e^T before the output transform. Grid (n / 128, splits, picks).
++template <uint NR>
++kernel void m5q_down_impl(
++    const device uint* W               [[buffer(0)]],
++    const device half* scales          [[buffer(1)]],
++    const device half* su_sv           [[buffer(2)]],
++    const device uchar* rb_rates       [[buffer(3)]],
++    const device ulong* rb_woffs       [[buffer(4)]],
++    const device Tfq6ExpertDesc* descs [[buffer(5)]],
++    const device bfloat* ACT           [[buffer(6)]],
++    const device uint* ids             [[buffer(7)]],
++    device float* PART                 [[buffer(8)]],
++    constant M5QMoeParams& P           [[buffer(9)]],
++    uint3 gid                          [[threadgroup_position_in_grid]],
++    ushort sg                          [[simdgroup_index_in_threadgroup]],
++    ushort lane                        [[thread_index_in_simdgroup]]) {
++  uint q[M5Q_MAXR], count;
++  const uint picks = P.rows * P.topk;
++  if (!m5q_members(ids, gid.z, picks, q, count)) return;
++  const Tfq6ExpertDesc d = descs[P.experts + ids[gid.z]];
++  const uint rb = gid.x, split = gid.y, n_bc = P.k >> 7;
++  const uint b0 = split * P.bc_per, b1 = min(n_bc, b0 + P.bc_per);
++  uint r2 = 6u;
++  const device uint* W_rb = tfq6_resolve_expert_rb(W, rb_rates, rb_woffs, d, rb, n_bc, r2);
++  const device half* sc_row = scales + ulong(d.sc_off) + ulong(rb) * n_bc;
++  const bool has_su = (d.flags & TFQ6_FLAG_HAS_SU) != 0u && d.su_off != TFQ6_NO_VEC;
++  constexpr uint KW = M5Q_CH * 128u;
++  threadgroup float xs[NR * KW];
++  threadgroup float ys[NR * 128];
++  for (uint g0 = 0u; g0 < count; g0 += NR) {
++    const uint nb = min(NR, count - g0);
++    uint src[NR];
++    TFQ6_UNROLL for (uint m = 0u; m < NR; ++m) src[m] = q[min(g0 + m, count - 1u)];
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    m5_stage<NR>(xs, KW, ACT, P.k, src, nb, b0, b1, P.k, su_sv + d.su_off, has_su, sg, lane);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float acc[M5_MV_S][NR];
++    m5q_dot<NR>(acc, W_rb, sc_row, r2, b0, b1, xs, KW, nb, sg, lane);
++    m5_gather<NR>(acc, ys, nb, sg, lane);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint i = sg * 32u + lane; i < nb * 128u; i += M5_MV_SG * 32u) {
++      const uint m = i >> 7, c = i & 127u;
++      PART[(ulong(split) * picks + q[g0 + m]) * P.n + rb * 128u + c] = ys[i];
++    }
++  }
++}
++
++// out[row, :] = bf16(sum over slots of weight * y[pick]), y = S_v FWHT(sum of the splits). Grid (n / 128, rows) of 32.
++kernel void m5q_combine(
++    const device float* PART           [[buffer(0)]],
++    const device half* su_sv           [[buffer(1)]],
++    const device Tfq6ExpertDesc* descs [[buffer(2)]],
++    const device uint* ids             [[buffer(3)]],
++    const device float* weights        [[buffer(4)]],
++    device bfloat* OUT                 [[buffer(5)]],
++    constant M5QMoeParams& P           [[buffer(6)]],
++    uint2 gid                          [[threadgroup_position_in_grid]],
++    ushort lane                        [[thread_index_in_simdgroup]]) {
++  const uint r0 = gid.x * 128u, row = gid.y, picks = P.rows * P.topk;
++  float4 acc = 0.0f;
++  for (uint slot = 0u; slot < P.topk; ++slot) {
++    const uint p = row * P.topk + slot;
++    float4 v = 0.0f;
++    for (uint s = 0u; s < P.splits; ++s) {
++      const device float* x = PART + (ulong(s) * picks + p) * P.n + r0;
++      v += float4(x[lane], x[lane + 32u], x[lane + 64u], x[lane + 96u]);
++    }
++    tfq6_fwht128_simd4(v, lane);
++    const Tfq6ExpertDesc d = descs[P.experts + ids[p]];
++    if ((d.flags & TFQ6_FLAG_HAS_SV) != 0u && d.sv_off != TFQ6_NO_VEC) {
++      const device half* sv = su_sv + d.sv_off + r0;
++      v *= float4(float(sv[lane]), float(sv[lane + 32u]), float(sv[lane + 64u]), float(sv[lane + 96u]));
++    }
++    acc = fma(float4(weights[p]), v, acc);
++  }
++  device bfloat* o = OUT + ulong(row) * P.n + r0;
++  o[lane] = bfloat(acc.x);
++  o[lane + 32u] = bfloat(acc.y);
++  o[lane + 64u] = bfloat(acc.z);
++  o[lane + 96u] = bfloat(acc.w);
++}
++
++// One member a pass: with few experts shared between rows, re-decoding beats holding several members.
++template [[host_name("m5q_up")]] [[kernel]] decltype(m5q_up_impl<1>) m5q_up_impl<1>;
++template [[host_name("m5q_down")]] [[kernel]] decltype(m5q_down_impl<1>) m5q_down_impl<1>;
+diff --git a/zig/kernels/metal/mistral5/tfq_mv.metal b/zig/kernels/metal/mistral5/tfq_mv.metal
+new file mode 100644
+index 000000000..e331054a8
+--- /dev/null
++++ b/zig/kernels/metal/mistral5/tfq_mv.metal
+@@ -0,0 +1,214 @@
++// Mistral 5's TFP6 dense matvec, 1..16 rows: each weight block decoded once for all rows, K split to fill the GPU.
++
++constant constexpr uint M5_MV_S = 2;                // 16-row stripes a simdgroup owns
++constant constexpr uint M5_MV_SG = 8 / M5_MV_S;     // simdgroups a threadgroup: one 128-row block
++constant constexpr uint M5_MV_XS = 16 * 128;        // floats of staged x a threadgroup holds
++
++// A split writes fp32 partials that m5_mv_finish sums in split order; the split depends on the tensor's shape only.
++struct M5MvParams {
++  uint rows;     // x rows, 1..16
++  uint n;        // padded output rows (multiple of 128)
++  uint k;        // padded input columns (multiple of 128)
++  uint orig_n;   // unpadded output rows
++  uint ldo;      // output row stride in elements
++  uint rate_x2;  // uniform rate; 0 when mixed
++  uint has_sv;   // 1 when S_v is present
++  uint is_mixed; // 1 when each 128-row block has its own rate
++  uint add_res;  // 1: out += y
++  uint bc_per;   // 128-column blocks a split
++  uint splits;   // K splits; 1 finishes in the kernel
++  uint ldx;      // x row stride in elements
++  uint orig_k;   // unpadded input columns
++  uint has_su;   // 1 when S_u is present
++  uint pad0, pad1;
++};
++
++// tfq6_fma8_exact with the weights already converted: the same fma chain.
++inline float m5_fma8(float4 w0, float4 w1, float4 x0, float4 x1, float acc) {
++  acc = fma(w0.x, x0.x, acc);
++  acc = fma(w0.y, x0.y, acc);
++  acc = fma(w0.z, x0.z, acc);
++  acc = fma(w0.w, x0.w, acc);
++  acc = fma(w1.x, x1.x, acc);
++  acc = fma(w1.y, x1.y, acc);
++  acc = fma(w1.z, x1.z, acc);
++  acc = fma(w1.w, x1.w, acc);
++  return acc;
++}
++
++// xs[m * kw + (bc - b0) * 128 + c] = FWHT-128(S_u * x[src[m]]) over blocks [b0, b1) of nb rows; zero past orig_k.
++template <uint NR>
++inline void m5_stage(threadgroup float* xs, uint kw, const device bfloat* X, uint ldx, thread const uint (&src)[NR],
++    uint nb, uint b0, uint b1, uint orig_k, const device half* su, bool has_su, ushort sg, ushort lane) {
++  const uint nbc = b1 - b0;
++  for (uint t = sg; t < nb * nbc; t += M5_MV_SG) {
++    const uint m = t / nbc, c0 = (b0 + t % nbc) * 128u;
++    float4 v = tfq6_load4_padded(X + ulong(src[m]) * ldx, c0, orig_k, lane);
++    if (has_su) {
++      const device half* u = su + c0;
++      v *= float4(float(u[lane]), float(u[lane + 32u]), float(u[lane + 64u]), float(u[lane + 96u]));
++    }
++    tfq6_fwht128_simd4(v, lane);
++    threadgroup float* d = xs + m * kw + (c0 - b0 * 128u);
++    d[lane] = v.x;
++    d[lane + 32u] = v.y;
++    d[lane + 64u] = v.z;
++    d[lane + 96u] = v.w;
++  }
++}
++
++// acc[s][m] += block sums over [b0, b1), x from xs: the shared kernels' fma order for every (stripe, row).
++template <uint FIXED_RATE, uint NR>
++inline void m5_dot(thread float (&acc)[M5_MV_S][NR], const device uint* W_rb, const device half* sc_row, uint r2,
++    uint b0, uint b1, const threadgroup float* xs, uint kw, uint nb, ushort sg, ushort lane) {
++  constexpr uint S = M5_MV_S;
++  const uint tw = 4u * r2;
++  const float unit = tfq6_unit_f32(r2);
++  const uint col8 = (uint(lane) & 1u) * 8u;
++  for (uint bc = b0; bc < b1; ++bc) {
++    const device uint* wb = W_rb + ulong(bc) * (64ul * tw) + ulong(sg) * S * tw;
++    const threadgroup float* xb = xs + (bc - b0) * 128u + col8;
++    float bacc[S][NR];
++    TFQ6_UNROLL for (uint s = 0u; s < S; ++s) TFQ6_UNROLL for (uint m = 0u; m < NR; ++m) bacc[s][m] = 0.0f;
++    TFQ6_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
++      float4 f0[S], f1[S];
++      TFQ6_UNROLL for (uint s = 0u; s < S; ++s) {
++        char4 w0, w1;
++        tfq6_decode_lane8<FIXED_RATE>(wb + ulong(8u * tc8 + s) * tw, r2, lane, w0, w1);
++        f0[s] = float4(w0);
++        f1[s] = float4(w1);
++      }
++      TFQ6_UNROLL for (uint m = 0u; m < NR; ++m) {
++        if (m < nb) {
++          const threadgroup float4* xp = reinterpret_cast<const threadgroup float4*>(xb + m * kw + tc8 * 16u);
++          const float4 x0 = xp[0], x1 = xp[1];
++          TFQ6_UNROLL for (uint s = 0u; s < S; ++s) bacc[s][m] = m5_fma8(f0[s], f1[s], x0, x1, bacc[s][m]);
++        }
++      }
++    }
++    const float fsc = float(sc_row[bc]) * unit;
++    TFQ6_UNROLL for (uint s = 0u; s < S; ++s) TFQ6_UNROLL for (uint m = 0u; m < NR; ++m) {
++      if (m < nb) acc[s][m] = fma(bacc[s][m], fsc, acc[s][m]);
++    }
++  }
++}
++
++// The pair-lane sums of acc into ys[m * 128 + row of the block].
++template <uint NR>
++inline void m5_gather(thread float (&acc)[M5_MV_S][NR], threadgroup float* ys, uint nb, ushort sg, ushort lane) {
++  TFQ6_UNROLL for (uint s = 0u; s < M5_MV_S; ++s) {
++    const uint row = (uint(sg) * M5_MV_S + s) * 16u + (uint(lane) >> 1);
++    TFQ6_UNROLL for (uint m = 0u; m < NR; ++m) {
++      if (m < nb) {
++        const float v = acc[s][m] + simd_shuffle_xor(acc[s][m], 1);
++        if ((lane & 1u) == 0u) ys[m * 128u + row] = v;
++      }
++    }
++  }
++}
++
++// y [128] of row block r0 for one x row: FWHT-128, then S_v; stored as T_OUT.
++template <typename T_OUT>
++inline void m5_mv_store(float4 v, device T_OUT* out, const device half* sv, constant M5MvParams& P, uint r0,
++    ushort lane) {
++  tfq6_fwht128_simd4(v, lane);
++  if (P.has_sv != 0u) {
++    const device half* s = sv + r0;
++    v *= float4(float(s[lane]), float(s[lane + 32u]), float(s[lane + 64u]), float(s[lane + 96u]));
++  }
++  tfq6_store4_padded(out, r0, P.orig_n, lane, v, P.add_res);
++}
++
++// Grid (n / 128, splits, row groups of NR) of 32 * M5_MV_SG threads; a simdgroup owns M5_MV_S stripes of the block.
++template <uint FIXED_RATE, uint NR, typename T_OUT>
++kernel void m5_mv_impl(
++    const device uint* W         [[buffer(0)]],
++    const device half* scales    [[buffer(1)]],
++    const device bfloat* X       [[buffer(2)]],
++    device T_OUT* OUT            [[buffer(3)]],
++    const device half* sv        [[buffer(4)]],
++    const device uchar* rb_rates [[buffer(5)]],
++    const device ulong* rb_woffs [[buffer(6)]],
++    device float* PART           [[buffer(7)]],
++    constant M5MvParams& P       [[buffer(8)]],
++    const device half* su        [[buffer(9)]],
++    uint3 gid                    [[threadgroup_position_in_grid]],
++    ushort sg                    [[simdgroup_index_in_threadgroup]],
++    ushort lane                  [[thread_index_in_simdgroup]]) {
++  const uint rb = gid.x, split = gid.y, m0 = gid.z * NR;
++  const uint n_bc = P.k >> 7;
++  const uint b0 = split * P.bc_per, b1 = min(n_bc, b0 + P.bc_per);
++  uint r2;
++  const device uint* W_rb;
++  if (FIXED_RATE >= 3u) {
++    r2 = FIXED_RATE;
++    W_rb = W + ulong(rb) * n_bc * (256ul * FIXED_RATE);
++  } else if (P.is_mixed != 0u) {
++    r2 = uint(rb_rates[rb]);
++    W_rb = W + rb_woffs[rb];
++  } else {
++    r2 = P.rate_x2;
++    W_rb = W + ulong(rb) * n_bc * (256ul * r2);
++  }
++  const device half* sc_row = scales + ulong(rb) * n_bc;
++  const uint nb = min(NR, P.rows - m0);
++  uint src[NR];
++  TFQ6_UNROLL for (uint m = 0u; m < NR; ++m) src[m] = m0 + min(m, nb - 1u);
++
++  // x a chunk of CH blocks at a time: as much of the split as the staging buffer holds for NR rows.
++  constexpr uint CH = M5_MV_XS / (NR * 128u);
++  threadgroup float xs[M5_MV_XS];
++  float acc[M5_MV_S][NR];
++  TFQ6_UNROLL for (uint s = 0u; s < M5_MV_S; ++s) TFQ6_UNROLL for (uint m = 0u; m < NR; ++m) acc[s][m] = 0.0f;
++  for (uint c0 = b0; c0 < b1; c0 += CH) {
++    const uint c1 = min(b1, c0 + CH);
++    if (c0 != b0) threadgroup_barrier(mem_flags::mem_threadgroup);
++    m5_stage<NR>(xs, CH * 128u, X, P.ldx, src, nb, c0, c1, P.orig_k, su, P.has_su != 0u, sg, lane);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    m5_dot<FIXED_RATE, NR>(acc, W_rb, sc_row, r2, c0, c1, xs, CH * 128u, nb, sg, lane);
++  }
++
++  threadgroup float ys[NR * 128];
++  m5_gather<NR>(acc, ys, nb, sg, lane);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (P.splits == 1u) {
++    for (uint m = sg; m < nb; m += M5_MV_SG) {
++      const threadgroup float* y = ys + m * 128u;
++      const float4 v = float4(y[lane], y[lane + 32u], y[lane + 64u], y[lane + 96u]);
++      m5_mv_store(v, OUT + ulong(m0 + m) * P.ldo, sv, P, rb * 128u, lane);
++    }
++    return;
++  }
++  for (uint i = uint(sg) * 32u + lane; i < nb * 128u; i += M5_MV_SG * 32u) {
++    PART[(ulong(split) * P.rows + m0 + (i >> 7)) * P.n + rb * 128u + (i & 127u)] = ys[i];
++  }
++}
++
++// OUT row `row`, block rb = the sum of its splits' partials in split order, transformed. Grid (n / 128, rows) of 32.
++template <typename T_OUT>
++kernel void m5_mv_finish_impl(
++    const device float* PART [[buffer(0)]],
++    device T_OUT* OUT        [[buffer(1)]],
++    const device half* sv    [[buffer(2)]],
++    constant M5MvParams& P   [[buffer(3)]],
++    uint2 gid                [[threadgroup_position_in_grid]],
++    ushort lane              [[thread_index_in_simdgroup]]) {
++  const uint rb = gid.x, m = gid.y;
++  const uint r0 = rb * 128u;
++  float4 v = 0.0f;
++  for (uint s = 0u; s < P.splits; ++s) {
++    const device float* p = PART + (ulong(s) * P.rows + m) * P.n + r0;
++    v += float4(p[lane], p[lane + 32u], p[lane + 64u], p[lane + 96u]);
++  }
++  m5_mv_store(v, OUT + ulong(m) * P.ldo, sv, P, r0, lane);
++}
++
++#define M5_MV(RATE, NR, T, TN) template [[host_name("m5_mv_" #NR "_" TN "_r" #RATE)]] [[kernel]] \
++  decltype(m5_mv_impl<RATE##u, NR, T>) m5_mv_impl<RATE##u, NR, T>;
++#define M5_MV_RATES(NR, T, TN) M5_MV(0, NR, T, TN) M5_MV(6, NR, T, TN) M5_MV(7, NR, T, TN) M5_MV(8, NR, T, TN)
++#define M5_MV_ROWS(T, TN) M5_MV_RATES(1, T, TN) M5_MV_RATES(2, T, TN) M5_MV_RATES(4, T, TN) M5_MV_RATES(8, T, TN)
++M5_MV_ROWS(bfloat, "bf16")
++M5_MV_ROWS(float, "f32")
++
++template [[host_name("m5_mv_finish_bf16")]] [[kernel]] decltype(m5_mv_finish_impl<bfloat>) m5_mv_finish_impl<bfloat>;
++template [[host_name("m5_mv_finish_f32")]] [[kernel]] decltype(m5_mv_finish_impl<float>) m5_mv_finish_impl<float>;
+diff --git a/zig/kernels/metal/sources.zig b/zig/kernels/metal/sources.zig
+index 3e5b9ec53..5909821e8 100644
+--- a/zig/kernels/metal/sources.zig
++++ b/zig/kernels/metal/sources.zig
+@@ -70,8 +70,8 @@ pub const mistral5_gdp = @embedFile("mistral5/gdp.metal");
+ pub const mistral5_mqa = @embedFile("mistral5/mqa.metal");
+ pub const mistral5_moe = @embedFile("mistral5/moe.metal");
+ pub const mistral5_glue = @embedFile("core/bf16_matvec.metal") ++ @embedFile("mistral5/glue.metal");
+-/// Mistral 5's TFQ pack: the shared TFP6 kernels (tfq6/) and the copy that feeds them each pick's latent.
+-pub const mistral5_tfq = tfq6 ++ @embedFile("mistral5/tfq.metal");
++/// Mistral 5's TFQ pack: the shared TFP6 kernels (tfq6/), then its own dense matvec and routed experts over them.
++pub const mistral5_tfq = tfq6 ++ @embedFile("mistral5/tfq_mv.metal") ++ @embedFile("mistral5/tfq_moe.metal");
+ 
+ /// TFQ v6 (TFP6) shared kernels: dense matvecs, MoE projections and their activation transforms.
+ pub const tfq6 = @embedFile("tfq6/tfq6.metal") ++ @embedFile("tfq6/tfq6_part1.metal") ++ @embedFile("tfq6/tfq6_part2.metal") ++
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+index 5a5a2ca00..ff6404f1d 100644
+--- a/zig/src/families/mistral5/metal_forward.zig
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -79,9 +79,8 @@ pub const Buf = enum {
+     a,
+     /// fp32 logits [rows, vocab].
+     logits,
+-    /// TFQ pack: a TFP6 projection's rotated input [rows, widest input] f32; each pick's latent [rows, 10, 768].
+-    xrot,
+-    rr,
++    /// TFP6 split partials (tk.part_bytes).
++    part,
+     /// MTP head (metal_mtp.zig): its normed [embedding; hidden] [rows, 6144], x0, MQA out, r, s and h' [rows, dim].
+     cat,
+     x0,
+@@ -95,7 +94,7 @@ pub const Buf = enum {
+ };
+ const buf_count = @typeInfo(Buf).@"enum".field_names.len;
+ 
+-fn bytes(b: Buf, c: *const config.Config, capacity: usize, xrot_k: usize) usize {
++fn bytes(b: Buf, c: *const config.Config, capacity: usize) usize {
+     const hidden = @max(c.hidden_dim, c.moe.hidden);
+     const e = moe.scratchBytes(R);
+     return R * switch (b) {
+@@ -121,8 +120,7 @@ fn bytes(b: Buf, c: *const config.Config, capacity: usize, xrot_k: usize) usize
+         .ey => e.y / R,
+         .h, .a => hidden * 2,
+         .logits => @as(usize, c.vocab) * 4,
+-        .xrot => xrot_k * 4,
+-        .rr => moe.topk * moe.latent * 2,
++        .part => part_slots * tk.part_bytes / R,
+         .cat => 2 * D * 2,
+         .x0, .attn, .res, .ms, .hp => D * 2,
+         .mtp_logits => @as(usize, c.vocab) * 4,
+@@ -130,6 +128,19 @@ fn bytes(b: Buf, c: *const config.Config, capacity: usize, xrot_k: usize) usize
+     };
+ }
+ 
++/// One projection of a group: y[:, col..col + n] of a row `ld` wide = x [rows, k] W^T.
++pub const Proj = struct { x: Buf, w: weights.Linear, y: Buf, col: usize = 0, ld: u32, k: u32 };
++
++/// Split TFP6 projections of a group waiting for their finish pass, and the partial scratch they hold.
++const Pending = struct {
++    at: [8]struct { i: u32, b: tk.Linear } = undefined,
++    n: usize = 0,
++    part: usize = 0,
++};
++
++/// Groups of split projections the partial scratch holds, at tk.part_bytes each.
++const part_slots = 8;
++
+ /// One call's results, valid until the next call.
+ pub const Out = struct { logits: []const f32, ids: []const u32 };
+ 
+@@ -157,8 +168,6 @@ pub const Forward = struct {
+     m: *const model.Model,
+     st: *State,
+     bufs: [buf_count]mtl.Buffer,
+-    /// The widest TFP6 input `xrot` holds; 0 without a pack.
+-    xrot_k: u32,
+     /// Per-stage GPU time when set: every stage waits on its own command buffer (slow; profiles only).
+     prof: ?*Profile = null,
+     /// The call's command buffer and encoder; a profiled stage swaps them.
+@@ -168,12 +177,11 @@ pub const Forward = struct {
+     framing: bool = false,
+ 
+     pub fn init(m: *const model.Model, st: *State) !Forward {
+-        const xrot_k: u32 = if (m.pack) |p| p.max_k else 0;
+-        var f: Forward = .{ .m = m, .st = st, .bufs = undefined, .xrot_k = xrot_k };
++        var f: Forward = .{ .m = m, .st = st, .bufs = undefined };
+         var made: usize = 0;
+         errdefer for (f.bufs[0..made]) |x| x.deinit();
+         for (&f.bufs, 0..) |*x, i| {
+-            const n = bytes(@fromBackingInt(@intCast(i)), &m.config, st.capacity, xrot_k);
++            const n = bytes(@fromBackingInt(@intCast(i)), &m.config, st.capacity);
+             x.* = try m.device.buffer(@max(n, 16), mtl.ResourceOptions.shared);
+             made += 1;
+         }
+@@ -217,6 +225,7 @@ pub const Forward = struct {
+         {
+             errdefer f.enc.end();
+             glue.encodeEmbed(&m.p.glue, f.enc, try m.ref(m.w.embed), f.ref(.ids), f.ref(.s), rows);
++            f.enc.barrier();
+             _ = try f.stage("embed");
+             try f.encodeRange(rows, 0, m.w.sublayers.len);
+             try f.encodeHead(f.enc, rows);
+@@ -247,6 +256,7 @@ pub const Forward = struct {
+     fn encodeHead(f: *Forward, enc: mtl.ComputeEncoder, rows: u32) !void {
+         const m = f.m;
+         glue.encodeRead(&m.p.glue, enc, f.ref(.s), try m.ref(m.w.readout), try m.ref(m.w.norm), f.ref(.head_y), rows);
++        enc.barrier();
+         try f.encodeLogits(enc, f.ref(.head_y), f.ref(.logits), f.ref(.out_ids), rows);
+     }
+ 
+@@ -254,11 +264,13 @@ pub const Forward = struct {
+     pub fn encodeLogits(f: *Forward, enc: mtl.ComputeEncoder, y: Ref, logits: Ref, ids: Ref, rows: u32) !void {
+         const m = f.m;
+         if (m.w.output.tfp6) |i| {
+-            try f.packed6(enc, i, y, D, logits, m.config.vocab, .f32, rows);
++            const d = m.dense(i);
++            const b: tk.Linear = .{ .x = as(tk.Ref, y), .ldx = D, .y = as(tk.Ref, logits), .ldy = m.config.vocab, .out = .f32, .part = as(tk.Ref, f.ref(.part)) };
++            tk.encodeLinear(&m.tfq.?, enc, d.shard, d.meta, b, rows);
+             enc.barrier();
+-            return glue.encodeArgmax(&m.p.glue, enc, logits, ids, rows, m.config.vocab);
+-        }
+-        glue.encodeHead(&m.p.glue, enc, y, try m.ref(m.w.output.weight), logits, ids, rows, m.config.vocab, D);
++            glue.encodeArgmax(&m.p.glue, enc, logits, ids, rows, m.config.vocab);
++        } else glue.encodeHead(&m.p.glue, enc, y, try m.ref(m.w.output.weight), logits, ids, rows, m.config.vocab, D);
++        enc.barrier();
+     }
+ 
+     /// Sublayers [from, to) over the streams already in S at the stream's position; no head, the position kept.
+@@ -328,6 +340,7 @@ pub const Forward = struct {
+                     const e = &subs[i + 1].part.moe;
+                     try f.read(f.enc, e.shortcut.?, e.pre_norm, .xs, rows);
+                 }
++                f.enc.barrier();
+                 _ = try f.stage("read");
+                 switch (s.part) {
+                     .gdp => |*g| try f.gdpMixer(g, gi, rows),
+@@ -337,23 +350,28 @@ pub const Forward = struct {
+                 gi += @intFromBool(s.part == .gdp);
+                 ai += @intFromBool(s.part == .attention);
+                 try f.write(f.enc, s.link, false, rows);
++                f.enc.barrier();
+                 _ = try f.stage("write");
+             },
+             .moe => |*e| {
+                 try f.read(f.enc, s.link.read, s.norm, .xf, rows);
++                f.enc.barrier();
+                 _ = try f.stage("read");
+                 try f.routed(e, f.m.tables[i], rows);
+                 try f.ffn(f.enc, e.shared_up, e.shared_down, f.m.config.moe.hidden, .u_shared, rows);
+                 _ = try f.stage("moe.shared");
+                 try f.write(f.enc, s.link, true, rows);
++                f.enc.barrier();
+                 _ = try f.stage("write");
+             },
+             .dense => |*d| {
+                 try f.read(f.enc, s.link.read, s.norm, .xf, rows);
++                f.enc.barrier();
+                 _ = try f.stage("read");
+                 try f.ffn(f.enc, d.up, d.down, f.m.config.hidden_dim, .u, rows);
+                 _ = try f.stage("dense.ffn");
+                 try f.write(f.enc, s.link, false, rows);
++                f.enc.barrier();
+                 _ = try f.stage("write");
+             },
+         };
+@@ -372,22 +390,50 @@ pub const Forward = struct {
+         glue.encodeWrite(&m.p.glue, enc, f.ref(.s), f.ref(.u), extra, try m.ref(link.write), try m.ref(link.retention), rows);
+     }
+ 
+-    /// y[:, col..col + n] of a row `ld` wide = x [rows, k] W^T, W BF16 or the pack's TFP6.
++    /// y[:, col..col + n] of a row `ld` wide = x [rows, k] W^T, W BF16 or the pack's TFP6; then a barrier.
+     pub fn linear(f: *Forward, enc: mtl.ComputeEncoder, x: Buf, w: weights.Linear, y: Buf, col: usize, ld: u32, rows: u32, k: u32) !void {
+-        const n: u32 = @intCast(w.weight.shape[0]);
+-        std.debug.assert(w.weight.shape[1] == k and col + n <= ld);
+-        var out = f.ref(y);
+-        out.off += col * 2;
+-        if (w.tfp6) |i| return f.packed6(enc, i, f.ref(x), k, out, ld, .bf16, rows);
+-        glue.encodeMatvecLd(&f.m.p.glue, enc, f.ref(x), try f.m.ref(w.weight), out, ld, rows, n, k);
++        try f.project(enc, &.{.{ .x = x, .w = w, .y = y, .col = col, .ld = ld, .k = k }}, rows);
++    }
++
++    /// Projections that do not read each other's outputs, run side by side; then a barrier.
++    pub fn project(f: *Forward, enc: mtl.ComputeEncoder, ps: []const Proj, rows: u32) !void {
++        var pend: Pending = .{};
++        try f.projectMain(enc, ps, rows, &pend);
++        enc.barrier();
++        if (pend.n == 0) return;
++        f.projectFinish(enc, &pend, rows);
++        enc.barrier();
+     }
+ 
+-    /// out [rows, n] (row stride ldy) = x [rows, ldx] W^T for the pack's TFP6 projection `i`.
+-    fn packed6(f: *Forward, enc: mtl.ComputeEncoder, i: u32, x: Ref, ldx: u32, out: Ref, ldy: u32, t: tk.Out, rows: u32) !void {
+-        const d = f.m.dense(i);
+-        if (d.meta.c > f.xrot_k) return error.Mistral5Tfp6TooWide;
+-        const b: tk.Linear = .{ .x = as(tk.Ref, x), .ldx = ldx, .xrot = as(tk.Ref, f.ref(.xrot)), .y = as(tk.Ref, out), .ldy = ldy, .out = t };
+-        tk.encodeLinear(&f.m.tfq.?, enc, d.shard, d.meta, b, rows);
++    /// The matvec pass of each projection; split TFP6 calls wait in `pend` for projectFinish after a barrier.
++    fn projectMain(f: *Forward, enc: mtl.ComputeEncoder, ps: []const Proj, rows: u32, pend: *Pending) !void {
++        const scratch = f.ref(.part);
++        for (ps) |pr| {
++            const n: u32 = @intCast(pr.w.weight.shape[0]);
++            std.debug.assert(pr.w.weight.shape[1] == pr.k and pr.col + n <= pr.ld);
++            var out = f.ref(pr.y);
++            out.off += pr.col * 2;
++            const i = pr.w.tfp6 orelse {
++                glue.encodeMatvecLd(&f.m.p.glue, enc, f.ref(pr.x), try f.m.ref(pr.w.weight), out, pr.ld, rows, n, pr.k);
++                continue;
++            };
++            const d = f.m.dense(i);
++            const need = tk.partBytes(d.meta, rows);
++            if (need > 0 and (pend.n == pend.at.len or pend.part + need > part_slots * tk.part_bytes)) return error.Mistral5ProjectGroup;
++            const at: tk.Ref = .{ .buf = scratch.buf, .off = scratch.off + pend.part };
++            const b: tk.Linear = .{ .x = as(tk.Ref, f.ref(pr.x)), .ldx = pr.k, .y = as(tk.Ref, out), .ldy = pr.ld, .out = .bf16, .part = at };
++            if (!tk.encodeLinearMain(&f.m.tfq.?, enc, d.shard, d.meta, b, rows)) continue;
++            pend.part += need;
++            pend.at[pend.n] = .{ .i = i, .b = b };
++            pend.n += 1;
++        }
++    }
++
++    fn projectFinish(f: *Forward, enc: mtl.ComputeEncoder, pend: *const Pending, rows: u32) void {
++        for (pend.at[0..pend.n]) |x| {
++            const d = f.m.dense(x.i);
++            tk.encodeLinearFinish(&f.m.tfq.?, enc, d.shard, d.meta, x.b, rows);
++        }
+     }
+ 
+     /// Section 4: G1, G2 into one projection row, G3-G8 by the GDP kernels, G9 into u.
+@@ -398,7 +444,9 @@ pub const Forward = struct {
+         const parts = [_]struct { weights.Linear, usize }{
+             .{ g.q, 0 }, .{ g.k, gdp_k }, .{ g.v, gdp_v }, .{ g.gate, gdp_gate }, .{ g.decay, gdp_decay }, .{ g.beta, gdp_beta },
+         };
+-        for (parts) |pt| try f.linear(enc, .x, pt[0], .proj, pt[1], gdp_ld, rows, D);
++        var ps: [parts.len]Proj = undefined;
++        for (&ps, parts) |*pr, pt| pr.* = .{ .x = .x, .w = pt[0], .y = .proj, .col = pt[1], .ld = gdp_ld, .k = D };
++        try f.project(enc, &ps, rows);
+         enc = try f.stage("gdp.proj");
+         const proj = f.ref(.proj);
+         const at = struct {
+@@ -416,9 +464,12 @@ pub const Forward = struct {
+         const dt_bias = as(gdp.At, try m.ref(g.dt_bias));
+         const gb = .{ as(gdp.At, f.ref(.g)), as(gdp.At, f.ref(.b)) };
+         gdp.encodePrep(p, enc, at(proj, gdp_decay), gdp_ld, at(proj, gdp_beta), gdp_ld, a_log, dt_bias, gb[0], gb[1], rows);
++        enc.barrier();
+         gdp.encodeRecur(p, enc, as(gdp.At, f.ref(.conv)), gb[0], gb[1], as(gdp.At, f.st.recAt(gi)), as(gdp.At, f.ref(.o)), rows, f.frames(.rec, gi));
++        enc.barrier();
+         const o_norm = as(gdp.At, try m.ref(g.out_norm));
+         gdp.encodeGatedNorm(p, enc, as(gdp.At, f.ref(.o)), at(proj, gdp_gate), gdp_ld, o_norm, as(gdp.At, f.ref(.y)), rows);
++        enc.barrier();
+         enc = try f.stage("gdp.core");
+         try f.linear(enc, .y, g.out, .u, 0, D, rows, gdp.out_width);
+         _ = try f.stage("gdp.out");
+@@ -436,16 +487,19 @@ pub const Forward = struct {
+         const p = &m.p.mqa;
+         const ix = &a.indexer;
+         const R5 = mqa.Ref;
+-        try f.linear(enc, .x, a.q, .qkv, 0, mqa_ld, rows, D);
+-        try f.linear(enc, .x, a.k, .qkv, mqa_q, mqa_ld, rows, D);
+-        try f.linear(enc, .x, a.v, .qkv, mqa_q + mqa.head_dim, mqa_ld, rows, D);
++        // The indexer's q_in norm beside the projections of x; then its q, beside the norm of its keys.
+         const qn = .{ as(R5, try m.ref(ix.q_norm)), as(R5, try m.ref(ix.q_norm_bias)) };
+         mqa.encodeLayerNorm(p, enc, as(R5, f.ref(.x)), D, qn[0], qn[1], as(R5, f.ref(.q_in)), rows, D);
+-        try f.linear(enc, .q_in, ix.q, .qi, 0, mqa.idx_heads * mqa.idx_dim, rows, D);
+-        try f.linear(enc, .x, ix.k, .kiw, 0, kiw_ld, rows, D);
+-        try f.linear(enc, .x, ix.weights, .kiw, mqa.idx_dim, kiw_ld, rows, D);
++        try f.project(enc, &.{
++            .{ .x = .x, .w = a.q, .y = .qkv, .col = 0, .ld = mqa_ld, .k = D },
++            .{ .x = .x, .w = a.k, .y = .qkv, .col = mqa_q, .ld = mqa_ld, .k = D },
++            .{ .x = .x, .w = a.v, .y = .qkv, .col = mqa_q + mqa.head_dim, .ld = mqa_ld, .k = D },
++            .{ .x = .x, .w = ix.k, .y = .kiw, .col = 0, .ld = kiw_ld, .k = D },
++            .{ .x = .x, .w = ix.weights, .y = .kiw, .col = mqa.idx_dim, .ld = kiw_ld, .k = D },
++        }, rows);
+         const kn = .{ as(R5, try m.ref(ix.k_norm)), as(R5, try m.ref(ix.k_norm_bias)) };
+         mqa.encodeLayerNorm(p, enc, as(R5, f.ref(.kiw)), kiw_ld, kn[0], kn[1], as(R5, f.ref(.ki)), rows, mqa.idx_dim);
++        try f.linear(enc, .q_in, ix.q, .qi, 0, mqa.idx_heads * mqa.idx_dim, rows, D);
+         enc = try f.stage("mqa.proj");
+         const qkv = f.ref(.qkv);
+         const k: R5 = .{ .buf = qkv.buf, .off = mqa_q * 2 };
+@@ -454,11 +508,15 @@ pub const Forward = struct {
+         const vc = as(R5, c.v);
+         const kic = as(R5, c.ki);
+         mqa.encodeCacheWrite(p, enc, k, v, mqa_ld, as(R5, f.ref(.ki)), kc, vc, kic, pos, rows);
++        enc.barrier();
+         const w: R5 = .{ .buf = f.ref(.kiw).buf, .off = mqa.idx_dim * 2 };
+         mqa.encodeIndexScore(p, enc, as(R5, f.ref(.qi)), w, kiw_ld, kic, as(R5, f.ref(.scores)), pos, rows);
++        enc.barrier();
+         mqa.encodeTopK(p, enc, as(R5, f.ref(.scores)), as(R5, f.ref(.idx)), as(R5, f.ref(.count)), pos, rows);
++        enc.barrier();
+         const sel = .{ as(R5, f.ref(.idx)), as(R5, f.ref(.count)) };
+         mqa.encodeAttend(p, enc, as(R5, qkv), mqa_ld, kc, vc, sel[0], sel[1], as(R5, f.ref(.o)), rows);
++        enc.barrier();
+         enc = try f.stage("mqa.core");
+         try f.linear(enc, .o, a.out, out, 0, D, rows, mqa_q);
+         _ = try f.stage("mqa.out");
+@@ -471,14 +529,44 @@ pub const Forward = struct {
+         const p = &m.p.moe;
+         const M = moe.Ref;
+         const logits = as(M, f.ref(.router));
++        // The router beside the latent down; the pick beside the latent's split sum.
+         moe.encodeRouter(p, enc, as(M, f.ref(.xs)), as(M, try m.ref(e.router.weight)), logits, rows);
++        var pend: Pending = .{};
++        try f.projectMain(enc, &.{.{ .x = .xs, .w = e.down, .y = .r, .ld = moe.latent, .k = D }}, rows, &pend);
++        enc.barrier();
+         const picks = .{ as(M, f.ref(.pick_ids)), as(M, f.ref(.pick_w)) };
+         moe.encodeSelect(p, enc, logits, as(M, try m.ref(e.bias)), picks[0], picks[1], rows, m.config.moe.routed_scale);
+-        try f.linear(enc, .xs, e.down, .r, 0, moe.latent, rows, D);
++        f.projectFinish(enc, &pend, rows);
++        enc.barrier();
+         enc = try f.stage("moe.route");
++        try f.experts(enc, e, table_buf, rows);
++        enc.barrier();
++        enc = try f.stage("moe.experts");
++        glue.encodeRmsNorm(&m.p.glue, enc, f.ref(.routed), try m.ref(e.latent_norm), f.ref(.rn), rows, moe.latent, m.config.norm_eps);
++        enc.barrier();
++        try f.linear(enc, .rn, e.up, .u, 0, D, rows, moe.latent);
++        _ = try f.stage("moe.up");
++    }
++
++    /// E5, E6 from the latent r and the picks into routed, by the pack's TFP6 experts or the MXFP4 table.
++    pub fn experts(f: *Forward, enc: mtl.ComputeEncoder, e: *const weights.Moe, table_buf: ?mtl.Buffer, rows: u32) !void {
++        const m = f.m;
++        const p = &m.p.moe;
++        const M = moe.Ref;
++        const picks = .{ as(M, f.ref(.pick_ids)), as(M, f.ref(.pick_w)) };
+         if (e.tfp6) |i| {
+-            f.packedExperts(enc, m.packedExperts(i), picks[0], rows);
+-            moe.encodeCombine(p, enc, as(M, f.ref(.ey)), picks[1], as(M, f.ref(.routed)), rows);
++            const T = tk.Ref;
++            const b: tk.Moe = .{
++                .x = as(T, f.ref(.r)),
++                .ids = .{ .buf = picks[0].buf, .off = picks[0].off },
++                .weights = .{ .buf = picks[1].buf, .off = picks[1].off },
++                .act = as(T, f.ref(.act)),
++                .part = as(T, f.ref(.part)),
++                .out = as(T, f.ref(.routed)),
++                .rows = rows,
++                .topk = moe.topk,
++            };
++            tk.encodeMoe(&m.tfq.?, enc, m.packedExperts(i), b, moe.hidden, moe.latent, m.config.clamp);
+         } else {
+             const table: M = .{ .buf = table_buf orelse return error.Mistral5NoExpertTable };
+             moe.encodeExperts(p, enc, .{
+@@ -491,30 +579,13 @@ pub const Forward = struct {
+                 .out = as(M, f.ref(.routed)),
+             }, rows, m.config.clamp);
+         }
+-        enc = try f.stage("moe.experts");
+-        glue.encodeRmsNorm(&m.p.glue, enc, f.ref(.routed), try m.ref(e.latent_norm), f.ref(.rn), rows, moe.latent, m.config.norm_eps);
+-        try f.linear(enc, .rn, e.up, .u, 0, D, rows, moe.latent);
+-        _ = try f.stage("moe.up");
+-    }
+-
+-    /// E5 from the pack's TFP6 experts: act = relu(c tanh(r W1_e^T / c))^2 (bf16), ey = act W2_e^T (f32), a row a pick.
+-    fn packedExperts(f: *Forward, enc: mtl.ComputeEncoder, x: tk.Experts, ids: moe.Ref, rows: u32) void {
+-        const m = f.m;
+-        const tp = &m.tfq.?;
+-        const T = tk.Ref;
+-        const k = moe.topk;
+-        tk.encodeSpread(tp, enc, as(T, f.ref(.r)), as(T, f.ref(.rr)), rows, k, moe.latent);
+-        const up: tk.Picks = .{ .x = as(T, f.ref(.rr)), .ids = .{ .buf = ids.buf, .off = ids.off }, .out = as(T, f.ref(.act)), .rows = rows, .topk = k };
+-        tk.encodeExperts(tp, enc, x, true, up, moe.hidden, moe.latent);
+-        glue.encodeRelu2(&m.p.glue, enc, f.ref(.act), f.ref(.act), rows * k, moe.hidden);
+-        const down: tk.Picks = .{ .x = up.out, .ids = up.ids, .out = as(T, f.ref(.ey)), .rows = rows, .topk = k };
+-        tk.encodeExperts(tp, enc, x, false, down, moe.latent, moe.hidden);
+     }
+ 
+     /// Section 7 on xf: h = xf W1^T, a = relu(16 tanh(h / 16))^2, out = a W2^T.
+     pub fn ffn(f: *Forward, enc: mtl.ComputeEncoder, up: weights.Linear, down: weights.Linear, hidden: u32, out: Buf, rows: u32) !void {
+         try f.linear(enc, .xf, up, .h, 0, hidden, rows, D);
+         glue.encodeRelu2(&f.m.p.glue, enc, f.ref(.h), f.ref(.a), rows, hidden);
++        enc.barrier();
+         try f.linear(enc, .a, down, out, 0, D, rows, hidden);
+     }
+ };
+diff --git a/zig/src/families/mistral5/metal_moe_bench_test.zig b/zig/src/families/mistral5/metal_moe_bench_test.zig
+new file mode 100644
+index 000000000..d6259424b
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_moe_bench_test.zig
+@@ -0,0 +1,70 @@
++//! MoE stage timings over a model's layers (router, latent down, routed experts); set TF_M5_BENCH_MODEL to run.
++const std = @import("std");
++const mtl = @import("metal");
++const model = @import("metal_model.zig");
++const forward = @import("metal_forward.zig");
++const state = @import("metal_state.zig");
++const moe = @import("metal_moe.zig");
++
++const testing = std.testing;
++const Part = enum { router, latent, experts };
++
++fn bf16(v: f32) u16 {
++    return @truncate(@as(u32, @bitCast(v)) >> 16);
++}
++
++/// GPU ms of `part` over every MoE layer for `rows` rows, best of 3.
++fn time(f: *forward.Forward, part: Part, rows: u32) !f64 {
++    const m = f.m;
++    var best: f64 = std.math.inf(f64);
++    for (0..3) |_| {
++        f.begin();
++        for (m.w.sublayers, 0..) |*s, i| if (s.part == .moe) {
++            const e = &s.part.moe;
++            switch (part) {
++                .router => moe.encodeRouter(&m.p.moe, f.enc, model.as(moe.Ref, f.ref(.xs)), model.as(moe.Ref, try m.ref(e.router.weight)), model.as(moe.Ref, f.ref(.router)), rows),
++                .latent => try f.linear(f.enc, .xs, e.down, .r, 0, moe.latent, rows, 3072),
++                .experts => try f.experts(f.enc, e, m.tables[i], rows),
++            }
++            f.enc.barrier();
++        };
++        try forward.Forward.finish(f.cb, f.enc);
++        best = @min(best, f.cb.gpuSeconds());
++    }
++    return best * 1e3;
++}
++
++test "mistral5 moe bench: router, latent down and routed experts over every layer" {
++    const dir = testing.environ.getPosix("TF_M5_BENCH_MODEL") orelse return error.SkipZigTest;
++    var why: []const u8 = "";
++    const m = try model.Model.open(testing.allocator, testing.io, dir, &why);
++    defer m.close();
++    var st = try state.State.init(m.device, &m.config, 256);
++    defer st.deinit();
++    var f = try forward.Forward.init(m, &st);
++    defer f.deinit();
++    var prng = std.Random.DefaultPrng.init(65);
++    const rng = prng.random();
++    for (f.host(u16, .xs)) |*v| v.* = bf16(rng.float(f32) * 2 - 1);
++    for (f.host(u16, .r)) |*v| v.* = bf16(rng.float(f32) * 2 - 1);
++    for (f.host(f32, .pick_w)) |*v| v.* = 0.1 + 0.1 * rng.float(f32);
++    const ids = f.host(u32, .pick_ids);
++    // Touch every expert once so the timed runs read memory, not page faults.
++    for (0..moe.experts / moe.topk + 1) |round| {
++        for (ids[0..moe.topk], 0..) |*id, j| id.* = @intCast((round * moe.topk + j) % moe.experts);
++        _ = try time(&f, .experts, 1);
++    }
++    for (0..forward.max_rows) |row| for (0..moe.topk) |j| {
++        const ri = ids[row * moe.topk ..][0..moe.topk];
++        while (true) {
++            ri[j] = rng.uintLessThan(u32, moe.experts);
++            if (std.mem.indexOfScalar(u32, ri[0..j], ri[j]) == null) break;
++        }
++    };
++    for ([_]u32{ 1, 2, 4, 8 }) |rows| {
++        const r = try time(&f, .router, rows);
++        const l = try time(&f, .latent, rows);
++        const x = try time(&f, .experts, rows);
++        std.debug.print("rows {d}: router {d:.3} ms, latent down {d:.3} ms, experts {d:.3} ms a call\n", .{ rows, r, l, x });
++    }
++}
+diff --git a/zig/src/families/mistral5/metal_mtp.zig b/zig/src/families/mistral5/metal_mtp.zig
+index 012e63e88..9467da506 100644
+--- a/zig/src/families/mistral5/metal_mtp.zig
++++ b/zig/src/families/mistral5/metal_mtp.zig
+@@ -115,16 +115,21 @@ pub const Head = struct {
+         const g = &m.p.glue;
+         const eps = m.config.norm_eps;
+         if (pos + rows > h.capacity) return error.Mistral5ContextFull;
++        // The forward's encoder is concurrent: a barrier after each step the next one reads.
+         glue.encodeMtpIn(g, f.enc, try m.ref(m.w.embed), toks, hidden, ldh, try m.ref(w.norm_e), try m.ref(w.norm_h), f.ref(.cat), rows, eps);
++        f.enc.barrier();
+         try f.linear(f.enc, .cat, w.linear, .x0, 0, D, rows, 2 * D);
+         glue.encodeRmsNorm(g, f.enc, f.ref(.x0), try m.ref(w.attention_norm), f.ref(.x), rows, D, eps);
+         glue.encodeRmsNorm(g, f.enc, f.ref(.x0), try m.ref(w.moe.pre_norm), f.ref(.xs), rows, D, eps);
++        f.enc.barrier();
+         _ = try f.stage("mtp.in");
+         try f.mqaMixer(&w.attention, h.caches(), pos, .attn, rows);
+         glue.encodeAddNorm(g, f.enc, f.ref(.x0), f.ref(.attn), null, try m.ref(w.ffn_norm), f.ref(.res), f.ref(.xf), rows, eps);
++        f.enc.barrier();
+         try f.routed(&w.moe, h.table, rows);
+         try f.ffn(f.enc, w.moe.shared_up, w.moe.shared_down, m.config.moe.hidden, .u_shared, rows);
+         glue.encodeAddNorm(g, f.enc, f.ref(.u), f.ref(.u_shared), f.ref(.res), try m.ref(w.norm), f.ref(.ms), f.ref(.hp), rows, eps);
++        f.enc.barrier();
+         _ = try f.stage("mtp.moe");
+         switch (logits) {
+             .none => {},
+diff --git a/zig/src/families/mistral5/metal_tests.zig b/zig/src/families/mistral5/metal_tests.zig
+index f3c072ce0..a8387603c 100644
+--- a/zig/src/families/mistral5/metal_tests.zig
++++ b/zig/src/families/mistral5/metal_tests.zig
+@@ -7,6 +7,7 @@ test {
+     _ = @import("metal_forward_test.zig");
+     _ = @import("metal_tfq_test.zig");
+     _ = @import("metal_tfq_bench_test.zig");
++    _ = @import("metal_moe_bench_test.zig");
+     _ = @import("metal_window_test.zig");
+     _ = @import("metal_mtp_test.zig");
+ }
+diff --git a/zig/src/families/mistral5/metal_tfq.zig b/zig/src/families/mistral5/metal_tfq.zig
+index b5a300744..8f5148e14 100644
+--- a/zig/src/families/mistral5/metal_tfq.zig
++++ b/zig/src/families/mistral5/metal_tfq.zig
+@@ -103,8 +103,6 @@ pub const Pack = struct {
+     experts: std.ArrayList(Experts) = .empty,
+     /// What weights.openWith reads from the pack rather than its safetensors.
+     names: weights.Quantized,
+-    /// The widest input of a dense projection, padded: the forward's rotated-activation scratch is this wide.
+-    max_k: u32 = 0,
+ 
+     /// The TFP6 shards in `dir`, or null when it holds none (a source checkpoint); `why` names a refusal.
+     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const config.Config, a: std.mem.Allocator, why: *[]const u8) !?*Pack {
+@@ -162,7 +160,6 @@ pub const Pack = struct {
+                 return error.DuplicateTfq6Tensor;
+             }
+             gop.value_ptr.* = .{ .index = @intCast(p.dense.items.len - 1), .out = m.origR(), .in = m.origC() };
+-            p.max_k = @max(p.max_k, m.c);
+         }
+     }
+ 
+diff --git a/zig/src/families/mistral5/metal_tfq_bench_test.zig b/zig/src/families/mistral5/metal_tfq_bench_test.zig
+index 5234dee68..46d03729c 100644
+--- a/zig/src/families/mistral5/metal_tfq_bench_test.zig
++++ b/zig/src/families/mistral5/metal_tfq_bench_test.zig
+@@ -1,61 +1,87 @@
+-//! TFP6 kernel timings at the Nano's shapes beside the BF16 matvec; set TF_M5_TFQ_BENCH to run (informational only).
++//! TFP6 kernel timings on a real pack's dense shard; set TF_M5_TFQ_BENCH and TF_M5_TFQ_PACK to run (informational).
+ const std = @import("std");
+ const mtl = @import("metal");
+ const tfq = @import("metal_tfq.zig");
+ const tk = @import("metal_tfq_kernels.zig");
+-const glue = @import("metal_glue.zig");
+ const t = @import("metal_tfq_test.zig");
+ 
+ const testing = std.testing;
+-const shared = mtl.ResourceOptions.shared;
+-const reps = 50;
+ 
+-/// Microseconds a call: `reps` calls in one command buffer, GPU time over the count.
+-fn time(r: *t.Rig, work: anytype, args: anytype) !f64 {
+-    const cb, const enc = r.begin();
+-    for (0..reps) |_| @call(.auto, work, .{enc} ++ args);
+-    try r.end(cb, enc);
+-    return cb.gpuSeconds() * 1e6 / reps;
+-}
++/// One tensor role across the layers: a name suffix and its shape.
++const Role = struct { suffix: []const u8, r: u32, c: u32 };
++
++const roles = [_]Role{
++    .{ .suffix = "attention.wq", .r = 3072, .c = 3072 },
++    .{ .suffix = "attention.wk", .r = 9216, .c = 3072 },
++    .{ .suffix = "attention.wv", .r = 4608, .c = 3072 },
++    .{ .suffix = "attention.wo", .r = 3072, .c = 1536 },
++    .{ .suffix = "shared_experts.w1", .r = 4096, .c = 3072 },
++    .{ .suffix = "shared_experts.w2", .r = 3072, .c = 4096 },
++    .{ .suffix = "routed_expert_down_proj", .r = 768, .c = 3072 },
++    .{ .suffix = "routed_expert_up_proj", .r = 3072, .c = 768 },
++    .{ .suffix = "output", .r = 262144, .c = 3072 },
++};
+ 
+-test "mistral5 tfq bench: dense TFP6 against BF16, and one layer's routed experts" {
++test "mistral5 tfq bench: dense TFP6 matvecs over every layer's tensor of a role" {
+     if (testing.environ.getPosix("TF_M5_TFQ_BENCH") == null) return error.SkipZigTest;
++    const dir = testing.environ.getPosix("TF_M5_TFQ_PACK") orelse return error.SkipZigTest;
+     var r = try t.Rig.init();
+     defer r.deinit();
+-    var g = try glue.Pipelines.load(r.device);
+-    defer g.deinit();
+     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+-    var prng = std.Random.DefaultPrng.init(64);
+-    var tmp = testing.tmpDir(.{});
+-    defer tmp.cleanup();
+-    const shapes = [_][3]u32{ .{ 3072, 3072, 8 }, .{ 9216, 3072, 8 }, .{ 3072, 4096, 8 }, .{ 768, 3072, 8 }, .{ 4096, 3072, 8 }, .{ 32768, 3072, 12 } };
+-    var specs: [shapes.len]t.Spec = undefined;
+-    for (&specs, shapes, 0..) |*s, sh, i| s.* = .{ .name = try std.fmt.allocPrint(a, "t{d}", .{i}), .r = sh[0], .c = sh[1], .rate = sh[2] };
+-    var s = try t.shardFile(a, prng.random(), &tmp, "bench.tffp6", &specs, r.device);
++    var s = try tfq.Shard.open(testing.io, try std.fs.path.join(a, &.{ dir, "tfq6-00001-of-00001.tffp6" }));
+     defer s.close(testing.io);
+-    const x = try r.buffer(16 * 4096 * 2);
++    try s.bind(r.device);
++    const x = try r.buffer(16 * 12288 * 2);
+     defer x.deinit();
+-    const xrot = try r.buffer(16 * 4096 * 4);
+-    defer xrot.deinit();
+-    const y = try r.buffer(16 * 32768 * 4);
++    const y = try r.buffer(16 * 262144 * 4);
+     defer y.deinit();
+-    const w = try r.buffer(32768 * 4096 * 2);
+-    defer w.deinit();
+-    for (s.view.metas, shapes) |*m, sh| for ([_]u32{ 1, 4, 16 }) |rows| {
+-        const b: tk.Linear = .{ .x = .{ .buf = x }, .ldx = sh[1], .xrot = .{ .buf = xrot }, .y = .{ .buf = y }, .ldy = sh[0], .out = .bf16 };
+-        const us = try time(&r, struct {
+-            fn f(enc: mtl.ComputeEncoder, p: *const tk.Pipelines, sh_: *const tfq.Shard, m_: tfq.Meta, b_: tk.Linear, n: u32) void {
+-                tk.encodeLinear(p, enc, sh_, m_, b_, n);
++    const part = try r.buffer(tk.part_bytes);
++    defer part.deinit();
++    for (roles) |role| {
++        var ms: std.ArrayList(tfq.Meta) = .empty;
++        var bytes: u64 = 0;
++        for (s.view.metas) |*m| if (std.mem.endsWith(u8, m.nameSlice(), role.suffix) and m.origR() == role.r and m.origC() == role.c) {
++            try ms.append(a, m);
++            bytes += m.word_count * 4;
++        };
++        if (ms.items.len == 0) continue;
++        for ([_]u32{ 1, 2, 4, 8, 16 }) |rows| {
++            const b: tk.Linear = .{ .x = .{ .buf = x }, .ldx = role.c, .y = .{ .buf = y }, .ldy = role.r, .out = .bf16, .part = .{ .buf = part } };
++            var best: f64 = std.math.inf(f64);
++            for (0..3) |_| {
++                const cb, const enc = r.begin();
++                for (ms.items) |m| tk.encodeLinear(&r.p, enc, &s, m, b, rows);
++                try r.end(cb, enc);
++                best = @min(best, cb.gpuSeconds());
+             }
+-        }.f, .{ &r.p, &s, m, b, rows });
+-        const bf = try time(&r, struct {
+-            fn f(enc: mtl.ComputeEncoder, p: *const glue.Pipelines, xb: mtl.Buffer, wb: mtl.Buffer, yb: mtl.Buffer, n: u32, o: u32, k: u32) void {
+-                glue.encodeMatvec(p, enc, .{ .buf = xb }, .{ .buf = wb }, .{ .buf = yb }, n, o, k);
+-            }
+-        }.f, .{ &g, x, w, y, rows, sh[0], sh[1] });
+-        const mb = @as(f64, @floatFromInt(m.word_count * 4)) / 1e6;
+-        std.debug.print("[{d}, {d}] rate {d} rows {d}: tfp6 {d:.1} us ({d:.0} GB/s), bf16 {d:.1} us\n", .{ sh[0], sh[1], sh[2], rows, us, mb / us * 1e3, bf });
++            const us = best * 1e6 / @as(f64, @floatFromInt(ms.items.len));
++            const sp = tk.split(ms.items[0].r, ms.items[0].c);
++            std.debug.print("{s} [{d}, {d}] x{d} split {d} rows {d}: {d:.1} us ({d:.0} GB/s)\n", .{ role.suffix, role.r, role.c, ms.items.len, sp.splits, rows, us, @as(f64, @floatFromInt(bytes)) / best / 1e9 });
++        }
++    }
++}
++
++test "mistral5 tfq bench: dispatch cost of a tiny kernel, serial and concurrent" {
++    if (testing.environ.getPosix("TF_M5_TFQ_BENCH") == null) return error.SkipZigTest;
++    var r = try t.Rig.init();
++    defer r.deinit();
++    const b = try r.buffer(1 << 20);
++    defer b.deinit();
++    for ([_]mtl.types.DispatchType{ .serial, .concurrent }) |kind| for ([_]bool{ false, true }) |bar| {
++        const cb = r.queue.commandBuffer();
++        const enc = cb.compute(kind);
++        for (0..1000) |_| {
++            enc.setPipeline(r.p.get("m5_mv_finish_f32"));
++            enc.setBuffer(b, 0, 0);
++            enc.setBuffer(b, 4096, 1);
++            enc.setBuffer(b, 8192, 2);
++            enc.setValue([_]u32{ 1, 128, 128, 128, 128, 8, 0, 0, 0, 1, 1, 0 }, 3);
++            enc.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(32, 1, 1));
++            if (bar) enc.barrier();
++        }
++        try r.end(cb, enc);
++        std.debug.print("{t} barrier {}: {d:.2} us a dispatch\n", .{ kind, bar, cb.gpuSeconds() * 1e3 });
+     };
+ }
+diff --git a/zig/src/families/mistral5/metal_tfq_kernels.zig b/zig/src/families/mistral5/metal_tfq_kernels.zig
+index f44d41f67..88274361d 100644
+--- a/zig/src/families/mistral5/metal_tfq_kernels.zig
++++ b/zig/src/families/mistral5/metal_tfq_kernels.zig
+@@ -14,51 +14,71 @@ pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
+ /// Rows a dense call takes; the multi-row kernel takes 8 a threadgroup.
+ pub const max_rows = 16;
+ 
+-/// Matches Tfq6Params in tfq6.metal.
+-const Params = extern struct {
+-    rows: u32,
+-    n: u32,
+-    k: u32,
+-    orig_n: u32,
+-    orig_k: u32,
+-    ldx: u32,
+-    ldo: u32,
+-    rate_x2: u32,
+-    has_su: u32,
+-    has_sv: u32,
+-    is_mixed: u32,
+-    add_res: u32 = 0,
+-    n_experts: u32 = 1,
+-    row_off: u32 = 0,
+-    k_off: u32 = 0,
+-    pad0: u32 = 0,
+-};
+-
+-/// Matches Tfq6MoeParams in tfq6.metal.
+-const MoeParams = extern struct { rows: u32, top_k: u32, n: u32, k: u32, orig_n: u32, orig_k: u32, add_res: u32 = 0, eps: f32 = 0 };
+-
+-const SpreadArgs = extern struct { width: u32, topk: u32, pairs: u32 };
++/// Matches M5QMoeParams in tfq_moe.metal.
++const MoeParams = extern struct { rows: u32, topk: u32, n: u32, k: u32, bc_per: u32 = 0, splits: u32 = 1, clamp: f32 = 0, experts: u32 };
+ 
+ comptime {
+-    if (@sizeOf(Params) != 64 or @sizeOf(MoeParams) != 32) @compileError("TFP6 launch ABI changed");
++    if (@sizeOf(MvParams) != 64 or @sizeOf(MoeParams) != 32) @compileError("TFP6 launch ABI changed");
+ }
+ 
+ pub const Out = enum { bf16, f32 };
+ /// The dense decoders: any rate, then the fixed-rate builds for rate_x2 6, 7 and 8.
+-const rates = [_][]const u8{ "", "_r6", "_r7", "_r8" };
+-const fixed = [_][]const u8{ "tfq6_fwht128_x_a16_bf16", "tfq6_moe_down_bf16", "tfq6_moe_down_f32", "m5_tfq_spread" };
+-/// `fixed`, then the dense decoders by output type, one row or several, and rate build.
++const rates = [_][]const u8{ "0", "6", "7", "8" };
++/// Row builds of the dense matvec: a call takes the narrowest that holds its rows.
++const row_builds = [_][]const u8{ "1", "2", "4", "8" };
++/// 16-row stripes a simdgroup of the dense matvec owns; its threadgroups are 8 / stripes simdgroups.
++const stripes = 2;
++const fixed = [_][]const u8{ "m5_mv_finish_bf16", "m5_mv_finish_f32", "m5q_up", "m5q_down", "m5q_combine" };
++/// `fixed`, then the dense matvecs by output type, row build and rate build.
+ const names = blk: {
+-    var out: [fixed.len + 4 * rates.len][]const u8 = undefined;
++    var out: [fixed.len + 2 * row_builds.len * rates.len][]const u8 = undefined;
+     out[0..fixed.len].* = fixed;
+     var i = fixed.len;
+-    for ([2][]const u8{ "bf16", "f32" }) |t| for ([2][]const u8{ "m1", "mtp" }) |kind| for (rates) |rate| {
+-        out[i] = "tfq6_decode_" ++ kind ++ "_a16_" ++ t ++ rate;
++    for ([2][]const u8{ "bf16", "f32" }) |t| for (row_builds) |nr| for (rates) |rate| {
++        out[i] = "m5_mv_" ++ nr ++ "_" ++ t ++ "_r" ++ rate;
+         i += 1;
+     };
+     break :blk out;
+ };
+ 
++/// Threadgroups a dense call aims for: K is split until the row blocks times the splits reach it.
++const fill_groups = 384;
++
++/// How a dense call splits K: 128-column blocks a split, and the split count.
++pub const Split = struct { bc_per: u32, splits: u32 };
++
++/// The split of an [n, k] tensor (padded); its shape alone decides it, so every row count sums alike.
++pub fn split(n: u32, k: u32) Split {
++    const n_rb = n / 128;
++    const n_bc = k / 128;
++    const want = std.math.clamp(std.math.divCeil(u32, fill_groups, n_rb) catch unreachable, 1, n_bc);
++    const bc_per = std.math.divCeil(u32, n_bc, want) catch unreachable;
++    return .{ .bc_per = bc_per, .splits = std.math.divCeil(u32, n_bc, bc_per) catch unreachable };
++}
++
++/// Bytes of the split partials (f32) a dense call may write: splits times n stays under twice fill_groups blocks.
++pub const part_bytes = max_rows * 2 * fill_groups * 128 * 4;
++
++/// Matches M5MvParams in tfq_mv.metal.
++const MvParams = extern struct {
++    rows: u32,
++    n: u32,
++    k: u32,
++    orig_n: u32,
++    ldo: u32,
++    rate_x2: u32,
++    has_sv: u32,
++    is_mixed: u32,
++    add_res: u32 = 0,
++    bc_per: u32,
++    splits: u32,
++    ldx: u32,
++    orig_k: u32,
++    has_su: u32,
++    pad0: u32 = 0,
++    pad1: u32 = 0,
++};
++
+ pub const Pipelines = struct {
+     all: [names.len]mtl.Pipeline,
+ 
+@@ -81,13 +101,14 @@ pub const Pipelines = struct {
+         for (p.all) |x| x.deinit();
+     }
+ 
+-    fn get(p: *const Pipelines, name: []const u8) mtl.Pipeline {
++    pub fn get(p: *const Pipelines, name: []const u8) mtl.Pipeline {
+         for (fixed, 0..) |n, i| if (std.mem.eql(u8, n, name)) return p.all[i];
+         unreachable;
+     }
+ 
+-    fn dense(p: *const Pipelines, out: Out, multi: bool, rate: usize) mtl.Pipeline {
+-        return p.all[fixed.len + (@as(usize, @backingInt(out)) * 2 + @intFromBool(multi)) * rates.len + rate];
++    fn dense(p: *const Pipelines, out: Out, rows: u32, rate: usize) mtl.Pipeline {
++        const build: usize = std.math.log2_int_ceil(u32, @min(rows, 8));
++        return p.all[fixed.len + (@as(usize, @backingInt(out)) * row_builds.len + build) * rates.len + rate];
+     }
+ };
+ 
+@@ -103,86 +124,128 @@ fn rateBuild(m: Meta) usize {
+ pub const Linear = struct {
+     x: Ref,
+     ldx: u32,
+-    /// [rows, m.c] f32 scratch: x times S_u, rotated a 128-block at a time.
+-    xrot: Ref,
+     y: Ref,
+     ldy: u32,
+     out: Out,
++    /// Scratch for split partials: partBytes(m, rows) of it.
++    part: Ref,
+ };
+ 
+-/// y [rows, n] = x [rows, k] W^T, W the TFP6 tensor `m` in bound `shard`.
+-pub fn encodeLinear(p: *const Pipelines, enc: mtl.ComputeEncoder, shard: *const Shard, m: Meta, b: Linear, rows: u32) void {
+-    std.debug.assert(rows >= 1 and rows <= max_rows and b.ldx >= m.origC() and b.ldy >= m.origR());
+-    const h = shard.view.header;
+-    const buf = shard.buf.?;
+-    const a: Params = .{
++/// Bytes of split partials a call of `m` over `rows` writes; 0 when it does not split.
++pub fn partBytes(m: Meta, rows: u32) usize {
++    const sp = split(m.r, m.c);
++    return if (sp.splits == 1) 0 else @as(usize, sp.splits) * rows * m.r * 4;
++}
++
++fn mvParams(m: Meta, b: Linear, rows: u32) MvParams {
++    const sp = split(m.r, m.c);
++    return .{
+         .rows = rows,
+         .n = m.r,
+         .k = m.c,
+         .orig_n = m.origR(),
+-        .orig_k = m.origC(),
+-        .ldx = b.ldx,
+         .ldo = b.ldy,
+         .rate_x2 = m.rate_x2,
+-        .has_su = @intFromBool(m.hasSu()),
+         .has_sv = @intFromBool(m.hasSv()),
+         .is_mixed = @intFromBool(m.isMixed()),
++        .bc_per = sp.bc_per,
++        .splits = sp.splits,
++        .ldx = b.ldx,
++        .orig_k = m.origC(),
++        .has_su = @intFromBool(m.hasSu()),
+     };
+-    const su: usize = if (m.hasSu()) @intCast(h.off_su_sv + @as(u64, m.su_off) * 2) else 0;
+-    const sv: usize = if (m.hasSv()) @intCast(h.off_su_sv + @as(u64, m.sv_off) * 2) else 0;
+-    enc.setPipeline(p.get("tfq6_fwht128_x_a16_bf16"));
+-    enc.setBuffer(b.x.buf, b.x.off, 0);
+-    enc.setBuffer(buf, su, 1);
+-    enc.setBuffer(b.xrot.buf, b.xrot.off, 2);
+-    enc.setValue(a, 3);
+-    enc.dispatchGroups(mtl.Size.of(m.c / 128, rows, 1), mtl.Size.of(32, 1, 1));
++}
++
++fn svOffset(shard: *const Shard, m: Meta) usize {
++    return if (m.hasSv()) @intCast(shard.view.header.off_su_sv + @as(u64, m.sv_off) * 2) else 0;
++}
++
++/// y [rows, n] = x [rows, k] W^T, W the TFP6 tensor `m` in bound `shard`: both passes with a barrier between.
++pub fn encodeLinear(p: *const Pipelines, enc: mtl.ComputeEncoder, shard: *const Shard, m: Meta, b: Linear, rows: u32) void {
++    if (!encodeLinearMain(p, enc, shard, m, b, rows)) return;
+     enc.barrier();
++    encodeLinearFinish(p, enc, shard, m, b, rows);
++}
++
++/// The matvec pass; true when the call splits K and needs encodeLinearFinish after a barrier.
++pub fn encodeLinearMain(p: *const Pipelines, enc: mtl.ComputeEncoder, shard: *const Shard, m: Meta, b: Linear, rows: u32) bool {
++    std.debug.assert(rows >= 1 and rows <= max_rows and b.ldx >= m.origC() and b.ldy >= m.origR());
++    const h = shard.view.header;
++    const buf = shard.buf.?;
++    const mv = mvParams(m, b, rows);
++    const su: usize = if (m.hasSu()) @intCast(h.off_su_sv + @as(u64, m.su_off) * 2) else 0;
+     // Mixed rates: the row blocks' rates, then their word offsets (u64), in the tensor's block meta.
+     const rb: usize = if (m.isMixed()) @intCast(m.block_meta_off) else 0;
+     const woffs: usize = if (m.isMixed()) @intCast(m.block_meta_off + format.alignUp8(m.r / 128)) else 0;
+-    enc.setPipeline(p.dense(b.out, rows > 1, rateBuild(m)));
++    enc.setPipeline(p.dense(b.out, rows, rateBuild(m)));
+     enc.setBuffer(buf, @intCast(h.off_weights + m.word_off * 4), 0);
+     enc.setBuffer(buf, @intCast(h.off_scales + @as(u64, m.sc_off) * 2), 1);
+-    enc.setBuffer(b.xrot.buf, b.xrot.off, 2);
++    enc.setBuffer(b.x.buf, b.x.off, 2);
+     enc.setBuffer(b.y.buf, b.y.off, 3);
+-    enc.setBuffer(buf, sv, 4);
++    enc.setBuffer(buf, svOffset(shard, m), 4);
+     enc.setBuffer(buf, rb, 5);
+     enc.setBuffer(buf, woffs, 6);
+-    enc.setValue(a, 7);
+-    enc.dispatchGroups(mtl.Size.of(m.r / 128, (rows + 7) / 8, 1), mtl.Size.of(256, 1, 1));
++    enc.setBuffer(b.part.buf, b.part.off, 7);
++    enc.setValue(mv, 8);
++    enc.setBuffer(buf, su, 9);
++    enc.dispatchGroups(mtl.Size.of(m.r / 128, mv.splits, (rows + 7) / 8), mtl.Size.of(256 / stripes, 1, 1));
++    return mv.splits > 1;
++}
++
++/// The split sum, output transform and store of a call whose encodeLinearMain returned true.
++pub fn encodeLinearFinish(p: *const Pipelines, enc: mtl.ComputeEncoder, shard: *const Shard, m: Meta, b: Linear, rows: u32) void {
++    enc.setPipeline(p.get(if (b.out == .bf16) "m5_mv_finish_bf16" else "m5_mv_finish_f32"));
++    enc.setBuffer(b.part.buf, b.part.off, 0);
++    enc.setBuffer(b.y.buf, b.y.off, 1);
++    enc.setBuffer(shard.buf.?, svOffset(shard, m), 2);
++    enc.setValue(mvParams(m, b, rows), 3);
++    enc.dispatchGroups(mtl.Size.of(m.r / 128, rows, 1), mtl.Size.of(32, 1, 1));
+ }
+ 
+ /// One layer's routed experts: their bound shard and descriptor buffer (up by expert id, then down).
+ pub const Experts = struct { shard: *const Shard, descs: mtl.Buffer, experts: u32 };
+ 
+-/// The picks' inputs and outputs: x [rows * topk, k] bf16 (a row a pick), ids [rows, topk] u32, out [rows * topk, n].
+-pub const Picks = struct { x: Ref, ids: Ref, out: Ref, rows: u32, topk: u32 };
++/// Routed experts' buffers: x, out [rows, latent] bf16; ids, weights [rows, topk]; act and part (part_bytes) scratch.
++pub const Moe = struct { x: Ref, ids: Ref, weights: Ref, act: Ref, part: Ref, out: Ref, rows: u32, topk: u32 };
+ 
+-/// Every pick's expert projection: out = x W_e^T, W_e [n, k] expert ids[pick]'s up (when `up`) or down.
+-pub fn encodeExperts(p: *const Pipelines, enc: mtl.ComputeEncoder, e: Experts, up: bool, b: Picks, n: u32, k: u32) void {
++/// Down's 128-column blocks a split: at most the 8 a threadgroup stages (M5Q_CH).
++const down_bc_per = 8;
++
++/// out = sum over picks of weight * W2_e relu(c tanh(W1_e x / c))^2; an expert shared by rows is read once a call.
++pub fn encodeMoe(p: *const Pipelines, enc: mtl.ComputeEncoder, e: Experts, b: Moe, hidden: u32, latent: u32, clamp: f32) void {
+     const h = e.shard.view.header;
+     const buf = e.shard.buf.?;
+-    const descs: usize = if (up) 0 else e.experts * @sizeOf(tfq.ExpertDesc);
+-    enc.setPipeline(p.get(if (up) "tfq6_moe_down_bf16" else "tfq6_moe_down_f32"));
+-    enc.setBuffer(buf, @intCast(h.off_weights), 0);
+-    enc.setBuffer(buf, @intCast(h.off_scales), 1);
+-    enc.setBuffer(buf, @intCast(h.off_su_sv), 2);
+-    // Mixed-rate tables: descriptors give byte (rates) and u64 (offsets) positions from the shard's start.
+-    enc.setBuffer(buf, 0, 3);
+-    enc.setBuffer(buf, 0, 4);
+-    enc.setBuffer(e.descs, descs, 5);
++    const picks = b.rows * b.topk;
++    const splits = std.math.divCeil(u32, hidden / 128, down_bc_per) catch unreachable;
++    std.debug.assert(@as(usize, splits) * picks * latent * 4 <= part_bytes);
++    // Weights, scales and S_u, S_v by section; mixed-rate tables by descriptor offsets from the shard's start.
++    const shard = [_]usize{ @intCast(h.off_weights), @intCast(h.off_scales), @intCast(h.off_su_sv), 0, 0 };
++    enc.setPipeline(p.get("m5q_up"));
++    for (shard, 0..) |off, i| enc.setBuffer(buf, off, i);
++    enc.setBuffer(e.descs, 0, 5);
+     enc.setBuffer(b.x.buf, b.x.off, 6);
+     enc.setBuffer(b.ids.buf, b.ids.off, 7);
+-    enc.setBuffer(b.out.buf, b.out.off, 8);
+-    enc.setValue(MoeParams{ .rows = b.rows, .top_k = b.topk, .n = n, .k = k, .orig_n = n, .orig_k = k }, 9);
+-    enc.dispatchGroups(mtl.Size.of(n / 128, b.topk, b.rows), mtl.Size.of(256, 1, 1));
+-}
+-
+-/// rr [rows * topk, width] = r [rows, width] repeated for each of a row's picks, all bf16.
+-pub fn encodeSpread(p: *const Pipelines, enc: mtl.ComputeEncoder, r: Ref, rr: Ref, rows: u32, topk: u32, width: u32) void {
+-    enc.setPipeline(p.get("m5_tfq_spread"));
+-    enc.setBuffer(r.buf, r.off, 0);
+-    enc.setBuffer(rr.buf, rr.off, 1);
+-    enc.setValue(SpreadArgs{ .width = width, .topk = topk, .pairs = rows * topk }, 2);
+-    enc.dispatchThreads(mtl.Size.of(width, rows * topk, 1), mtl.Size.of(256, 1, 1));
++    enc.setBuffer(b.act.buf, b.act.off, 8);
++    enc.setValue(MoeParams{ .rows = b.rows, .topk = b.topk, .n = hidden, .k = latent, .clamp = clamp, .experts = e.experts }, 9);
++    enc.dispatchGroups(mtl.Size.of(hidden / 128, picks, 1), mtl.Size.of(256 / stripes, 1, 1));
++    enc.barrier();
++    const down: MoeParams = .{ .rows = b.rows, .topk = b.topk, .n = latent, .k = hidden, .bc_per = down_bc_per, .splits = splits, .experts = e.experts };
++    enc.setPipeline(p.get("m5q_down"));
++    for (shard, 0..) |off, i| enc.setBuffer(buf, off, i);
++    enc.setBuffer(e.descs, 0, 5);
++    enc.setBuffer(b.act.buf, b.act.off, 6);
++    enc.setBuffer(b.ids.buf, b.ids.off, 7);
++    enc.setBuffer(b.part.buf, b.part.off, 8);
++    enc.setValue(down, 9);
++    enc.dispatchGroups(mtl.Size.of(latent / 128, splits, picks), mtl.Size.of(256 / stripes, 1, 1));
++    enc.barrier();
++    enc.setPipeline(p.get("m5q_combine"));
++    enc.setBuffer(b.part.buf, b.part.off, 0);
++    enc.setBuffer(buf, shard[2], 1);
++    enc.setBuffer(e.descs, 0, 2);
++    enc.setBuffer(b.ids.buf, b.ids.off, 3);
++    enc.setBuffer(b.weights.buf, b.weights.off, 4);
++    enc.setBuffer(b.out.buf, b.out.off, 5);
++    enc.setValue(down, 6);
++    enc.dispatchGroups(mtl.Size.of(latent / 128, b.rows, 1), mtl.Size.of(32, 1, 1));
+ }
+diff --git a/zig/src/families/mistral5/metal_tfq_test.zig b/zig/src/families/mistral5/metal_tfq_test.zig
+index 621cfa7be..3af60f272 100644
+--- a/zig/src/families/mistral5/metal_tfq_test.zig
++++ b/zig/src/families/mistral5/metal_tfq_test.zig
+@@ -173,10 +173,10 @@ fn checkDense(r: *Rig, a: std.mem.Allocator, rng: std.Random, s: *const tfq.Shar
+         const ldy = n + 4;
+         const x = try r.buffer(16 * ldx * 2);
+         defer x.deinit();
+-        const xrot = try r.buffer(16 * m.c * 4);
+-        defer xrot.deinit();
+         const y = try r.buffer(16 * ldy * 4 + 16);
+         defer y.deinit();
++        const part = try r.buffer(tk.part_bytes);
++        defer part.deinit();
+         const xs = x.slice(u16, 16 * ldx);
+         for (xs) |*v| v.* = toBf16(rng.float(f32) * 2 - 1);
+         const want = try a.alloc(f64, 16 * m.r);
+@@ -190,7 +190,7 @@ fn checkDense(r: *Rig, a: std.mem.Allocator, rng: std.Random, s: *const tfq.Shar
+             const size: usize = if (out == .bf16) 2 else 4;
+             @memset(y.slice(u8, 16 * ldy * 4 + 16), 0xFF);
+             const cb, const enc = r.begin();
+-            const b: tk.Linear = .{ .x = .{ .buf = x }, .ldx = ldx, .xrot = .{ .buf = xrot }, .y = .{ .buf = y, .off = 2 * size }, .ldy = ldy, .out = out };
++            const b: tk.Linear = .{ .x = .{ .buf = x }, .ldx = ldx, .y = .{ .buf = y, .off = 2 * size }, .ldy = ldy, .out = out, .part = .{ .buf = part } };
+             tk.encodeLinear(&r.p, enc, s, m, b, rows);
+             try r.end(cb, enc);
+             const got = try a.alloc(f32, n);
+@@ -250,34 +250,12 @@ fn picks(rng: std.Random, ids: []u32, w: []f32, topk: usize, experts: u32) void
+     }
+ }
+ 
+-test "mistral5 tfq: routed experts (spread, up, clamped squared ReLU, down, weighted sum) against the host reference" {
+-    var r = try Rig.init();
+-    defer r.deinit();
+-    var g = try glue.Pipelines.load(r.device);
+-    defer g.deinit();
+-    var mp = try moe.Pipelines.load(r.device);
+-    defer mp.deinit();
+-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+-    defer arena.deinit();
+-    const a = arena.allocator();
+-    var prng = std.Random.DefaultPrng.init(62);
+-    const rng = prng.random();
+-    var tmp = testing.tmpDir(.{});
+-    defer tmp.cleanup();
+-    const E = 12;
+-    const H = moe.hidden;
+-    const L = moe.latent;
+-    const K = moe.topk;
+-    var specs: [2 * E]Spec = undefined;
+-    const rate_list = [_]u32{ 5, 6, 7, 8, 12, 4 };
+-    for (0..E) |e| {
+-        const rate = rate_list[e % rate_list.len];
+-        specs[2 * e] = .{ .name = try std.fmt.allocPrint(a, "e{d:0>3}.up", .{e}), .r = H, .c = L, .rate = rate };
+-        specs[2 * e + 1] = .{ .name = try std.fmt.allocPrint(a, "e{d:0>3}.down", .{e}), .r = L, .c = H, .rate = rate };
+-    }
+-    specs[2 * 3 + 1] = .{ .name = "e003.down", .r = L, .c = H, .blocks = &.{ 6, 8, 5, 7, 12, 3 } };
+-    var s = try shardFile(a, rng, &tmp, "moe_L01.tffp6", &specs, r.device);
+-    defer s.close(testing.io);
++/// The routed experts of `s` (E experts [H, L] up, [L, H] down) for each row count against the host reference.
++fn checkMoe(r: *Rig, a: std.mem.Allocator, rng: std.Random, s: *const tfq.Shard, counts: []const u32) !void {
++    const E: u32 = @intCast(s.view.metas.len / 2);
++    const H = s.view.find("e000.up").?.r;
++    const L = s.view.find("e000.up").?.c;
++    const K: u32 = @min(E, moe.topk);
+     const descs = try r.buffer(2 * E * @sizeOf(tfq.ExpertDesc));
+     defer descs.deinit();
+     const d = descs.slice(tfq.ExpertDesc, 2 * E);
+@@ -286,19 +264,16 @@ test "mistral5 tfq: routed experts (spread, up, clamped squared ReLU, down, weig
+         d[e] = try tfq.descriptor(ud[0]);
+         d[E + e] = try tfq.descriptor(ud[1]);
+     }
+-    const ex: tk.Experts = .{ .shard = &s, .descs = descs, .experts = E };
+-    for ([_]u32{ 1, 3 }) |rows| {
+-        const bufs = .{ try r.buffer(rows * L * 2), try r.buffer(rows * K * L * 2), try r.buffer(rows * K * 4), try r.buffer(rows * K * 4), try r.buffer(rows * K * H * 2), try r.buffer(rows * K * L * 4), try r.buffer(rows * L * 2) };
++    const ex: tk.Experts = .{ .shard = s, .descs = descs, .experts = E };
++    for (counts) |rows| {
++        const bufs = .{ try r.buffer(rows * L * 2), try r.buffer(rows * K * 4), try r.buffer(rows * K * 4), try r.buffer(rows * K * H * 2), try r.buffer(tk.part_bytes), try r.buffer(rows * L * 2) };
+         defer inline for (bufs) |b| b.deinit();
+-        const x, const rr, const ids, const wts, const act, const y, const out = bufs;
++        const x, const ids, const wts, const act, const part, const out = bufs;
+         for (x.slice(u16, rows * L)) |*v| v.* = toBf16(rng.float(f32) * 2 - 1);
+         picks(rng, ids.slice(u32, rows * K), wts.slice(f32, rows * K), K, E);
+         const cb, const enc = r.begin();
+-        tk.encodeSpread(&r.p, enc, .{ .buf = x }, .{ .buf = rr }, rows, K, L);
+-        tk.encodeExperts(&r.p, enc, ex, true, .{ .x = .{ .buf = rr }, .ids = .{ .buf = ids }, .out = .{ .buf = act }, .rows = rows, .topk = K }, H, L);
+-        glue.encodeRelu2(&g, enc, .{ .buf = act }, .{ .buf = act }, rows * K, H);
+-        tk.encodeExperts(&r.p, enc, ex, false, .{ .x = .{ .buf = act }, .ids = .{ .buf = ids }, .out = .{ .buf = y }, .rows = rows, .topk = K }, L, H);
+-        moe.encodeCombine(&mp, enc, .{ .buf = y }, .{ .buf = wts }, .{ .buf = out }, rows);
++        const b: tk.Moe = .{ .x = .{ .buf = x }, .ids = .{ .buf = ids }, .weights = .{ .buf = wts }, .act = .{ .buf = act }, .part = .{ .buf = part }, .out = .{ .buf = out }, .rows = rows, .topk = K };
++        tk.encodeMoe(&r.p, enc, ex, b, H, L, 16);
+         try r.end(cb, enc);
+         // Host: h = W1 r, rounded to bf16 as the kernel stores it; a = bf16(relu(16 tanh(h / 16))^2); sum of w W2 a.
+         const xf = try a.alloc(f32, L);
+@@ -308,7 +283,7 @@ test "mistral5 tfq: routed experts (spread, up, clamped squared ReLU, down, weig
+         const want = try a.alloc(f64, L);
+         const got = try a.alloc(f32, L);
+         for (0..rows) |row| {
+-            for (xf, x.slice(u16, rows * L)[row * L ..][0..L]) |*f, b| f.* = fromBf16(b);
++            for (xf, x.slice(u16, rows * L)[row * L ..][0..L]) |*f, v| f.* = fromBf16(v);
+             @memset(want, 0);
+             for (0..K) |j| {
+                 const e = ids.slice(u32, rows * K)[row * K + j];
+@@ -321,7 +296,7 @@ test "mistral5 tfq: routed experts (spread, up, clamped squared ReLU, down, weig
+                 try hostMatvec(s.view, ud[1], af, yk);
+                 for (want, yk) |*o, v| o.* += wts.slice(f32, rows * K)[row * K + j] * v;
+             }
+-            for (got, out.slice(u16, rows * L)[row * L ..][0..L]) |*f, b| f.* = fromBf16(b);
++            for (got, out.slice(u16, rows * L)[row * L ..][0..L]) |*f, v| f.* = fromBf16(v);
+             const e = relErr(got, want);
+             if (e > 1e-2) {
+                 std.debug.print("experts rows {d} row {d}: relative error {e}\n", .{ rows, row, e });
+@@ -331,6 +306,33 @@ test "mistral5 tfq: routed experts (spread, up, clamped squared ReLU, down, weig
+     }
+ }
+ 
++test "mistral5 tfq: routed experts (up, clamped squared ReLU, down, weighted sum) against the host reference" {
++    var r = try Rig.init();
++    defer r.deinit();
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var prng = std.Random.DefaultPrng.init(62);
++    const rng = prng.random();
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const E = 12;
++    const H = moe.hidden;
++    const L = moe.latent;
++    var specs: [2 * E]Spec = undefined;
++    const rate_list = [_]u32{ 5, 6, 7, 8, 12, 4 };
++    for (0..E) |e| {
++        const rate = rate_list[e % rate_list.len];
++        specs[2 * e] = .{ .name = try std.fmt.allocPrint(a, "e{d:0>3}.up", .{e}), .r = H, .c = L, .rate = rate };
++        specs[2 * e + 1] = .{ .name = try std.fmt.allocPrint(a, "e{d:0>3}.down", .{e}), .r = L, .c = H, .rate = rate };
++    }
++    specs[2 * 3 + 1] = .{ .name = "e003.down", .r = L, .c = H, .blocks = &.{ 6, 8, 5, 7, 12, 3 } };
++    var s = try shardFile(a, rng, &tmp, "moe_L01.tffp6", &specs, r.device);
++    defer s.close(testing.io);
++    // 12 experts and 10 picks a row: rows of a call share most experts.
++    try checkMoe(&r, a, rng, &s, &.{ 1, 3, 16 });
++}
++
+ // Unset TF_M5_TFQ_PACK skips: every dense TFP6 tensor and each layer's experts in a (tiny) pack's shards.
+ test "mistral5 tfq: a pack's own TFP6 shards against the host reference" {
+     const dir = testing.environ.getPosix("TF_M5_TFQ_PACK") orelse return error.SkipZigTest;
+@@ -354,7 +356,7 @@ test "mistral5 tfq: a pack's own TFP6 shards against the host reference" {
+         if (tfq.moeLayer(entry.name) == null) {
+             const worst = try checkDense(&r, a, rng, &s, &.{ 1, 5 });
+             std.debug.print("{s}: {d} dense tensors, worst relative error {e}\n", .{ entry.name, s.view.metas.len, worst });
+-        } else try checkExperts(&r, a, rng, &s);
++        } else try checkMoe(&r, a, rng, &s, &.{ 1, 2 });
+         seen += 1;
+     }
+     try testing.expect(seen > 0);
+@@ -382,53 +384,3 @@ fn loadsAsPack(a: std.mem.Allocator, dir: []const u8) !void {
+     });
+     try testing.expect(w.mtp.?.moe.tfp6 != null);
+ }
+-
+-/// Each expert's up and down of a layer shard, two picks a row over two rows, against hostMatvec.
+-fn checkExperts(r: *Rig, a: std.mem.Allocator, rng: std.Random, s: *const tfq.Shard) !void {
+-    const E: u32 = @intCast(s.view.metas.len / 2);
+-    const H = s.view.find("e000.up").?.r;
+-    const L = s.view.find("e000.up").?.c;
+-    const descs = try r.buffer(2 * E * @sizeOf(tfq.ExpertDesc));
+-    defer descs.deinit();
+-    const d = descs.slice(tfq.ExpertDesc, 2 * E);
+-    for (0..E) |e| {
+-        const ud = try tfq.expert(s.view, e, H, L);
+-        d[e] = try tfq.descriptor(ud[0]);
+-        d[E + e] = try tfq.descriptor(ud[1]);
+-    }
+-    const ex: tk.Experts = .{ .shard = s, .descs = descs, .experts = E };
+-    const K: u32 = @min(E, 2);
+-    const rows: u32 = 2;
+-    for ([2]bool{ true, false }) |up| {
+-        const n = if (up) H else L;
+-        const k = if (up) L else H;
+-        const x = try r.buffer(rows * K * k * 2);
+-        defer x.deinit();
+-        const ids = try r.buffer(rows * K * 4);
+-        defer ids.deinit();
+-        const y = try r.buffer(rows * K * n * 4);
+-        defer y.deinit();
+-        for (x.slice(u16, rows * K * k)) |*v| v.* = toBf16(rng.float(f32) * 2 - 1);
+-        const w = try a.alloc(f32, rows * K);
+-        picks(rng, ids.slice(u32, rows * K), w, K, E);
+-        const cb, const enc = r.begin();
+-        tk.encodeExperts(&r.p, enc, ex, up, .{ .x = .{ .buf = x }, .ids = .{ .buf = ids }, .out = .{ .buf = y }, .rows = rows, .topk = K }, n, k);
+-        try r.end(cb, enc);
+-        const xf = try a.alloc(f32, k);
+-        const want = try a.alloc(f64, n);
+-        const got = try a.alloc(f32, n);
+-        for (0..rows * K) |pick| {
+-            for (xf, x.slice(u16, rows * K * k)[pick * k ..][0..k]) |*f, b| f.* = fromBf16(b);
+-            const ud = try tfq.expert(s.view, ids.slice(u32, rows * K)[pick], H, L);
+-            try hostMatvec(s.view, if (up) ud[0] else ud[1], xf, want);
+-            // up writes bf16, down f32
+-            for (got, 0..) |*g, i| g.* = if (up) fromBf16(y.slice(u16, rows * K * n)[pick * n + i]) else y.slice(f32, rows * K * n)[pick * n + i];
+-            const e = relErr(got, want);
+-            if (e > @as(f64, if (up) 8e-3 else 1e-4)) {
+-                std.debug.print("expert {d} {s}: relative error {e}\n", .{ ids.slice(u32, rows * K)[pick], if (up) "up" else "down", e });
+-                return error.TestUnexpectedResult;
+-            }
+-        }
+-    }
+-    std.debug.print("{d} experts [{d}, {d}] checked\n", .{ E, H, L });
+-}

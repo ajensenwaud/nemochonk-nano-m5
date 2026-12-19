@@ -1,0 +1,221 @@
+From 393bfb37dd75cc7e28b7eb49e5e25f100ea46f30 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:23:03 +1100
+Subject: [PATCH 13/47] mistral5: tf-mistral5-run, greedy decode on the Metal
+ forward
+
+- zig build mistral5-run: prefill in chunks of up to 16 rows, then one token a call
+- Prints new ids and timings; --json writes top-20 logits a position in tools/ref's layout
+---
+ zig/build/metal_server.zig          |   4 +
+ zig/src/families/mistral5/metal.zig |   5 +
+ zig/tools/mistral5_run.zig          | 173 ++++++++++++++++++++++++++++
+ 3 files changed, 182 insertions(+)
+ create mode 100644 zig/src/families/mistral5/metal.zig
+ create mode 100644 zig/tools/mistral5_run.zig
+
+diff --git a/zig/build/metal_server.zig b/zig/build/metal_server.zig
+index 859e2d4bf..00ab129b8 100644
+--- a/zig/build/metal_server.zig
++++ b/zig/build/metal_server.zig
+@@ -108,6 +108,10 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
+     // its Metal kernels against host references on this Mac's GPU (the engine's own test target reaches every family)
+     const m5_metal = b.createModule(.{ .root_source_file = b.path("zig/src/families/mistral5/metal_tests.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "metal", .module = engine.import_table.get("metal").? }, .{ .name = "kernel_sources", .module = engine.import_table.get("kernel_sources").? } } });
+     b.step("test-mistral5-metal", "Mistral 5's Metal kernels against host references on this Mac's GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m5_metal })).step);
++    // its greedy dev runner over the Metal forward (zig/tools/mistral5_run.zig), installed as tf-mistral5-run
++    const m5_forward = b.createModule(.{ .root_source_file = b.path("zig/src/families/mistral5/metal.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "metal", .module = engine.import_table.get("metal").? }, .{ .name = "kernel_sources", .module = engine.import_table.get("kernel_sources").? } } });
++    const m5_run = b.addExecutable(.{ .name = "tf-mistral5-run", .root_module = b.createModule(.{ .root_source_file = b.path("zig/tools/mistral5_run.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{.{ .name = "mistral5_metal", .module = m5_forward }} }) });
++    b.step("mistral5-run", "Build and install tf-mistral5-run (greedy decode on Mistral 5's Metal forward)").dependOn(&b.addInstallArtifact(m5_run, .{}).step);
+     const embed_host = b.step("test-qwen3-metal-host", "Qwen3 Metal embedding geometry, batch bounds and native refusals without GPU work");
+     const embed_air = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metal", b.fmt("-std={s}", .{mlxMetalStd(b)}), "-fno-fast-math", "-c" });
+     embed_air.addFileArg(b.path("zig/kernels/metal/qwen3/heads.metal"));
+diff --git a/zig/src/families/mistral5/metal.zig b/zig/src/families/mistral5/metal.zig
+new file mode 100644
+index 000000000..4df4e0d98
+--- /dev/null
++++ b/zig/src/families/mistral5/metal.zig
+@@ -0,0 +1,5 @@
++//! Mistral 5's Metal forward as one module, for tools that drive it (zig/tools/mistral5_run.zig).
++pub const config = @import("config.zig");
++pub const model = @import("metal_model.zig");
++pub const state = @import("metal_state.zig");
++pub const forward = @import("metal_forward.zig");
+diff --git a/zig/tools/mistral5_run.zig b/zig/tools/mistral5_run.zig
+new file mode 100644
+index 000000000..ac1c5c3bd
+--- /dev/null
++++ b/zig/tools/mistral5_run.zig
+@@ -0,0 +1,173 @@
++//! Greedy decode on Mistral 5's Metal forward: prefill in chunks of up to 16 rows, then one token a call.
++const std = @import("std");
++const m5 = @import("mistral5_metal");
++
++const usage =
++    \\usage: tf-mistral5-run <snapshot> (--ids 1,2599,... | --ref ref.json) [--new 16] [--chunk 16]
++    \\                      [--context 4096] [--json out.json]
++    \\  --ref reads prompt_ids from a tools/ref dump; --json writes ids, top-20 logits a position and timings
++    \\
++;
++
++const top_k = 20;
++
++const Args = struct {
++    snapshot: []const u8,
++    ids: []const u32,
++    new: u32 = 16,
++    chunk: u32 = m5.forward.max_rows,
++    context: u32 = 4096,
++    json: ?[]const u8 = null,
++};
++
++/// One position's record: the id fed there and the top 20 [id, logit] for the next token.
++const Position = struct { token: u32, top: [top_k]u32, logit: [top_k]f32 };
++
++pub fn main(init: std.process.Init) !void {
++    const a = init.arena.allocator();
++    const io = init.io;
++    const args = parse(a, io, try init.minimal.args.toSlice(a)) catch |e| {
++        std.debug.print("{s}", .{usage});
++        return e;
++    };
++    var why: []const u8 = "";
++    const m = m5.model.Model.open(init.gpa, io, args.snapshot, &why) catch |e| {
++        std.debug.print("cannot open {s}: {s}\n", .{ args.snapshot, if (why.len > 0) why else @errorName(e) });
++        return e;
++    };
++    defer m.close();
++    var st = try m5.state.State.init(m.device, &m.config, args.context);
++    defer st.deinit();
++    var f = try m5.forward.Forward.init(m, &st);
++    defer f.deinit();
++    const vocab = m.config.vocab;
++    var positions: std.ArrayList(Position) = .empty;
++
++    // Prefill: every prompt row's logits are recorded; the last row gives the first new token.
++    const t0 = now(io);
++    var next: u32 = 0;
++    var at: usize = 0;
++    while (at < args.ids.len) {
++        const n = @min(args.chunk, args.ids.len - at);
++        const out = try f.step(args.ids[at..][0..n]);
++        for (0..n) |r| try positions.append(a, record(args.ids[at + r], out.logits[r * vocab ..][0..vocab]));
++        next = out.ids[n - 1];
++        at += n;
++    }
++    const prefill = now(io) - t0;
++
++    // Decode: feed each new token, as the reference does, so every new token has its own position record.
++    const new = try a.alloc(u32, args.new);
++    const t1 = now(io);
++    for (new) |*id| {
++        id.* = next;
++        const out = try f.step(&.{id.*});
++        try positions.append(a, record(id.*, out.logits[0..vocab]));
++        next = out.ids[0];
++    }
++    const decode = now(io) - t1;
++    const per_token = if (args.new > 0) decode / @as(f64, @floatFromInt(args.new)) else 0;
++
++    std.debug.print("prompt {d} tokens, prefill {d:.3} s ({d}-row chunks)\n", .{ args.ids.len, prefill, args.chunk });
++    std.debug.print("new ids:", .{});
++    for (new) |id| std.debug.print(" {d}", .{id});
++    std.debug.print("\ndecode {d:.1} ms a token over {d} tokens\n", .{ per_token * 1000, args.new });
++    if (args.json) |path| {
++        const text = try json(a, args, new, positions.items, prefill, per_token);
++        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text });
++        std.debug.print("wrote {s}\n", .{path});
++    }
++}
++
++fn parse(a: std.mem.Allocator, io: std.Io, argv: []const [:0]const u8) !Args {
++    if (argv.len < 2) return error.Usage;
++    var out: Args = .{ .snapshot = argv[1], .ids = &.{} };
++    var i: usize = 2;
++    while (i + 1 < argv.len) : (i += 2) {
++        const k = argv[i];
++        const v = argv[i + 1];
++        if (std.mem.eql(u8, k, "--ids")) {
++            out.ids = try idList(a, v);
++        } else if (std.mem.eql(u8, k, "--ref")) {
++            out.ids = try refIds(a, io, v);
++        } else if (std.mem.eql(u8, k, "--new")) {
++            out.new = try std.fmt.parseInt(u32, v, 10);
++        } else if (std.mem.eql(u8, k, "--chunk")) {
++            out.chunk = try std.fmt.parseInt(u32, v, 10);
++        } else if (std.mem.eql(u8, k, "--context")) {
++            out.context = try std.fmt.parseInt(u32, v, 10);
++        } else if (std.mem.eql(u8, k, "--json")) {
++            out.json = v;
++        } else return error.Usage;
++    }
++    if (i != argv.len or out.ids.len == 0) return error.Usage;
++    if (out.chunk < 1 or out.chunk > m5.forward.max_rows) return error.Usage;
++    if (out.ids.len + out.new > out.context) return error.ContextTooSmall;
++    return out;
++}
++
++fn idList(a: std.mem.Allocator, text: []const u8) ![]u32 {
++    var out: std.ArrayList(u32) = .empty;
++    var it = std.mem.tokenizeAny(u8, text, ", ");
++    while (it.next()) |x| try out.append(a, try std.fmt.parseInt(u32, x, 10));
++    return out.items;
++}
++
++/// prompt_ids of a tools/ref dump.
++fn refIds(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]u32 {
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
++    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
++    const list = (doc.object.get("prompt_ids") orelse return error.NoPromptIds).array.items;
++    const out = try a.alloc(u32, list.len);
++    for (out, list) |*o, v| o.* = @intCast(v.integer);
++    return out;
++}
++
++fn record(token: u32, logits: []const f32) Position {
++    var p: Position = .{ .token = token, .top = undefined, .logit = undefined };
++    // Insertion into a sorted top 20: larger logit first, the lower id on a tie.
++    var n: usize = 0;
++    for (logits, 0..) |v, i| {
++        if (n == top_k and !(v > p.logit[top_k - 1])) continue;
++        var j = @min(n, top_k - 1);
++        while (j > 0 and v > p.logit[j - 1]) : (j -= 1) {
++            p.logit[j] = p.logit[j - 1];
++            p.top[j] = p.top[j - 1];
++        }
++        p.logit[j] = v;
++        p.top[j] = @intCast(i);
++        n = @min(n + 1, top_k);
++    }
++    return p;
++}
++
++fn json(a: std.mem.Allocator, args: Args, new: []const u32, positions: []const Position, prefill: f64, per_token: f64) ![]u8 {
++    var buf: std.Io.Writer.Allocating = .init(a);
++    const w = &buf.writer;
++    try w.writeAll("{\n  \"precision\": \"bf16\",\n  \"prompt_ids\": [");
++    try ids(w, args.ids);
++    try w.writeAll("],\n  \"new_ids\": [");
++    try ids(w, new);
++    try w.print("],\n  \"chunk\": {d},\n  \"prefill_seconds\": {d:.4},\n  \"decode_ms_per_token\": {d:.2},\n", .{
++        args.chunk, prefill, per_token * 1000,
++    });
++    try w.writeAll("  \"positions_note\": \"token = id fed at pos; top = top-20 [id, fp32 logit] for the next token\",\n");
++    try w.writeAll("  \"positions\": [\n");
++    for (positions, 0..) |p, pos| {
++        try w.print("    {{\"pos\": {d}, \"token\": {d}, \"top\": [", .{ pos, p.token });
++        for (p.top, p.logit, 0..) |id, v, k| try w.print("{s}[{d}, {d:.4}]", .{ if (k > 0) ", " else "", id, v });
++        try w.print("]}}{s}\n", .{if (pos + 1 < positions.len) "," else ""});
++    }
++    try w.writeAll("  ]\n}\n");
++    return buf.written();
++}
++
++fn ids(w: *std.Io.Writer, list: []const u32) !void {
++    for (list, 0..) |id, i| try w.print("{s}{d}", .{ if (i > 0) ", " else "", id });
++}
++
++/// Seconds on the monotonic clock.
++fn now(io: std.Io) f64 {
++    const ns = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
++    return @as(f64, @floatFromInt(ns)) / std.time.ns_per_s;
++}

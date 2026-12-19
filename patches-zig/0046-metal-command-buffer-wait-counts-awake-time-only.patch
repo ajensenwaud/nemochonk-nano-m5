@@ -1,0 +1,80 @@
+From 2b85795f8038e7d38feb78afb96352e4b1328373 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:38:22 +1100
+Subject: [PATCH 46/47] metal: command buffer wait counts awake time only
+
+- the wait's ten-minute bound read CLOCK_MONOTONIC, which on macOS keeps counting while the Mac sleeps
+- a command buffer in flight when the Mac slept for over ten minutes failed as MetalCommandTimeout on wake
+- the bound now reads CLOCK_UPTIME_RAW (awake time); other systems keep CLOCK_MONOTONIC
+- test: the wait clock matches CLOCK_UPTIME_RAW; it fails on CLOCK_MONOTONIC on any Mac that slept since boot
+- test-mistral5-metal runs it
+---
+ zig/build/metal_server.zig |  5 ++++-
+ zig/src/metal/command.zig  | 20 ++++++++++++++++----
+ 2 files changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/zig/build/metal_server.zig b/zig/build/metal_server.zig
+index 6c3b7925e..4f780b772 100644
+--- a/zig/build/metal_server.zig
++++ b/zig/build/metal_server.zig
+@@ -112,7 +112,10 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
+     // its server text (tekken.json, mistral-common's chat) and tool-call rewrite, from the server's unit tests
+     const m5_server = b.addTest(.{ .root_module = server_tests, .filters = &.{ "mistral text:", "tool_mistral:", "tool_lfm2:" } });
+     b.step("test-mistral5-server", "Mistral 5's server text and tool calls, without a device").dependOn(&b.addRunArtifact(m5_server).step);
+-    b.step("test-mistral5-metal", "Mistral 5's Metal kernels against host references on this Mac's GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m5_metal })).step);
++    const m5_metal_step = b.step("test-mistral5-metal", "Mistral 5's Metal kernels against host references on this Mac's GPU");
++    m5_metal_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m5_metal })).step);
++    // the command buffer wait's bound counts awake time: a long pass on a Mac that sleeps mid-wait must not fail it
++    m5_metal_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = engine.import_table.get("metal").?, .filters = &.{"Metal wait:"} })).step);
+     // its greedy dev runner over the Metal forward (zig/tools/mistral5_run.zig), installed as tf-mistral5-run
+     const m5_forward = b.createModule(.{ .root_source_file = b.path("zig/src/families/mistral5/metal.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "metal", .module = engine.import_table.get("metal").? }, .{ .name = "kernel_sources", .module = engine.import_table.get("kernel_sources").? } } });
+     const m5_run = b.addExecutable(.{ .name = "tf-mistral5-run", .root_module = b.createModule(.{ .root_source_file = b.path("zig/tools/mistral5_run.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{.{ .name = "mistral5_metal", .module = m5_forward }} }) });
+diff --git a/zig/src/metal/command.zig b/zig/src/metal/command.zig
+index 5e7b357d1..be51e802b 100644
+--- a/zig/src/metal/command.zig
++++ b/zig/src/metal/command.zig
+@@ -14,9 +14,11 @@ const sys = @import("sys");
+ /// The host's wait for one command buffer: ten minutes, far past any healthy pass, then it fails by name.
+ pub const wait_ms: u64 = 600_000;
+ 
+-fn monotonicMs() u64 {
++/// The wait bound's clock: awake time only. macOS's CLOCK_MONOTONIC runs on while the Mac sleeps.
++fn awakeMs() u64 {
++    const id = if (@import("builtin").os.tag.isDarwin()) sys.c.CLOCK.UPTIME_RAW else sys.c.CLOCK.MONOTONIC;
+     var t: sys.c.timespec = undefined;
+-    _ = sys.c.clock_gettime(sys.c.CLOCK.MONOTONIC, &t);
++    _ = sys.c.clock_gettime(id, &t);
+     return @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
+ }
+ 
+@@ -173,11 +175,11 @@ pub const CommandBuffer = struct {
+         if (self.slot()) |s| {
+             if (!s.waitWithin(self.use, ms)) return error.MetalCommandTimeout;
+         } else {
+-            const t0 = monotonicMs();
++            const t0 = awakeMs();
+             while (true) {
+                 const now = self.status();
+                 if (now == .completed or now == .@"error") break;
+-                if (monotonicMs() -| t0 > ms) return error.MetalCommandTimeout;
++                if (awakeMs() -| t0 > ms) return error.MetalCommandTimeout;
+                 const t: sys.c.timespec = .{ .sec = 0, .nsec = 20_000 };
+                 _ = sys.c.nanosleep(&t, null);
+             }
+@@ -448,6 +450,16 @@ test "Metal submission stages: Metal 4 compute waits before dispatch and blit wa
+     try std.testing.expectEqual(@as(?usize, metal4.stage_blit), Fake.calls[3].stages);
+ }
+ 
++test "Metal wait: the bound counts awake time, not time the Mac slept" {
++    if (!@import("builtin").os.tag.isDarwin()) return error.SkipZigTest;
++    // CLOCK_MONOTONIC would add every second this Mac slept since boot: a sleep mid-wait would read as a hung GPU.
++    var t: sys.c.timespec = undefined;
++    _ = sys.c.clock_gettime(sys.c.CLOCK.UPTIME_RAW, &t);
++    const up = @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
++    const awake = awakeMs();
++    try std.testing.expect(awake >= up and awake - up < 1000);
++}
++
+ test "Metal blit fills cover long buffers and high offsets without wrapping" {
+     const gib: usize = 1 << 30;
+     const offset: usize = gib * 5 + 16;

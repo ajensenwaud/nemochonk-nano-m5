@@ -1,0 +1,813 @@
+From 02d510d88040756121ca2fba0d9176086f7414a4 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:31:29 +1100
+Subject: [PATCH 27/47] mistral5: MTP head on Metal
+
+- metal_mtp.zig: absorb rows (target y, next token), chain up to 3 drafts on h' (chain mode a).
+- Own MQA and indexer caches; shared embedding and output; MoE with its own expert table or the pack's layer 72.
+- Reuses the forward's linears, MQA mixer, routed MoE and head; two glue kernels for M1 and the fused add-norms.
+- Greedy chains run in one command buffer; a Pick draws each draft on the host.
+- Tests on the source: paris_mtp per depth within bf16 noise, top-1 exact on clear margins;
+  drafts_<prompt>.json drafts agree 0.99 / 0.99 / 0.97; accept 0.78 / 0.54 / 0.36, mean 1.69.
+---
+ zig/kernels/metal/mistral5/glue.metal        |  40 +++
+ zig/src/families/mistral5/metal.zig          |   1 +
+ zig/src/families/mistral5/metal_forward.zig  |  67 +++--
+ zig/src/families/mistral5/metal_glue.zig     |  19 ++
+ zig/src/families/mistral5/metal_model.zig    |   2 +-
+ zig/src/families/mistral5/metal_mtp.zig      | 157 ++++++++++
+ zig/src/families/mistral5/metal_mtp_test.zig | 294 +++++++++++++++++++
+ zig/src/families/mistral5/metal_state.zig    |   8 +
+ zig/src/families/mistral5/metal_tests.zig    |   1 +
+ 9 files changed, 564 insertions(+), 25 deletions(-)
+ create mode 100644 zig/src/families/mistral5/metal_mtp.zig
+ create mode 100644 zig/src/families/mistral5/metal_mtp_test.zig
+
+diff --git a/zig/kernels/metal/mistral5/glue.metal b/zig/kernels/metal/mistral5/glue.metal
+index 117acfe83..52d4b25b1 100644
+--- a/zig/kernels/metal/mistral5/glue.metal
++++ b/zig/kernels/metal/mistral5/glue.metal
+@@ -169,3 +169,43 @@ inline void m5_best_in_simd(thread float& best, thread uint& at) {
+   m5_best_in_simd(best, at);
+   if (lane == 0) ids[row] = at;
+ }
++
++// MTP M1: out [rows, 2D] row r = [RMSNorm(E[ids[r]]; we), RMSNorm(h[r]; wh)], each as m5_rms_norm. Groups (rows, 2).
++struct m5_mtp_in_args { uint ldh; float eps; };
++[[kernel]] void m5_mtp_in(const device bfloat* E [[buffer(0)]], const device uint* ids [[buffer(1)]],
++    const device bfloat* h [[buffer(2)]], const device bfloat* we [[buffer(3)]], const device bfloat* wh [[buffer(4)]],
++    device bfloat* out [[buffer(5)]], constant m5_mtp_in_args& a [[buffer(6)]],
++    uint2 tg [[threadgroup_position_in_grid]], uint2 tt [[thread_position_in_threadgroup]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float part[32];
++  const uint row = tg.x, t = tt.x;
++  const device bfloat* x = tg.y == 0 ? E + (size_t)ids[row] * D : h + (size_t)row * a.ldh;
++  const device bfloat* w = tg.y == 0 ? we : wh;
++  float sq = 0.0f;
++  for (uint i = t; i < D; i += TG) sq += float(x[i]) * float(x[i]);
++  const float r = precise::rsqrt(m5_row_sum(sq, part, sg, lane) / float(D) + a.eps);
++  device bfloat* o = out + (size_t)row * 2 * D + tg.y * D;
++  for (uint i = t; i < D; i += TG) o[i] = bfloat(float(x[i]) * r * float(w[i]));
++}
++
++// MTP M4, M6-M7: sum = bf16(a + b), then bf16(sum + c) when has_c; out = RMSNorm(sum; w) as m5_rms_norm. A group a row.
++struct m5_add_norm_args { uint has_c; float eps; };
++[[kernel]] void m5_add_norm(const device bfloat* A [[buffer(0)]], const device bfloat* B [[buffer(1)]],
++    const device bfloat* Cc [[buffer(2)]], const device bfloat* w [[buffer(3)]], device bfloat* sum [[buffer(4)]],
++    device bfloat* out [[buffer(5)]], constant m5_add_norm_args& a [[buffer(6)]],
++    uint row [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float part[32];
++  float v[D / TG];
++  float sq = 0.0f;
++  for (uint j = 0; j < D / TG; j++) {
++    const size_t i = (size_t)row * D + t + j * TG;
++    float x = float(bfloat(float(A[i]) + float(B[i])));
++    if (a.has_c != 0) x = float(bfloat(x + float(Cc[i])));
++    v[j] = x;
++    sum[i] = bfloat(x);
++    sq += x * x;
++  }
++  const float r = precise::rsqrt(m5_row_sum(sq, part, sg, lane) / float(D) + a.eps);
++  for (uint j = 0; j < D / TG; j++) out[(size_t)row * D + t + j * TG] = bfloat(v[j] * r * float(w[t + j * TG]));
++}
+diff --git a/zig/src/families/mistral5/metal.zig b/zig/src/families/mistral5/metal.zig
+index 4df4e0d98..705cfd215 100644
+--- a/zig/src/families/mistral5/metal.zig
++++ b/zig/src/families/mistral5/metal.zig
+@@ -3,3 +3,4 @@ pub const config = @import("config.zig");
+ pub const model = @import("metal_model.zig");
+ pub const state = @import("metal_state.zig");
+ pub const forward = @import("metal_forward.zig");
++pub const mtp = @import("metal_mtp.zig");
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+index f478b4ea8..cda7a1f25 100644
+--- a/zig/src/families/mistral5/metal_forward.zig
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -82,6 +82,16 @@ pub const Buf = enum {
+     /// TFQ pack: a TFP6 projection's rotated input [rows, widest input] f32; each pick's latent [rows, 10, 768].
+     xrot,
+     rr,
++    /// MTP head (metal_mtp.zig): its normed [embedding; hidden] [rows, 6144], x0, MQA out, r, s and h' [rows, dim].
++    cat,
++    x0,
++    attn,
++    res,
++    ms,
++    hp,
++    /// Its fp32 logits [rows, vocab]; tokens in, then each row's greedy id and the chained drafts [2 rows + 8] u32.
++    mtp_logits,
++    mtp_ids,
+ };
+ const buf_count = @typeInfo(Buf).@"enum".field_names.len;
+ 
+@@ -113,6 +123,10 @@ fn bytes(b: Buf, c: *const config.Config, capacity: usize, xrot_k: usize) usize
+         .logits => @as(usize, c.vocab) * 4,
+         .xrot => xrot_k * 4,
+         .rr => moe.topk * moe.latent * 2,
++        .cat => 2 * D * 2,
++        .x0, .attn, .res, .ms, .hp => D * 2,
++        .mtp_logits => @as(usize, c.vocab) * 4,
++        .mtp_ids => 2 * 4 + 4,
+     };
+ }
+ 
+@@ -233,13 +247,18 @@ pub const Forward = struct {
+     fn encodeHead(f: *Forward, enc: mtl.ComputeEncoder, rows: u32) !void {
+         const m = f.m;
+         glue.encodeRead(&m.p.glue, enc, f.ref(.s), try m.ref(m.w.readout), try m.ref(m.w.norm), f.ref(.head_y), rows);
++        try f.encodeLogits(enc, f.ref(.head_y), f.ref(.logits), f.ref(.out_ids), rows);
++    }
++
++    /// H2 on any y [rows, dim]: fp32 logits = y output^T, then the greedy ids.
++    pub fn encodeLogits(f: *Forward, enc: mtl.ComputeEncoder, y: Ref, logits: Ref, ids: Ref, rows: u32) !void {
++        const m = f.m;
+         if (m.w.output.tfp6) |i| {
+-            try f.packed6(enc, i, .head_y, D, f.ref(.logits), m.config.vocab, .f32, rows);
++            try f.packed6(enc, i, y, D, logits, m.config.vocab, .f32, rows);
+             enc.barrier();
+-            return glue.encodeArgmax(&m.p.glue, enc, f.ref(.logits), f.ref(.out_ids), rows, m.config.vocab);
++            return glue.encodeArgmax(&m.p.glue, enc, logits, ids, rows, m.config.vocab);
+         }
+-        const w = try m.ref(m.w.output.weight);
+-        glue.encodeHead(&m.p.glue, enc, f.ref(.head_y), w, f.ref(.logits), f.ref(.out_ids), rows, m.config.vocab, D);
++        glue.encodeHead(&m.p.glue, enc, y, try m.ref(m.w.output.weight), logits, ids, rows, m.config.vocab, D);
+     }
+ 
+     /// Sublayers [from, to) over the streams already in S at the stream's position; no head, the position kept.
+@@ -253,7 +272,7 @@ pub const Forward = struct {
+         try finish(f.cb, f.enc);
+     }
+ 
+-    fn begin(f: *Forward) void {
++    pub fn begin(f: *Forward) void {
+         f.cb = f.m.queue.commandBuffer();
+         f.st.encodeRestore(f.cb);
+         f.enc = f.cb.compute(.serial);
+@@ -261,7 +280,7 @@ pub const Forward = struct {
+     }
+ 
+     /// Ends a profiled stage: its command buffer runs alone, its GPU time goes to `name`; returns the next encoder.
+-    fn stage(f: *Forward, name: []const u8) !mtl.ComputeEncoder {
++    pub fn stage(f: *Forward, name: []const u8) !mtl.ComputeEncoder {
+         const p = f.prof orelse return f.enc;
+         f.enc.end();
+         f.cb.commit();
+@@ -281,7 +300,7 @@ pub const Forward = struct {
+         if (@as(u64, f.st.pos) + rows > f.st.capacity) return error.Mistral5ContextFull;
+     }
+ 
+-    fn finish(cb: mtl.CommandBuffer, enc: mtl.ComputeEncoder) !void {
++    pub fn finish(cb: mtl.CommandBuffer, enc: mtl.ComputeEncoder) !void {
+         enc.end();
+         cb.commit();
+         cb.wait();
+@@ -312,7 +331,7 @@ pub const Forward = struct {
+                 _ = try f.stage("read");
+                 switch (s.part) {
+                     .gdp => |*g| try f.gdpMixer(g, gi, rows),
+-                    .attention => |*a| try f.mqaMixer(a, ai, rows),
++                    .attention => |*a| try f.mqaMixer(a, f.st.caches(ai), f.st.pos, .u, rows),
+                     else => unreachable,
+                 }
+                 gi += @intFromBool(s.part == .gdp);
+@@ -323,7 +342,7 @@ pub const Forward = struct {
+             .moe => |*e| {
+                 try f.read(f.enc, s.link.read, s.norm, .xf, rows);
+                 _ = try f.stage("read");
+-                try f.routed(e, @intCast(i), rows);
++                try f.routed(e, f.m.tables[i], rows);
+                 try f.ffn(f.enc, e.shared_up, e.shared_down, f.m.config.moe.hidden, .u_shared, rows);
+                 _ = try f.stage("moe.shared");
+                 try f.write(f.enc, s.link, true, rows);
+@@ -354,20 +373,20 @@ pub const Forward = struct {
+     }
+ 
+     /// y[:, col..col + n] of a row `ld` wide = x [rows, k] W^T, W BF16 or the pack's TFP6.
+-    fn linear(f: *Forward, enc: mtl.ComputeEncoder, x: Buf, w: weights.Linear, y: Buf, col: usize, ld: u32, rows: u32, k: u32) !void {
++    pub fn linear(f: *Forward, enc: mtl.ComputeEncoder, x: Buf, w: weights.Linear, y: Buf, col: usize, ld: u32, rows: u32, k: u32) !void {
+         const n: u32 = @intCast(w.weight.shape[0]);
+         std.debug.assert(w.weight.shape[1] == k and col + n <= ld);
+         var out = f.ref(y);
+         out.off += col * 2;
+-        if (w.tfp6) |i| return f.packed6(enc, i, x, k, out, ld, .bf16, rows);
++        if (w.tfp6) |i| return f.packed6(enc, i, f.ref(x), k, out, ld, .bf16, rows);
+         glue.encodeMatvecLd(&f.m.p.glue, enc, f.ref(x), try f.m.ref(w.weight), out, ld, rows, n, k);
+     }
+ 
+     /// out [rows, n] (row stride ldy) = x [rows, ldx] W^T for the pack's TFP6 projection `i`.
+-    fn packed6(f: *Forward, enc: mtl.ComputeEncoder, i: u32, x: Buf, ldx: u32, out: Ref, ldy: u32, t: tk.Out, rows: u32) !void {
++    fn packed6(f: *Forward, enc: mtl.ComputeEncoder, i: u32, x: Ref, ldx: u32, out: Ref, ldy: u32, t: tk.Out, rows: u32) !void {
+         const d = f.m.dense(i);
+         if (d.meta.c > f.xrot_k) return error.Mistral5Tfp6TooWide;
+-        const b: tk.Linear = .{ .x = as(tk.Ref, f.ref(x)), .ldx = ldx, .xrot = as(tk.Ref, f.ref(.xrot)), .y = as(tk.Ref, out), .ldy = ldy, .out = t };
++        const b: tk.Linear = .{ .x = as(tk.Ref, x), .ldx = ldx, .xrot = as(tk.Ref, f.ref(.xrot)), .y = as(tk.Ref, out), .ldy = ldy, .out = t };
+         tk.encodeLinear(&f.m.tfq.?, enc, d.shard, d.meta, b, rows);
+     }
+ 
+@@ -410,8 +429,9 @@ pub const Forward = struct {
+         return if (which == .conv) f.st.convFrames(gi) else f.st.recFrames(gi);
+     }
+ 
+-    /// Section 5: A1 and the indexer's projections by matvec; norms, cache, scores, top-k and A4 by the MQA kernels.
+-    fn mqaMixer(f: *Forward, a: *const weights.Attention, ai: usize, rows: u32) !void {
++    /// Section 5 from x into `out`: A1 and the indexer's projections by matvec; the rest by the MQA kernels.
++    /// The rows go into `c` at `pos`, which holds `pos` keys before them.
++    pub fn mqaMixer(f: *Forward, a: *const weights.Attention, c: state.Caches, pos: u32, out: Buf, rows: u32) !void {
+         const m = f.m;
+         var enc = f.enc;
+         const p = &m.p.mqa;
+@@ -431,10 +451,9 @@ pub const Forward = struct {
+         const qkv = f.ref(.qkv);
+         const k: R5 = .{ .buf = qkv.buf, .off = mqa_q * 2 };
+         const v: R5 = .{ .buf = qkv.buf, .off = (mqa_q + mqa.head_dim) * 2 };
+-        const kc = as(R5, f.st.keysAt(ai));
+-        const vc = as(R5, f.st.valuesAt(ai));
+-        const kic = as(R5, f.st.indexKeysAt(ai));
+-        const pos = f.st.pos;
++        const kc = as(R5, c.k);
++        const vc = as(R5, c.v);
++        const kic = as(R5, c.ki);
+         mqa.encodeCacheWrite(p, enc, k, v, mqa_ld, as(R5, f.ref(.ki)), kc, vc, kic, pos, rows);
+         const w: R5 = .{ .buf = f.ref(.kiw).buf, .off = mqa.idx_dim * 2 };
+         mqa.encodeIndexScore(p, enc, as(R5, f.ref(.qi)), w, kiw_ld, kic, as(R5, f.ref(.scores)), pos, rows);
+@@ -442,12 +461,12 @@ pub const Forward = struct {
+         const sel = .{ as(R5, f.ref(.idx)), as(R5, f.ref(.count)) };
+         mqa.encodeAttend(p, enc, as(R5, qkv), mqa_ld, kc, vc, sel[0], sel[1], as(R5, f.ref(.o)), rows);
+         enc = try f.stage("mqa.core");
+-        try f.linear(enc, .o, a.out, .u, 0, D, rows, mqa_q);
++        try f.linear(enc, .o, a.out, out, 0, D, rows, mqa_q);
+         _ = try f.stage("mqa.out");
+     }
+ 
+-    /// Section 8, E1-E8, from xs into u; the shared expert (E9) is the caller's.
+-    fn routed(f: *Forward, e: *const weights.Moe, at: u32, rows: u32) !void {
++    /// Section 8, E1-E8, from xs into u; the shared expert (E9) is the caller's. `table`: the MXFP4 experts' pointers.
++    pub fn routed(f: *Forward, e: *const weights.Moe, table_buf: ?mtl.Buffer, rows: u32) !void {
+         const m = f.m;
+         var enc = f.enc;
+         const p = &m.p.moe;
+@@ -462,7 +481,7 @@ pub const Forward = struct {
+             f.packedExperts(enc, m.packedExperts(i), picks[0], rows);
+             moe.encodeCombine(p, enc, as(M, f.ref(.ey)), picks[1], as(M, f.ref(.routed)), rows);
+         } else {
+-            const table: M = .{ .buf = m.tables[at] orelse return error.Mistral5NoExpertTable };
++            const table: M = .{ .buf = table_buf orelse return error.Mistral5NoExpertTable };
+             moe.encodeExperts(p, enc, .{
+                 .r = as(M, f.ref(.r)),
+                 .ids = picks[0],
+@@ -494,7 +513,7 @@ pub const Forward = struct {
+     }
+ 
+     /// Section 7 on xf: h = xf W1^T, a = relu(16 tanh(h / 16))^2, out = a W2^T.
+-    fn ffn(f: *Forward, enc: mtl.ComputeEncoder, up: weights.Linear, down: weights.Linear, hidden: u32, out: Buf, rows: u32) !void {
++    pub fn ffn(f: *Forward, enc: mtl.ComputeEncoder, up: weights.Linear, down: weights.Linear, hidden: u32, out: Buf, rows: u32) !void {
+         try f.linear(enc, .xf, up, .h, 0, hidden, rows, D);
+         glue.encodeRelu2(&f.m.p.glue, enc, f.ref(.h), f.ref(.a), rows, hidden);
+         try f.linear(enc, .a, down, out, 0, D, rows, hidden);
+diff --git a/zig/src/families/mistral5/metal_glue.zig b/zig/src/families/mistral5/metal_glue.zig
+index 76d08147f..0adc77afe 100644
+--- a/zig/src/families/mistral5/metal_glue.zig
++++ b/zig/src/families/mistral5/metal_glue.zig
+@@ -30,6 +30,8 @@ const Kernel = enum {
+     m5_head_4,
+     m5_head_8,
+     m5_head_16,
++    m5_mtp_in,
++    m5_add_norm,
+ };
+ const kernel_count = @typeInfo(Kernel).@"enum".field_names.len;
+ 
+@@ -163,3 +165,20 @@ pub fn encodeArgmax(p: *const Pipelines, enc: mtl.ComputeEncoder, logits: Ref, i
+     enc.setValue(n, 2);
+     enc.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(1024, 1, 1));
+ }
++
++/// MTP M1: out [rows, 6144] = [RMSNorm(table[ids[r]]; we), RMSNorm(h[r]; wh)], h rows `ldh` apart; all BF16.
++pub fn encodeMtpIn(p: *const Pipelines, enc: mtl.ComputeEncoder, table: Ref, ids: Ref, h: Ref, ldh: u32, we: Ref, wh: Ref, out: Ref, rows: u32, eps: f32) void {
++    enc.setPipeline(p.get(.m5_mtp_in));
++    bind(enc, &.{ table, ids, h, we, wh, out });
++    enc.setValue(extern struct { ldh: u32, eps: f32 }{ .ldh = ldh, .eps = eps }, 6);
++    enc.dispatchGroups(mtl.Size.of(rows, 2, 1), mtl.Size.of(1024, 1, 1));
++}
++
++/// sum = bf16(a + b), then bf16(sum + c) with c; out = RMSNorm(sum; w); all [rows, 3072] BF16 (MTP M4, M6-M7).
++pub fn encodeAddNorm(p: *const Pipelines, enc: mtl.ComputeEncoder, a: Ref, b: Ref, c: ?Ref, w: Ref, sum: Ref, out: Ref, rows: u32, eps: f32) void {
++    enc.setPipeline(p.get(.m5_add_norm));
++    // without c the kernel never reads slot 2; a fills it so every slot is bound
++    bind(enc, &.{ a, b, c orelse a, w, sum, out });
++    enc.setValue(extern struct { has_c: u32, eps: f32 }{ .has_c = @intFromBool(c != null), .eps = eps }, 6);
++    enc.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(1024, 1, 1));
++}
+diff --git a/zig/src/families/mistral5/metal_model.zig b/zig/src/families/mistral5/metal_model.zig
+index 46673d8f3..7b4d793a6 100644
+--- a/zig/src/families/mistral5/metal_model.zig
++++ b/zig/src/families/mistral5/metal_model.zig
+@@ -133,7 +133,7 @@ pub const Model = struct {
+     }
+ 
+     /// One layer's expert pointer table: GPU addresses of each expert's codes and scales in the shards.
+-    fn expertTable(m: *Model, experts: []const weights.Expert) !mtl.Buffer {
++    pub fn expertTable(m: *const Model, experts: []const weights.Expert) !mtl.Buffer {
+         const b = try m.device.buffer(moe.experts * @sizeOf(moe.ExpertPtrs), mtl.ResourceOptions.shared);
+         errdefer b.deinit();
+         for (b.slice(moe.ExpertPtrs, moe.experts), experts) |*o, e| {
+diff --git a/zig/src/families/mistral5/metal_mtp.zig b/zig/src/families/mistral5/metal_mtp.zig
+new file mode 100644
+index 000000000..90e8d0d1a
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_mtp.zig
+@@ -0,0 +1,157 @@
++//! Mistral 5's MTP head on Metal (MODEL_SPEC 10): one sparse-MQA and latent-MoE layer on the target's hidden rows.
++//! It runs on a slot's forward scratch, after that forward's call, and keeps its own MQA caches.
++const std = @import("std");
++const mtl = @import("metal");
++const weights = @import("weights.zig");
++const model = @import("metal_model.zig");
++const fwd = @import("metal_forward.zig");
++const mqa = @import("metal_mqa.zig");
++const glue = @import("metal_glue.zig");
++const Caches = @import("metal_state.zig").Caches;
++
++const Ref = model.Ref;
++const D = glue.dim;
++
++/// Drafts a chain holds at most: the config's depth.
++pub const max_depth = 3;
++
++/// Which rows of a pass get logits: none (absorb only), the last (a draft from it), or every row (tests).
++pub const Logits = enum { none, last, all };
++
++/// Draws a chained draft from the head's fp32 logits; `j` counts drafts from 0. Null: greedy, on the GPU.
++pub const Pick = struct {
++    ctx: *anyopaque,
++    call: *const fn (ctx: *anyopaque, logits: []const f32, j: u32) anyerror!u32,
++};
++
++pub const Head = struct {
++    f: *fwd.Forward,
++    w: *const weights.Mtp,
++    /// Keys and values [capacity, 256], indexer keys [capacity, 128], all bf16.
++    k: mtl.Buffer,
++    v: mtl.Buffer,
++    ki: mtl.Buffer,
++    /// The MoE's MXFP4 expert pointers; null when the pack holds its experts as TFP6.
++    table: ?mtl.Buffer,
++    capacity: u32,
++    /// Rows the head has absorbed; chained rows past them are dropped after each chain.
++    pos: u32 = 0,
++
++    /// A head on `f`'s scratch with caches as long as `f`'s state; refuses a checkpoint without MTP weights.
++    pub fn init(f: *fwd.Forward) !Head {
++        const m = f.m;
++        const w = &(m.w.mtp orelse return error.Mistral5NoMtpHead);
++        const cap: usize = f.st.capacity;
++        const bytes = [3]usize{ cap * mqa.head_dim * 2, cap * mqa.head_dim * 2, cap * mqa.idx_dim * 2 };
++        var bufs: [3]mtl.Buffer = undefined;
++        var made: usize = 0;
++        errdefer for (bufs[0..made]) |b| b.deinit();
++        for (&bufs, bytes) |*b, n| {
++            b.* = try m.device.buffer(@max(n, 16), mtl.ResourceOptions.shared);
++            made += 1;
++        }
++        const table = if (w.moe.tfp6 == null) try m.expertTable(w.moe.experts) else null;
++        return .{ .f = f, .w = w, .k = bufs[0], .v = bufs[1], .ki = bufs[2], .table = table, .capacity = f.st.capacity };
++    }
++
++    pub fn deinit(h: *Head) void {
++        for ([_]mtl.Buffer{ h.k, h.v, h.ki }) |b| b.deinit();
++        if (h.table) |t| t.deinit();
++        h.* = undefined;
++    }
++
++    /// Absorbs rows (hidden[r] the target's y at a position, toks[r] the token after it), then drafts `out.len`
++    /// tokens: the first from the last row, each next one chained on the one before (h' and its draft).
++    /// `pick` draws them from the logits (a command buffer a draft); null: greedy, all in one command buffer.
++    pub fn draft(h: *Head, hidden: Ref, toks: []const u32, out: []u32, pick: ?Pick) !void {
++        const n: u32 = @intCast(toks.len);
++        if (out.len > max_depth) return error.Mistral5DraftTooDeep;
++        if (n == 0) {
++            if (out.len > 0) return error.Mistral5NothingToDraftFrom;
++            return;
++        }
++        const f = h.f;
++        const ids = f.host(u32, .mtp_ids);
++        const base = h.pos;
++        @memcpy(ids[0..n], toks);
++        // ids: the tokens [0, n), each row's draft [n, 2n), chained drafts from 2n on; draft j is ids[2n - 1 + j]
++        const first = 2 * n - 1;
++        f.begin();
++        {
++            errdefer f.enc.end();
++            try h.encodePass(hidden, D, idsAt(f, 0), idsAt(f, n), base, n, if (out.len == 0) .none else .last);
++        }
++        const vocab = f.m.config.vocab;
++        if (pick != null and out.len > 0) {
++            const p = pick.?;
++            for (out, 0..) |*t, j| {
++                const at: u32 = @intCast(j);
++                try fwd.Forward.finish(f.cb, f.enc);
++                t.* = try p.call(p.ctx, f.host(f32, .mtp_logits)[0..vocab], at);
++                if (j + 1 == out.len) break;
++                ids[first + at] = t.*;
++                f.begin();
++                errdefer f.enc.end();
++                const row: u32 = if (j == 0) n - 1 else 0;
++                try h.encodePass(hpRow(f, row), D, idsAt(f, first + at), idsAt(f, first + at + 1), base + n + at, 1, .last);
++            }
++        } else {
++            {
++                errdefer f.enc.end();
++                for (1..@max(out.len, 1)) |j| {
++                    const at: u32 = @intCast(j);
++                    const row: u32 = if (j == 1) n - 1 else 0;
++                    try h.encodePass(hpRow(f, row), D, idsAt(f, first + at - 1), idsAt(f, first + at), base + n + at - 1, 1, .last);
++                }
++            }
++            try fwd.Forward.finish(f.cb, f.enc);
++            @memcpy(out, ids[first..][0..out.len]);
++        }
++        h.pos = base + n;
++    }
++
++    /// M1-M8 over `rows` rows at `pos` in the head's caches: hidden [rows, dim] (`ldh` apart), token ids at `toks`;
++    /// h' in `.hp`; with logits, fp32 logits in `.mtp_logits` and greedy ids at `out_ids` (last: row 0 of both).
++    pub fn encodePass(h: *Head, hidden: Ref, ldh: u32, toks: Ref, out_ids: Ref, pos: u32, rows: u32, logits: Logits) !void {
++        const f = h.f;
++        const m = f.m;
++        const w = h.w;
++        const g = &m.p.glue;
++        const eps = m.config.norm_eps;
++        if (pos + rows > h.capacity) return error.Mistral5ContextFull;
++        glue.encodeMtpIn(g, f.enc, try m.ref(m.w.embed), toks, hidden, ldh, try m.ref(w.norm_e), try m.ref(w.norm_h), f.ref(.cat), rows, eps);
++        try f.linear(f.enc, .cat, w.linear, .x0, 0, D, rows, 2 * D);
++        glue.encodeRmsNorm(g, f.enc, f.ref(.x0), try m.ref(w.attention_norm), f.ref(.x), rows, D, eps);
++        glue.encodeRmsNorm(g, f.enc, f.ref(.x0), try m.ref(w.moe.pre_norm), f.ref(.xs), rows, D, eps);
++        _ = try f.stage("mtp.in");
++        try f.mqaMixer(&w.attention, h.caches(), pos, .attn, rows);
++        glue.encodeAddNorm(g, f.enc, f.ref(.x0), f.ref(.attn), null, try m.ref(w.ffn_norm), f.ref(.res), f.ref(.xf), rows, eps);
++        try f.routed(&w.moe, h.table, rows);
++        try f.ffn(f.enc, w.moe.shared_up, w.moe.shared_down, m.config.moe.hidden, .u_shared, rows);
++        glue.encodeAddNorm(g, f.enc, f.ref(.u), f.ref(.u_shared), f.ref(.res), try m.ref(w.norm), f.ref(.ms), f.ref(.hp), rows, eps);
++        _ = try f.stage("mtp.moe");
++        switch (logits) {
++            .none => {},
++            .last => try f.encodeLogits(f.enc, hpRow(f, rows - 1), f.ref(.mtp_logits), atRow(out_ids, rows - 1), 1),
++            .all => try f.encodeLogits(f.enc, f.ref(.hp), f.ref(.mtp_logits), out_ids, rows),
++        }
++        _ = try f.stage("mtp.head");
++    }
++
++    fn caches(h: *const Head) Caches {
++        return .{ .k = .{ .buf = h.k }, .v = .{ .buf = h.v }, .ki = .{ .buf = h.ki } };
++    }
++};
++
++fn idsAt(f: *const fwd.Forward, i: u32) Ref {
++    return atRow(f.ref(.mtp_ids), i);
++}
++
++fn atRow(ids: Ref, i: u32) Ref {
++    return .{ .buf = ids.buf, .off = ids.off + @as(usize, i) * 4 };
++}
++
++fn hpRow(f: *const fwd.Forward, row: u32) Ref {
++    const r = f.ref(.hp);
++    return .{ .buf = r.buf, .off = r.off + @as(usize, row) * D * 2 };
++}
+diff --git a/zig/src/families/mistral5/metal_mtp_test.zig b/zig/src/families/mistral5/metal_mtp_test.zig
+new file mode 100644
+index 000000000..f061b8960
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_mtp_test.zig
+@@ -0,0 +1,294 @@
++//! The MTP head on the source checkpoint (TF_M5_SNAPSHOT) against tools/ref's MTP dumps (TF_M5_MTP_REF).
++const std = @import("std");
++const core = @import("core");
++const forward = @import("metal_forward.zig");
++const mtp = @import("metal_mtp.zig");
++const Model = @import("metal_model.zig").Model;
++const State = @import("metal_state.zig").State;
++
++const st = core.safetensors;
++const testing = std.testing;
++const D = 3072;
++const depth = mtp.max_depth;
++
++fn bf16(v: f32) u16 {
++    const u: u32 = @bitCast(v);
++    return @truncate((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
++}
++
++fn float(b: u16) f32 {
++    return @bitCast(@as(u32, b) << 16);
++}
++
++const Rig = struct {
++    m: *Model,
++    s: State,
++    f: forward.Forward,
++    h: mtp.Head,
++    arena: std.heap.ArenaAllocator,
++
++    fn init(dir: []const u8) !*Rig {
++        const r = try testing.allocator.create(Rig);
++        errdefer testing.allocator.destroy(r);
++        var why: []const u8 = "";
++        r.m = Model.open(testing.allocator, testing.io, dir, &why) catch |e| {
++            std.debug.print("open {s}: {s}\n", .{ dir, why });
++            return e;
++        };
++        r.s = try State.init(r.m.device, &r.m.config, 512);
++        r.f = try forward.Forward.init(r.m, &r.s);
++        r.h = try mtp.Head.init(&r.f);
++        r.arena = .init(testing.allocator);
++        return r;
++    }
++
++    fn deinit(r: *Rig) void {
++        r.arena.deinit();
++        r.h.deinit();
++        r.f.deinit();
++        r.s.deinit();
++        r.m.close();
++        testing.allocator.destroy(r);
++    }
++
++    fn json(r: *Rig, dir: []const u8, name: []const u8) !std.json.Value {
++        const a = r.arena.allocator();
++        const path = try std.fs.path.join(a, &.{ dir, name });
++        const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(64 << 20));
++        return std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
++    }
++
++    /// Hidden rows (bf16) into `.head_y`, tokens into the head's ids; one pass at `pos` with every row's logits.
++    fn pass(r: *Rig, hidden: []const u16, toks: []const u32, pos: u32) !void {
++        const n: u32 = @intCast(toks.len);
++        @memcpy(r.f.host(u16, .head_y)[0..hidden.len], hidden);
++        @memcpy(r.f.host(u32, .mtp_ids)[0..n], toks);
++        r.f.begin();
++        {
++            errdefer r.f.enc.end();
++            const ids = r.f.ref(.mtp_ids);
++            try r.h.encodePass(r.f.ref(.head_y), D, ids, .{ .buf = ids.buf, .off = n * 4 }, pos, n, .all);
++        }
++        try forward.Forward.finish(r.f.cb, r.f.enc);
++    }
++};
++
++fn ints(a: std.mem.Allocator, v: std.json.Value) ![]u32 {
++    const out = try a.alloc(u32, v.array.items.len);
++    for (out, v.array.items) |*o, x| o.* = @intCast(x.integer);
++    return out;
++}
++
++/// Want and got values of one tensor at one depth, gathered over every step.
++const Pairs = struct {
++    want: std.ArrayList(f32) = .empty,
++    got: std.ArrayList(f32) = .empty,
++
++    /// The worst error in bf16 steps of the value (or of the rms floor), and the share more than one step off.
++    fn report(p: *const Pairs, name: []const u8, d: usize) struct { worst: f32, share: f32 } {
++        var sq: f64 = 0;
++        for (p.want.items) |w| sq += w * w;
++        const floor: f32 = @floatCast(@sqrt(sq / @as(f64, @floatFromInt(p.want.items.len))));
++        var worst: f32 = 0;
++        var at: usize = 0;
++        var over: usize = 0;
++        for (p.want.items, p.got.items, 0..) |w, g, i| {
++            const step = std.math.ldexp(@as(f32, 1), std.math.ilogb(@max(@abs(w), floor)) - 7);
++            const e = if (std.math.isNan(g)) std.math.inf(f32) else @abs(g - w) / step;
++            over += @intFromBool(e > 1);
++            if (e > worst) {
++                worst = e;
++                at = i;
++            }
++        }
++        const share = @as(f32, @floatFromInt(over)) / @as(f32, @floatFromInt(p.want.items.len));
++        std.debug.print("d{d} {s}: {d} values, worst {d:.2} steps at {d} (want {e}, got {e}), {d:.4} over one step\n", .{
++            d, name, p.want.items.len, worst, at, p.want.items[at], p.got.items[at], share,
++        });
++        return .{ .worst = worst, .share = share };
++    }
++};
++
++const names = [_][]const u8{ "x0", "attn", "moe", "s", "h" };
++
++// Unset TF_M5_SNAPSHOT or TF_M5_MTP_REF skips. Every pass of paris_mtp (64 steps, depths 1-3) from its own inputs.
++test "mistral5 metal mtp: each depth's pass against the paris_mtp fixtures" {
++    const snap = testing.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    const dir = testing.environ.getPosix("TF_M5_MTP_REF") orelse return error.SkipZigTest;
++    const r = try Rig.init(snap);
++    defer r.deinit();
++    const a = r.arena.allocator();
++    const meta = try r.json(dir, "paris_mtp.json");
++    var fx = try st.File.open(testing.allocator, testing.io, try std.fs.path.join(a, &.{ dir, "paris_mtp.safetensors" }));
++    defer fx.close(testing.io);
++    const vocab = r.m.config.vocab;
++    var pairs: [depth][names.len]Pairs = @splat(@splat(.{}));
++    var top1: [depth][2]usize = @splat(.{ 0, 0 }); // rows with a clear reference margin: agreeing, all
++    var ties: [depth][2]usize = @splat(.{ 0, 0 });
++    var name: [64]u8 = undefined;
++    for (meta.object.get("rows").?.array.items) |row| {
++        const key = row.object.get("key").?.string;
++        const d = key[key.len - 1] - '1';
++        const toks = try ints(a, row.object.get("tok").?);
++        const h_in = try tensor(&fx, a, try std.fmt.bufPrint(&name, "{s}.h_in", .{key}));
++        const hidden = try a.alloc(u16, h_in.len);
++        for (hidden, h_in) |*x, v| x.* = bf16(v);
++        // d1 absorbs at the head's length; d2 and d3 chain past it and are dropped
++        try r.pass(hidden, toks, r.h.pos + (@as(u32, d) -| 1));
++        const n = toks.len;
++        for (names, 0..) |t, i| {
++            const want = try tensor(&fx, a, try std.fmt.bufPrint(&name, "{s}.{s}", .{ key, t }));
++            try pairs[d][i].want.appendSlice(a, want);
++            for (0..n * D) |j| try pairs[d][i].got.append(a, gotValue(&r.f, t, j));
++        }
++        const logits = r.f.host(f32, .mtp_logits);
++        for (row.object.get("top").?.array.items, 0..) |top, k| {
++            const best: u32 = @intCast(top.array.items[0].array.items[0].integer);
++            const margin = jf(top.array.items[0].array.items[1]) - jf(top.array.items[1].array.items[1]);
++            const ok = argmax(logits[k * vocab ..][0..vocab]) == best;
++            const bucket = if (margin > 0.1) &top1[d] else &ties[d];
++            bucket[0] += @intFromBool(ok);
++            bucket[1] += 1;
++        }
++        if (d == 0) r.h.pos += @intCast(n);
++    }
++    var failed = false;
++    for (0..depth) |d| {
++        for (names, 0..) |t, i| {
++            const q = pairs[d][i].report(t, d + 1);
++            // one layer of bf16 noise: the MoE's sums run in another order, and s cancels large values
++            if (q.worst > 32 or q.share > 0.05) failed = true;
++        }
++        std.debug.print("d{d} top-1: {d} of {d} rows with a margin over 0.1, {d} of {d} near ties\n", .{ d + 1, top1[d][0], top1[d][1], ties[d][0], ties[d][1] });
++        if (top1[d][0] != top1[d][1]) failed = true;
++    }
++    try testing.expect(!failed);
++}
++
++/// Value j of the pass's tensor `t` as f32: moe is bf16(routed + shared), as M6 rounds it.
++fn gotValue(f: *forward.Forward, t: []const u8, j: usize) f32 {
++    if (std.mem.eql(u8, t, "moe")) return float(bf16(float(f.host(u16, .u)[j]) + float(f.host(u16, .u_shared)[j])));
++    const b: forward.Buf = if (std.mem.eql(u8, t, "x0")) .x0 else if (std.mem.eql(u8, t, "attn")) .attn else if (std.mem.eql(u8, t, "s")) .ms else .hp;
++    return float(f.host(u16, b)[j]);
++}
++
++fn tensor(fx: *st.File, a: std.mem.Allocator, name: []const u8) ![]f32 {
++    const t = fx.get(name) orelse {
++        std.debug.print("fixture {s} is missing\n", .{name});
++        return error.MissingFixture;
++    };
++    switch (t.dtype) {
++        .f32 => {
++            const out = try a.alloc(f32, t.bytes.len / 4);
++            @memcpy(std.mem.sliceAsBytes(out), t.bytes);
++            return out;
++        },
++        .bf16 => {
++            const out = try a.alloc(f32, t.bytes.len / 2);
++            for (out, 0..) |*o, i| o.* = float(std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little));
++            return out;
++        },
++        else => return error.FixtureDtype,
++    }
++}
++
++fn jf(v: std.json.Value) f32 {
++    return switch (v) {
++        .float => |x| @floatCast(x),
++        .integer => |x| @floatFromInt(x),
++        else => std.math.nan(f32),
++    };
++}
++
++fn argmax(x: []const f32) u32 {
++    var best: usize = 0;
++    for (x, 0..) |v, i| if (v > x[best]) {
++        best = i;
++    };
++    return @intCast(best);
++}
++
++const prompts = [_][]const u8{ "paris", "fib", "fibseq", "prose", "python", "json_tool" };
++
++// Unset TF_M5_SNAPSHOT or TF_M5_MTP_REF skips. The Metal target and head drafting each step of drafts_<prompt>.json.
++test "mistral5 metal mtp: drafts on the Metal target against drafts_<prompt>.json" {
++    const snap = testing.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    const dir = testing.environ.getPosix("TF_M5_MTP_REF") orelse return error.SkipZigTest;
++    const r = try Rig.init(snap);
++    defer r.deinit();
++    const a = r.arena.allocator();
++    var agree: [depth][2]usize = @splat(.{ 0, 0 }); // drafts equal to the reference's, of steps with equal inputs
++    var accept: [depth]usize = @splat(0);
++    var steps: usize = 0;
++    var name: [64]u8 = undefined;
++    for (prompts) |p| {
++        const doc = try r.json(dir, try std.fmt.bufPrint(&name, "drafts_{s}.json", .{p}));
++        const ids = try ints(a, doc.object.get("prompt_ids").?);
++        const ref_gen = try ints(a, doc.object.get("target_ids").?);
++        const ref_drafts = doc.object.get("chains").?.object.get("normed").?.object.get("drafts").?.array.items;
++        // The Metal target's greedy ids and every position's y, one step a token after the prompt.
++        const P = ids.len;
++        const total = P + ref_gen.len;
++        const ys = try a.alloc(u16, total * D);
++        const gen = try a.alloc(u32, ref_gen.len);
++        r.s.reset();
++        var at: usize = 0;
++        while (at < P) {
++            const n: usize = @min(forward.max_rows, P - at);
++            const out = try r.f.step(ids[at..][0..n]);
++            @memcpy(ys[at * D ..][0 .. n * D], r.f.host(u16, .head_y)[0 .. n * D]);
++            gen[0] = out.ids[n - 1];
++            at += n;
++        }
++        for (1..gen.len) |k| {
++            gen[k] = (try r.f.step(gen[k - 1 ..][0..1])).ids[0];
++            @memcpy(ys[(P + k - 1) * D ..][0..D], r.f.host(u16, .head_y)[0..D]);
++        }
++        var same: usize = 0;
++        while (same < gen.len and gen[same] == ref_gen[same]) same += 1;
++        // The head: step 0 absorbs the prompt's rows (16 a pass), each later step one row; three drafts each.
++        r.h.pos = 0;
++        var hit: [depth]usize = @splat(0);
++        for (0..ref_drafts.len) |k| {
++            var out: [depth]u32 = undefined;
++            const follow = try a.alloc(u32, if (k == 0) P else 1);
++            if (k == 0) {
++                @memcpy(follow[0 .. P - 1], ids[1..]);
++                follow[P - 1] = gen[0];
++            } else follow[0] = gen[k];
++            const from = if (k == 0) 0 else P + k - 1;
++            var done: usize = 0;
++            while (done < follow.len) {
++                const n: usize = @min(forward.max_rows, follow.len - done);
++                @memcpy(r.f.host(u16, .head_y)[0 .. n * D], ys[(from + done) * D ..][0 .. n * D]);
++                const last = done + n == follow.len;
++                try r.h.draft(r.f.ref(.head_y), follow[done..][0..n], if (last) &out else &.{}, null);
++                done += n;
++            }
++            const want = try ints(a, ref_drafts[k]);
++            var ok = true;
++            for (0..depth) |j| {
++                // equal inputs: the Metal target's ids so far, and the drafts before j, are the reference's
++                if (k + j < same and (j == 0 or out[j - 1] == want[j - 1])) {
++                    agree[j][0] += @intFromBool(out[j] == want[j]);
++                    agree[j][1] += 1;
++                }
++                ok = ok and out[j] == gen[k + 1 + j];
++                hit[j] += @intFromBool(ok);
++            }
++        }
++        for (&accept, hit) |*x, y| x.* += y;
++        steps += ref_drafts.len;
++        std.debug.print("{s}: target equals the reference for {d} of {d} ids; accept {d} / {d} / {d} of {d}\n", .{ p, same, gen.len, hit[0], hit[1], hit[2], ref_drafts.len });
++    }
++    const n: f64 = @floatFromInt(steps);
++    var mean: f64 = 0;
++    for (accept) |x| mean += @as(f64, @floatFromInt(x)) / n;
++    std.debug.print("all: accept d1 {d:.2} d2 {d:.2} d3 {d:.2}, mean {d:.2} drafts kept a round\n", .{
++        @as(f64, @floatFromInt(accept[0])) / n, @as(f64, @floatFromInt(accept[1])) / n, @as(f64, @floatFromInt(accept[2])) / n, mean,
++    });
++    for (agree, 0..) |g, j| std.debug.print("d{d}: {d} of {d} drafts equal the reference's on equal inputs ({d:.3})\n", .{
++        j + 1, g[0], g[1], @as(f64, @floatFromInt(g[0])) / @as(f64, @floatFromInt(@max(g[1], 1))),
++    });
++    try testing.expect(agree[0][0] * 100 >= agree[0][1] * 95);
++}
+diff --git a/zig/src/families/mistral5/metal_state.zig b/zig/src/families/mistral5/metal_state.zig
+index 389af63c9..1920085e1 100644
+--- a/zig/src/families/mistral5/metal_state.zig
++++ b/zig/src/families/mistral5/metal_state.zig
+@@ -10,6 +10,9 @@ const Ref = @import("metal_model.zig").Ref;
+ pub const max_window = 4;
+ const frames = max_window - 1;
+ 
++/// One MQA block's caches: keys and values [capacity, 256], indexer keys [capacity, 128], all bf16.
++pub const Caches = struct { k: Ref, v: Ref, ki: Ref };
++
+ pub const State = struct {
+     /// [GDP blocks][3, channels] bf16: each GDP block's last three conv inputs.
+     conv: mtl.Buffer,
+@@ -128,6 +131,11 @@ pub const State = struct {
+         return .{ .buf = s.rec, .off = i * gdp.state_bytes };
+     }
+ 
++    /// MQA block `i`'s key, value and indexer-key caches (i counts MQA blocks only).
++    pub fn caches(s: *const State, i: usize) Caches {
++        return .{ .k = s.keysAt(i), .v = s.valuesAt(i), .ki = s.indexKeysAt(i) };
++    }
++
+     /// MQA block `i`'s key cache (i counts MQA blocks only).
+     pub fn keysAt(s: *const State, i: usize) Ref {
+         return .{ .buf = s.k, .off = i * @as(usize, s.capacity) * mqa.head_dim * 2 };
+diff --git a/zig/src/families/mistral5/metal_tests.zig b/zig/src/families/mistral5/metal_tests.zig
+index 795b88702..f3c072ce0 100644
+--- a/zig/src/families/mistral5/metal_tests.zig
++++ b/zig/src/families/mistral5/metal_tests.zig
+@@ -8,4 +8,5 @@ test {
+     _ = @import("metal_tfq_test.zig");
+     _ = @import("metal_tfq_bench_test.zig");
+     _ = @import("metal_window_test.zig");
++    _ = @import("metal_mtp_test.zig");
+ }

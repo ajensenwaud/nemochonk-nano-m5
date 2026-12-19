@@ -1,0 +1,1289 @@
+From fb1faa1adba2d869355d6f347a0f238182a727b9 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 16:41:57 +1100
+Subject: [PATCH 03/47] mistral5: params.json config and weight map
+
+- Config: hybrid pattern into M/*/E/- sublayers, GDP, indexer, latent MoE, wide residual, MTP, vision
+- Geometry the family is not built for is refused by field name
+- Weights: every consolidated tensor mapped in place by sublayer; experts stay packed MXFP4
+- Missing, misshaped or stray tensors and missing shards refused by name
+- info: family and geometry lines
+- Tests: the Nano's own params.json; a synthetic two-shard checkpoint
+---
+ zig/src/families/mistral5/config.zig       | 364 ++++++++++++++++++++
+ zig/src/families/mistral5/config_test.zig  | 125 +++++++
+ zig/src/families/mistral5/info.zig         |  71 ++++
+ zig/src/families/mistral5/mistral5.zig     |  12 +
+ zig/src/families/mistral5/weights.zig      | 379 +++++++++++++++++++++
+ zig/src/families/mistral5/weights_test.zig | 263 ++++++++++++++
+ zig/src/tensorfold.zig                     |   1 +
+ 7 files changed, 1215 insertions(+)
+ create mode 100644 zig/src/families/mistral5/config.zig
+ create mode 100644 zig/src/families/mistral5/config_test.zig
+ create mode 100644 zig/src/families/mistral5/info.zig
+ create mode 100644 zig/src/families/mistral5/mistral5.zig
+ create mode 100644 zig/src/families/mistral5/weights.zig
+ create mode 100644 zig/src/families/mistral5/weights_test.zig
+
+diff --git a/zig/src/families/mistral5/config.zig b/zig/src/families/mistral5/config.zig
+new file mode 100644
+index 000000000..86981c3c8
+--- /dev/null
++++ b/zig/src/families/mistral5/config.zig
+@@ -0,0 +1,364 @@
++//! Mistral 5 (NemoChonk) params.json: the hybrid pattern, GDP, sparse MQA, latent MoE and wide residual geometry.
++const std = @import("std");
++
++/// The longest hybrid_layer_pattern taken.
++pub const max_sublayers = 128;
++
++/// One hybrid_layer_pattern letter: M a GDP mixer, * sparse MQA, E a latent MoE, - a dense FFN.
++pub const Kind = enum { gdp, attention, moe, dense };
++
++/// A sublayer and the checkpoint layer holding its tensors: an E sits in the layer of the mixer before it.
++pub const Sublayer = struct { kind: Kind, at: u16 };
++
++/// moe.renorm_strategy: sigmoid scores, the chosen ones normalised to sum to one.
++pub const Renorm = enum { normalized_sigmoid };
++
++pub const Gdp = struct { qk_heads: u32, v_heads: u32, qk_head_dim: u32, v_head_dim: u32, conv: u32, householder: u32 };
++
++/// The sparse-attention indexer (DeepSeek Sparse Attention): its heads score keys, top `topk` are attended.
++pub const Dsa = struct { topk: u32, heads: u32, head_dim: u32, norm_eps: f32, fp8_indexer: bool, fp8_kv_cache: bool };
++
++pub const Moe = struct {
++    experts: u32,
++    topk: u32,
++    hidden: u32,
++    latent: u32,
++    shared: u32,
++    routed_scale: f32,
++    renorm: Renorm,
++};
++
++/// The wide residual: `streams` residual copies, each sublayer reading and writing them by learned logits.
++pub const Residual = struct { streams: u32, write_init_scale: f32, retention_init: f32, max_forget: f32 };
++
++pub const Mtp = struct { layers: u32, depth: u32 };
++
++pub const Vision = struct {
++    layers: u32,
++    width: u32,
++    heads: u32,
++    intermediate: u32,
++    channels: u32,
++    patch: u32,
++    merge: u32,
++    image_size: u32,
++    image_token: u32,
++};
++
++pub const Config = struct {
++    dim: u32,
++    vocab: u32,
++    max_positions: u64,
++    norm_eps: f32,
++    rope_theta: f32,
++    heads: u32,
++    kv_heads: u32,
++    head_dim: u32,
++    hidden_dim: u32,
++    clamp: f32,
++    logits_f32: bool,
++    /// FP8 block width the qscale_weight tensors cover along a row; null when params.json has no quantization.
++    qscale_block: ?u32,
++    gdp: Gdp,
++    dsa: Dsa,
++    moe: Moe,
++    residual: Residual,
++    mtp: ?Mtp,
++    vision: ?Vision,
++    sublayer_count: usize,
++    sublayer_list: [max_sublayers]Sublayer,
++
++    pub fn sublayers(c: *const Config) []const Sublayer {
++        return c.sublayer_list[0..c.sublayer_count];
++    }
++
++    pub fn count(c: *const Config, kind: Kind) usize {
++        var n: usize = 0;
++        for (c.sublayers()) |s| n += @intFromBool(s.kind == kind);
++        return n;
++    }
++
++    /// Checkpoint layers: one a mixer (with its E) or standalone dense FFN.
++    pub fn layers(c: *const Config) usize {
++        return c.sublayers().len - c.count(.moe);
++    }
++
++    /// params.json in `dir`; `why` (in `a`) names the field on a refusal.
++    pub fn read(a: std.mem.Allocator, io: std.Io, dir: []const u8, why: *[]const u8) !Config {
++        const path = try std.fs.path.join(a, &.{ dir, "params.json" });
++        defer a.free(path);
++        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
++        defer a.free(bytes);
++        return parse(a, bytes, why);
++    }
++};
++
++pub const Error = error{ OutOfMemory, BadMistral5Params, UnsupportedMistral5Geometry };
++
++/// An object of params.json and its dotted path, for messages.
++const Obj = struct { map: std.json.ObjectMap, path: []const u8 };
++
++/// `a` holds the message; `scratch` (an arena) the parsed document and the paths.
++const Reader = struct {
++    a: std.mem.Allocator,
++    scratch: std.mem.Allocator,
++    why: *[]const u8,
++
++    fn fail(r: Reader, err: Error, comptime fmt: []const u8, args: anytype) Error {
++        r.why.* = std.fmt.allocPrint(r.a, "mistral5: params.json " ++ fmt, args) catch return error.OutOfMemory;
++        return err;
++    }
++
++    fn value(r: Reader, o: Obj, key: []const u8) Error!std.json.Value {
++        return o.map.get(key) orelse return r.fail(error.BadMistral5Params, "has no {s}{s}", .{ o.path, key });
++    }
++
++    fn child(r: Reader, o: Obj, key: []const u8) Error!Obj {
++        const v = try r.value(o, key);
++        if (v != .object) return r.fail(error.BadMistral5Params, "{s}{s} is not an object", .{ o.path, key });
++        return .{ .map = v.object, .path = try std.fmt.allocPrint(r.scratch, "{s}{s}.", .{ o.path, key }) };
++    }
++
++    /// An object, or null when the key is null or absent.
++    fn optional(r: Reader, o: Obj, key: []const u8) Error!?Obj {
++        const v = o.map.get(key) orelse return null;
++        return if (v == .null) null else try r.child(o, key);
++    }
++
++    fn int(r: Reader, o: Obj, key: []const u8) Error!u32 {
++        const v = try r.value(o, key);
++        if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u32))
++            return r.fail(error.BadMistral5Params, "{s}{s} is not a count", .{ o.path, key });
++        return @intCast(v.integer);
++    }
++
++    /// A count above zero.
++    fn positive(r: Reader, o: Obj, key: []const u8) Error!u32 {
++        const n = try r.int(o, key);
++        if (n == 0) return r.fail(error.UnsupportedMistral5Geometry, "{s}{s} is 0", .{ o.path, key });
++        return n;
++    }
++
++    fn float(r: Reader, o: Obj, key: []const u8) Error!f32 {
++        return switch (try r.value(o, key)) {
++            .integer => |i| @floatFromInt(i),
++            .float => |f| @floatCast(f),
++            else => return r.fail(error.BadMistral5Params, "{s}{s} is not a number", .{ o.path, key }),
++        };
++    }
++
++    fn flag(r: Reader, o: Obj, key: []const u8) Error!bool {
++        const v = try r.value(o, key);
++        if (v != .bool) return r.fail(error.BadMistral5Params, "{s}{s} is not true or false", .{ o.path, key });
++        return v.bool;
++    }
++
++    fn text(r: Reader, o: Obj, key: []const u8) Error![]const u8 {
++        const v = try r.value(o, key);
++        if (v != .string) return r.fail(error.BadMistral5Params, "{s}{s} is not a string", .{ o.path, key });
++        return v.string;
++    }
++
++    /// A count the family is built for exactly.
++    fn pin(r: Reader, o: Obj, key: []const u8, want: u32) Error!u32 {
++        const n = try r.int(o, key);
++        if (n != want) return r.unsupported(o, key, "{d}", .{n}, "{d}", .{want});
++        return n;
++    }
++
++    fn pinText(r: Reader, o: Obj, key: []const u8, want: []const u8) Error!void {
++        const s = try r.text(o, key);
++        if (!std.mem.eql(u8, s, want)) return r.unsupported(o, key, "{s}", .{s}, "{s}", .{want});
++    }
++
++    fn pinFlag(r: Reader, o: Obj, key: []const u8, want: bool) Error!void {
++        const b = try r.flag(o, key);
++        if (b != want) return r.unsupported(o, key, "{s}", .{word(b)}, "{s}", .{word(want)});
++    }
++
++    /// A feature the family has no path for: null or absent.
++    fn pinNull(r: Reader, o: Obj, key: []const u8) Error!void {
++        const v = o.map.get(key) orelse return;
++        if (v != .null) return r.fail(error.UnsupportedMistral5Geometry, "{s}{s} is set; the Metal family is built for null", .{ o.path, key });
++    }
++
++    fn unsupported(r: Reader, o: Obj, key: []const u8, comptime got: []const u8, g: anytype, comptime want: []const u8, w: anytype) Error {
++        const msg = try std.fmt.allocPrint(r.scratch, got ++ "; the Metal family is built for " ++ want, g ++ w);
++        return r.fail(error.UnsupportedMistral5Geometry, "{s}{s} is {s}", .{ o.path, key, msg });
++    }
++};
++
++fn word(b: bool) []const u8 {
++    return if (b) "true" else "false";
++}
++
++/// params.json's text; `why` (in `a`) names the field on a refusal.
++pub fn parse(a: std.mem.Allocator, bytes: []const u8, why: *[]const u8) Error!Config {
++    var arena: std.heap.ArenaAllocator = .init(a);
++    defer arena.deinit();
++    const r: Reader = .{ .a = a, .scratch = arena.allocator(), .why = why };
++    const doc = std.json.parseFromSliceLeaky(std.json.Value, r.scratch, bytes, .{}) catch |e| {
++        if (e == error.OutOfMemory) return error.OutOfMemory;
++        return r.fail(error.BadMistral5Params, "is not JSON ({s})", .{@errorName(e)});
++    };
++    if (doc != .object) return r.fail(error.BadMistral5Params, "is not an object", .{});
++    const root: Obj = .{ .map = doc.object, .path = "" };
++    var c: Config = undefined;
++    c.dim = try r.pin(root, "dim", 3072);
++    c.head_dim = try r.pin(root, "head_dim", 256);
++    c.hidden_dim = try r.pin(root, "hidden_dim", 12288);
++    c.heads = try r.pin(root, "n_heads", 16);
++    c.kv_heads = try r.pin(root, "n_kv_heads", 1);
++    c.vocab = try r.positive(root, "vocab_size");
++    c.max_positions = try r.positive(root, "max_position_embeddings");
++    c.norm_eps = try r.float(root, "norm_eps");
++    c.rope_theta = try r.float(root, "rope_theta");
++    c.clamp = try r.float(root, "squared_relu_tanh_clamp_scale");
++    c.logits_f32 = try r.flag(root, "unemb_logits_in_fp32");
++    try r.pinFlag(root, "tied_embeddings", false);
++    try r.pinText(root, "nope", "nope");
++    try r.pinFlag(root, "ssmax_scaling", false);
++    try r.pinFlag(root, "lerope", false);
++    try r.pinText(root, "layer_naming_convention", "megatron");
++    try r.pinText(root, "ffn_type", "squared_relu");
++    inline for (.{
++        "ragged_attention", "softmax_tanh_gating", "llama_4_scaling", "q_lora_rank", "qk_rope_head_dim",
++        "qk_nope_head_dim", "kv_lora_rank",        "v_head_dim",      "yarn",        "kv_sharing",
++    }) |key| try r.pinNull(root, key);
++    try pattern(r, root, &c);
++    c.gdp = try gdp(r, try r.child(root, "gdp"));
++    c.dsa = try dsa(r, try r.child(root, "dsa"));
++    try sharing(r, try r.child(root, "dsa"), &c);
++    c.moe = try moe(r, try r.child(root, "moe"));
++    c.residual = try residual(r, try r.child(root, "residual"));
++    c.mtp = if (try r.optional(root, "mtp")) |o| try mtp(r, o, c.dsa) else null;
++    c.vision = if (try r.optional(root, "vision_encoder")) |o| try vision(r, o) else null;
++    c.qscale_block = if (try r.optional(root, "quantization")) |o| blk: {
++        _ = try r.pin(o, "block_size_out", 1);
++        break :blk try r.pin(o, "block_size_in", 32);
++    } else null;
++    try r.pinFlag(try r.child(root, "converted"), "PackMxfp4RoutedExperts", true);
++    return c;
++}
++
++/// hybrid_layer_pattern into sublayers; n_layers must count it, and each E must follow a mixer.
++fn pattern(r: Reader, root: Obj, c: *Config) Error!void {
++    const s = try r.text(root, "hybrid_layer_pattern");
++    const n = try r.positive(root, "n_layers");
++    if (s.len != n) return r.fail(error.BadMistral5Params, "hybrid_layer_pattern has {d} sublayers, n_layers {d}", .{ s.len, n });
++    if (s.len > max_sublayers) return r.fail(error.UnsupportedMistral5Geometry, "hybrid_layer_pattern has {d} sublayers; the Metal family takes {d} at most", .{ s.len, max_sublayers });
++    for (s, 0..) |ch, i| {
++        const kind: Kind = switch (ch) {
++            'M' => .gdp,
++            '*' => .attention,
++            'E' => .moe,
++            '-' => .dense,
++            else => return r.fail(error.UnsupportedMistral5Geometry, "hybrid_layer_pattern has '{c}' at {d}; the Metal family takes M, *, E and -", .{ ch, i }),
++        };
++        const after_mixer = i > 0 and (s[i - 1] == 'M' or s[i - 1] == '*');
++        if (kind == .moe and !after_mixer) return r.fail(error.UnsupportedMistral5Geometry, "hybrid_layer_pattern has an E at {d} with no M or * before it", .{i});
++        c.sublayer_list[i] = .{ .kind = kind, .at = @intCast(if (kind == .moe) i - 1 else i) };
++    }
++    c.sublayer_count = s.len;
++}
++
++fn gdp(r: Reader, o: Obj) Error!Gdp {
++    try r.pinText(o, "output_gate", "mamba2");
++    const decay = try r.child(o, "decay");
++    try r.pinText(decay, "activation", "softplus");
++    try r.pinNull(decay, "lower_bound");
++    return .{
++        .qk_heads = try r.pin(o, "n_qk_heads", 24),
++        .v_heads = try r.pin(o, "n_v_heads", 24),
++        .qk_head_dim = try r.pin(o, "qk_head_dim", 128),
++        .v_head_dim = try r.pin(o, "v_head_dim", 64),
++        .conv = try r.pin(o, "conv_kernel_size", 4),
++        .householder = try r.pin(o, "num_householder", 3),
++    };
++}
++
++fn dsa(r: Reader, o: Obj) Error!Dsa {
++    _ = try r.pin(o, "rope_head_dim", 0);
++    try r.pinFlag(o, "match_nope", true);
++    try r.pinFlag(o, "ssmax_scaling", false);
++    return .{
++        .topk = try r.positive(o, "topk"),
++        .heads = try r.pin(o, "n_heads", 4),
++        .head_dim = try r.pin(o, "head_dim", 128),
++        .norm_eps = try r.float(o, "norm_eps"),
++        .fp8_indexer = try r.flag(o, "fp8_indexer"),
++        .fp8_kv_cache = try r.flag(o, "fp8_kv_cache"),
++    };
++}
++
++/// dsa.sharing: one entry a sublayer, "full" on each * and "off" elsewhere.
++fn sharing(r: Reader, o: Obj, c: *const Config) Error!void {
++    var it = std.mem.splitScalar(u8, try r.text(o, "sharing"), ',');
++    for (c.sublayers(), 0..) |s, i| {
++        const entry = it.next() orelse return r.fail(error.BadMistral5Params, "dsa.sharing has {d} entries, the pattern {d}", .{ i, c.sublayer_count });
++        const want: []const u8 = if (s.kind == .attention) "full" else "off";
++        if (!std.mem.eql(u8, entry, want)) return r.fail(error.UnsupportedMistral5Geometry, "dsa.sharing entry {d} is {s}; the Metal family is built for {s}", .{ i, entry, want });
++    }
++    if (it.next() != null) return r.fail(error.BadMistral5Params, "dsa.sharing has more entries than the pattern's {d}", .{c.sublayer_count});
++}
++
++fn moe(r: Reader, o: Obj) Error!Moe {
++    inline for (.{ .{ "num_expert_groups", 1 }, .{ "num_expert_groups_per_tok", 1 }, .{ "route_every_n", 1 }, .{ "first_k_dense_replace", 0 } }) |p|
++        _ = try r.pin(o, p[0], p[1]);
++    try r.pinFlag(o, "expert_latent_rms_norm", true);
++    try r.pinFlag(o, "shortcut_moe_pos1", true);
++    try r.pinFlag(o, "use_load_balancing_bias", true);
++    try r.pinText(o, "experts_fake_quant", "mxfp4");
++    try r.pinText(o, "router_bias_space", "score");
++    try r.pinText(o, "renorm_strategy", "NORMALIZED_SIGMOID");
++    const out: Moe = .{
++        .experts = try r.pin(o, "num_experts", 512),
++        .topk = try r.positive(o, "num_experts_per_tok"),
++        .hidden = try r.pin(o, "expert_hidden_dim", 4096),
++        .latent = try r.pin(o, "expert_latent_dim", 768),
++        .shared = try r.pin(o, "num_shared_experts", 1),
++        .routed_scale = try r.float(o, "routed_scale"),
++        .renorm = .normalized_sigmoid,
++    };
++    if (out.topk > out.experts) return r.fail(error.UnsupportedMistral5Geometry, "moe.num_experts_per_tok is {d}, past num_experts {d}", .{ out.topk, out.experts });
++    if (!(out.routed_scale > 0)) return r.fail(error.UnsupportedMistral5Geometry, "moe.routed_scale is {d}; the Metal family needs it above 0", .{out.routed_scale});
++    return out;
++}
++
++fn residual(r: Reader, o: Obj) Error!Residual {
++    try r.pinNull(o, "residual_discount");
++    const wide = try r.child(o, "wide_residual");
++    try r.pinFlag(wide, "wide_embedding", false);
++    const retention = try r.child(wide, "retention");
++    return .{
++        .streams = try r.pin(wide, "num_residuals", 3),
++        .write_init_scale = try r.float(wide, "write_init_scale"),
++        .retention_init = try r.float(retention, "init"),
++        .max_forget = try r.float(retention, "max_forget"),
++    };
++}
++
++fn mtp(r: Reader, o: Obj, main: Dsa) Error!Mtp {
++    try r.pinText(o, "nope", "nope");
++    try r.pinFlag(o, "is_moe", true);
++    try r.pinFlag(o, "shortcut_moe", true);
++    try r.pinNull(o, "dspark");
++    try r.pinNull(o, "ragged_attention");
++    const d = try dsa(r, try r.child(o, "dsa"));
++    if (d.topk != main.topk) return r.fail(error.UnsupportedMistral5Geometry, "mtp.dsa.topk is {d}; the Metal family is built for dsa.topk {d}", .{ d.topk, main.topk });
++    return .{ .layers = try r.pin(o, "n_layers", 1), .depth = try r.positive(o, "depth") };
++}
++
++fn vision(r: Reader, o: Obj) Error!Vision {
++    return .{
++        .layers = try r.positive(o, "num_hidden_layers"),
++        .width = try r.positive(o, "hidden_size"),
++        .heads = try r.positive(o, "num_attention_heads"),
++        .intermediate = try r.positive(o, "intermediate_size"),
++        .channels = try r.positive(o, "num_channels"),
++        .patch = try r.positive(o, "patch_size"),
++        .merge = try r.positive(o, "spatial_merge_size"),
++        .image_size = try r.positive(o, "image_size"),
++        .image_token = try r.int(o, "image_token_id"),
++    };
++}
+diff --git a/zig/src/families/mistral5/config_test.zig b/zig/src/families/mistral5/config_test.zig
+new file mode 100644
+index 000000000..ba7c5a62c
+--- /dev/null
++++ b/zig/src/families/mistral5/config_test.zig
+@@ -0,0 +1,125 @@
++//! params.json admission against NemoChonk-Nano-95B-A7B-Preview's own file (revision 734979ee).
++const std = @import("std");
++const config = @import("config.zig");
++
++/// The checkpoint's params.json, keys in its order, whitespace dropped.
++pub const fixture =
++    \\{"dim":3072,"n_layers":72,"head_dim":256,"hidden_dim":12288,"n_heads":16,"n_kv_heads":1,"rope_theta":10000.0,
++    \\"norm_eps":1e-05,"vocab_size":262144,"tied_embeddings":false,"max_position_embeddings":1048576,
++    \\"ragged_attention":null,"nope":"nope","softmax_tanh_gating":null,"llama_4_scaling":null,"q_lora_rank":null,
++    \\"qk_rope_head_dim":null,"qk_nope_head_dim":null,"kv_lora_rank":null,"v_head_dim":null,"ssmax_scaling":false,
++    \\"lerope":false,"dsa":{"topk":2048,"n_heads":4,"head_dim":128,"rope_head_dim":0,"match_nope":true,
++    \\"ssmax_scaling":false,"norm_eps":1e-06,
++    \\"sharing":"off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off",
++    \\"fp8_indexer":true,"fp8_kv_cache":true},"yarn":null,"kv_sharing":null,"moe":{"expert_parallel":1,
++    \\"expert_model_parallel":1,"route_every_n":1,"first_k_dense_replace":0,"num_experts":512,
++    \\"num_experts_per_tok":10,"num_expert_groups":1,"num_expert_groups_per_tok":1,"routed_scale":3.16,
++    \\"expert_hidden_dim":4096,"num_shared_experts":1,"expert_latent_dim":768,"expert_latent_rms_norm":true,
++    \\"shortcut_moe_pos1":true,"experts_fake_quant":"mxfp4","renorm_strategy":"NORMALIZED_SIGMOID",
++    \\"use_load_balancing_bias":true,"router_bias_space":"score"},"vision_encoder":{"image_token_id":10,
++    \\"image_break_token_id":12,"image_end_token_id":13,"intermediate_size":6144,"num_hidden_layers":30,
++    \\"num_attention_heads":16,"mm_projector_id":"patch_merge","spatial_merge_size":2,"hidden_size":2048,
++    \\"num_channels":3,"image_size":1540,"max_image_size":1540,"patch_size":14,"rope_theta":10000.0,
++    \\"add_pre_mm_projector_layer_norm":true,"adapter_bias":false,"projector_gelu_tanh_approximate":true},
++    \\"mtp":{"n_layers":1,"depth":3,"ragged_attention":null,"target_activation_layers":"-1",
++    \\"norm_strategy":"megatron","dspark":null,"is_moe":true,"nope":"nope","shortcut_moe":true,"dsa":{"topk":2048,
++    \\"n_heads":4,"head_dim":128,"rope_head_dim":0,"match_nope":true,"ssmax_scaling":false,"norm_eps":1e-06,
++    \\"sharing":null,"fp8_indexer":true,"fp8_kv_cache":false}},
++    \\"hybrid_layer_pattern":"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
++    \\"layer_naming_convention":"megatron","ffn_type":"squared_relu","squared_relu_tanh_clamp_scale":16.0,
++    \\"unemb_logits_in_fp32":true,"gdp":{"n_qk_heads":24,"n_v_heads":24,"qk_head_dim":128,"v_head_dim":64,
++    \\"conv_kernel_size":4,"output_gate":"mamba2","decay":{"activation":"softplus","lower_bound":null},
++    \\"num_householder":3},"residual":{"residual_discount":null,"wide_residual":{"num_residuals":3,
++    \\"wide_embedding":false,"write_init_scale":0.01,"retention":{"init":0.999,"max_forget":0.1}}},
++    \\"quantization":{"qscheme_act":"BLOCK","qformat_weight":"fp8_e4m3","qdynamic_act":true,
++    \\"qscheme_weight":"BLOCK","use_ue8m0_for_qscales":true,"block_size_out":1,"block_size_in":32,
++    \\"quantize_kv_a":false,"qformat_act":"fp8_e4m3","quantize_attn_projections":true,
++    \\"quantize_indexer_q_projection":true},"converted":{"PackMxfp4RoutedExperts":true}}
++;
++
++test "mistral5 config: the Nano's pattern, heads, GDP, indexer, MoE and residual" {
++    var why: []const u8 = "";
++    const c = try config.parse(std.testing.allocator, fixture, &why);
++    try std.testing.expectEqual(@as(usize, 72), c.sublayers().len);
++    try std.testing.expectEqual(@as(usize, 32), c.count(.gdp));
++    try std.testing.expectEqual(@as(usize, 8), c.count(.attention));
++    try std.testing.expectEqual(@as(usize, 28), c.count(.moe));
++    try std.testing.expectEqual(@as(usize, 4), c.count(.dense));
++    try std.testing.expectEqual(@as(usize, 44), c.layers());
++    const s = c.sublayers();
++    try std.testing.expectEqual(config.Sublayer{ .kind = .gdp, .at = 0 }, s[0]);
++    try std.testing.expectEqual(config.Sublayer{ .kind = .dense, .at = 1 }, s[1]);
++    try std.testing.expectEqual(config.Sublayer{ .kind = .attention, .at = 5 }, s[5]);
++    try std.testing.expectEqual(config.Sublayer{ .kind = .moe, .at = 5 }, s[6]);
++    try std.testing.expectEqual(config.Sublayer{ .kind = .dense, .at = 71 }, s[71]);
++    try std.testing.expectEqual(@as(u32, 3072), c.dim);
++    try std.testing.expectEqual(@as(u32, 262144), c.vocab);
++    try std.testing.expectEqual(@as(u64, 1048576), c.max_positions);
++    try std.testing.expectEqual(@as(u32, 16), c.heads);
++    try std.testing.expectEqual(@as(u32, 1), c.kv_heads);
++    try std.testing.expectEqual(@as(u32, 256), c.head_dim);
++    try std.testing.expectEqual(@as(f32, 16), c.clamp);
++    try std.testing.expect(c.logits_f32);
++    try std.testing.expectEqual(@as(?u32, 32), c.qscale_block);
++    try std.testing.expectEqual(config.Gdp{ .qk_heads = 24, .v_heads = 24, .qk_head_dim = 128, .v_head_dim = 64, .conv = 4, .householder = 3 }, c.gdp);
++    try std.testing.expectEqual(@as(u32, 2048), c.dsa.topk);
++    try std.testing.expectEqual(@as(u32, 4), c.dsa.heads);
++    try std.testing.expectEqual(@as(u32, 128), c.dsa.head_dim);
++    try std.testing.expect(c.dsa.fp8_indexer and c.dsa.fp8_kv_cache);
++    try std.testing.expectEqual(@as(u32, 512), c.moe.experts);
++    try std.testing.expectEqual(@as(u32, 10), c.moe.topk);
++    try std.testing.expectEqual(@as(u32, 4096), c.moe.hidden);
++    try std.testing.expectEqual(@as(u32, 768), c.moe.latent);
++    try std.testing.expectEqual(@as(f32, 3.16), c.moe.routed_scale);
++    try std.testing.expectEqual(config.Renorm.normalized_sigmoid, c.moe.renorm);
++    try std.testing.expectEqual(@as(u32, 3), c.residual.streams);
++    try std.testing.expectEqual(@as(f32, 0.1), c.residual.max_forget);
++    try std.testing.expectEqual(config.Mtp{ .layers = 1, .depth = 3 }, c.mtp.?);
++    const v = c.vision.?;
++    try std.testing.expectEqual(@as(u32, 30), v.layers);
++    try std.testing.expectEqual(@as(u32, 2048), v.width);
++    try std.testing.expectEqual(@as(u32, 14), v.patch);
++    try std.testing.expectEqual(@as(u32, 2), v.merge);
++    try std.testing.expectEqual(@as(u32, 10), v.image_token);
++}
++
++test "mistral5 config: geometry the family is not built for is refused by field" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const changes = .{
++        .{ "\"dim\":3072", "\"dim\":4096", "dim is 4096; the Metal family is built for 3072" },
++        .{ "\"n_kv_heads\":1", "\"n_kv_heads\":2", "n_kv_heads is 2; the Metal family is built for 1" },
++        .{ "\"num_householder\":3", "\"num_householder\":2", "gdp.num_householder is 2; the Metal family is built for 3" },
++        .{ "\"expert_latent_dim\":768", "\"expert_latent_dim\":1024", "moe.expert_latent_dim is 1024; the Metal family is built for 768" },
++        .{ "\"renorm_strategy\":\"NORMALIZED_SIGMOID\"", "\"renorm_strategy\":\"SOFTMAX\"", "moe.renorm_strategy is SOFTMAX; the Metal family is built for NORMALIZED_SIGMOID" },
++        .{ "\"num_residuals\":3", "\"num_residuals\":4", "residual.wide_residual.num_residuals is 4; the Metal family is built for 3" },
++        .{ "\"tied_embeddings\":false", "\"tied_embeddings\":true", "tied_embeddings is true; the Metal family is built for false" },
++        .{ "\"yarn\":null", "\"yarn\":{}", "yarn is set; the Metal family is built for null" },
++        .{ "\"n_layers\":72", "\"n_layers\":70", "hybrid_layer_pattern has 72 sublayers, n_layers 70" },
++        .{ "\"hybrid_layer_pattern\":\"M-M-M*E", "\"hybrid_layer_pattern\":\"M-M-M-E", "hybrid_layer_pattern has an E at 6 with no M or * before it" },
++        .{ "\"hybrid_layer_pattern\":\"M-", "\"hybrid_layer_pattern\":\"MG", "hybrid_layer_pattern has 'G' at 1; the Metal family takes M, *, E and -" },
++        .{ "off,off,off,off,off,full", "off,off,off,off,full,off", "dsa.sharing entry 4 is full; the Metal family is built for off" },
++        .{ "\"PackMxfp4RoutedExperts\":true", "\"PackMxfp4RoutedExperts\":false", "converted.PackMxfp4RoutedExperts is false; the Metal family is built for true" },
++        .{ "\"gdp\":{\"n_qk_heads\"", "\"gdq\":{\"n_qk_heads\"", "has no gdp" },
++    };
++    inline for (changes) |change| {
++        try std.testing.expect(std.mem.indexOf(u8, fixture, change[0]) != null);
++        const bad = try std.mem.replaceOwned(u8, a, fixture, change[0], change[1]);
++        var why: []const u8 = "";
++        if (config.parse(a, bad, &why)) |_| return error.TestExpectedRefusal else |_| {}
++        try std.testing.expectEqualStrings("mistral5: params.json " ++ change[2], why);
++    }
++}
++
++test "mistral5 config: no vision tower and no MTP head read as none" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const start = std.mem.indexOf(u8, fixture, "\"vision_encoder\":").?;
++    const end = std.mem.indexOf(u8, fixture, "\"hybrid_layer_pattern\"").?;
++    const plain = try std.mem.concat(a, u8, &.{ fixture[0..start], "\"vision_encoder\":null,\"mtp\":null,", fixture[end..] });
++    var why: []const u8 = "";
++    const c = try config.parse(a, plain, &why);
++    try std.testing.expect(c.vision == null and c.mtp == null);
++}
+diff --git a/zig/src/families/mistral5/info.zig b/zig/src/families/mistral5/info.zig
+new file mode 100644
+index 000000000..27d0e9ebd
+--- /dev/null
++++ b/zig/src/families/mistral5/info.zig
+@@ -0,0 +1,71 @@
++//! `tensorfold info` for a Mistral 5 checkpoint: the family, its geometry from params.json, and the weight map.
++const std = @import("std");
++const config = @import("config.zig");
++const weights = @import("weights.zig");
++
++const letters = [_]u8{ 'M', '*', 'E', '-' };
++
++/// Prints what the family reads from `dir`; 1 when params.json or the weight map is refused.
++pub fn report(a: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, dir: []const u8) !u8 {
++    var why: []const u8 = "";
++    const c = config.Config.read(a, io, dir, &why) catch |e| {
++        if (e == error.OutOfMemory) return e;
++        try out.print("{s}\n", .{if (why.len > 0) why else @errorName(e)});
++        return 1;
++    };
++    try out.writeAll("family: NemoChonk-Nano (mistral5)\n");
++    try out.writeAll("format: routed experts MXFP4 (U8 codes, E8M0 scales), BF16 elsewhere\n");
++    try out.print("context: {d}\n", .{c.max_positions});
++    try geometry(out, &c);
++    var w = weights.open(a, io, dir, &c, a, &why) catch |e| {
++        if (e == error.OutOfMemory) return e;
++        try out.print("weights: refused: {s}\n", .{if (why.len > 0) why else @errorName(e)});
++        return 1;
++    };
++    defer w.deinit();
++    var bytes: u64 = 0;
++    for (w.ck.files.items) |f| bytes += f.map.memory.len;
++    try out.print("weights: {d} tensors in {d} shards, {d:.2} GiB, mapped and checked; {d} with FP8 block scales\n", .{
++        w.tensors, w.ck.files.items.len, @as(f64, @floatFromInt(bytes)) / (1 << 30), w.qscales,
++    });
++    try out.writeAll("serve: refused until the Metal forward lands\n");
++    return 0;
++}
++
++/// The params.json geometry, one line a part.
++pub fn geometry(out: *std.Io.Writer, c: *const config.Config) !void {
++    try out.writeAll("pattern: ");
++    for (c.sublayers()) |s| try out.writeByte(letters[@backingInt(s.kind)]);
++    try out.print("\nsublayers: {d} in {d} checkpoint layers: {d} GDP, {d} sparse MQA, {d} MoE, {d} dense FFN\n", .{
++        c.sublayers().len, c.layers(), c.count(.gdp), c.count(.attention), c.count(.moe), c.count(.dense),
++    });
++    try out.print("dim: {d}, vocab: {d}, wide residual: {d} streams, logits in fp32: {s}\n", .{ c.dim, c.vocab, c.residual.streams, if (c.logits_f32) "yes" else "no" });
++    try out.print("attention: {d} q heads x {d}, {d} kv head, NoPE; indexer {d} heads x {d}, top {d}\n", .{
++        c.heads, c.head_dim, c.kv_heads, c.dsa.heads, c.dsa.head_dim, c.dsa.topk,
++    });
++    const g = c.gdp;
++    try out.print("gdp: {d} qk heads x {d}, {d} v heads x {d}, conv {d}, {d} Householder steps\n", .{
++        g.qk_heads, g.qk_head_dim, g.v_heads, g.v_head_dim, g.conv, g.householder,
++    });
++    const m = c.moe;
++    try out.print("moe: {d} experts, top {d}, {d} shared, hidden {d}, latent {d}, routed scale {d}, normalized sigmoid\n", .{
++        m.experts, m.topk, m.shared, m.hidden, m.latent, m.routed_scale,
++    });
++    try out.print("dense ffn: hidden {d}, squared ReLU, tanh clamp {d}\n", .{ c.hidden_dim, c.clamp });
++    if (c.mtp) |t| try out.print("mtp: {d} layer, depth {d} (not served yet)\n", .{ t.layers, t.depth });
++    if (c.vision) |v| try out.print("vision: {d} layers x {d}, patch {d}, merge {d} (image input refused)\n", .{
++        v.layers, v.width, v.patch, v.merge,
++    });
++}
++
++test "mistral5 info: the Nano's geometry lines" {
++    var why: []const u8 = "";
++    const c = try config.parse(std.testing.allocator, @import("config_test.zig").fixture, &why);
++    var buf: [2048]u8 = undefined;
++    var out: std.Io.Writer = .fixed(&buf);
++    try geometry(&out, &c);
++    const text = out.buffered();
++    try std.testing.expect(std.mem.indexOf(u8, text, "sublayers: 72 in 44 checkpoint layers: 32 GDP, 8 sparse MQA, 28 MoE, 4 dense FFN\n") != null);
++    try std.testing.expect(std.mem.indexOf(u8, text, "moe: 512 experts, top 10, 1 shared, hidden 4096, latent 768, routed scale 3.16") != null);
++    try std.testing.expect(std.mem.startsWith(u8, text, "pattern: M-M-M*EMEMEM*EMEMEMEM*"));
++}
+diff --git a/zig/src/families/mistral5/mistral5.zig b/zig/src/families/mistral5/mistral5.zig
+new file mode 100644
+index 000000000..4696fac72
+--- /dev/null
++++ b/zig/src/families/mistral5/mistral5.zig
+@@ -0,0 +1,12 @@
++//! Native Mistral 5 (NemoChonk-Nano): params.json admission and the consolidated weight map; no forward yet.
++pub const config = @import("config.zig");
++pub const weights = @import("weights.zig");
++pub const info = @import("info.zig");
++/// NemoChonk-Nano's own params.json, for admission tests.
++pub const fixture = @import("config_test.zig").fixture;
++
++test {
++    _ = info;
++    _ = @import("config_test.zig");
++    _ = @import("weights_test.zig");
++}
+diff --git a/zig/src/families/mistral5/weights.zig b/zig/src/families/mistral5/weights.zig
+new file mode 100644
+index 000000000..6d7e5535d
+--- /dev/null
++++ b/zig/src/families/mistral5/weights.zig
+@@ -0,0 +1,379 @@
++//! The consolidated checkpoint's tensors by sublayer: mapped in place, routed experts packed MXFP4, BF16 elsewhere.
++const std = @import("std");
++const core = @import("core");
++const ck = if (@hasDecl(core, "checkpoint_host")) core.checkpoint_host else core.checkpoint;
++const index_names = @import("checkpoint_config").index;
++const config = @import("config.zig");
++
++pub const Tensor = ck.Tensor;
++pub const DType = ck.DType;
++pub const index_file = "consolidated.safetensors.index.json";
++
++/// A BF16 projection [out, in], and its FP8 block scales [out, in / block] where training quantised it.
++pub const Linear = struct { weight: Tensor, qscale: ?Tensor };
++/// One MXFP4 matrix [out, in]: two codes a byte [out, in / 2], one E8M0 scale a 32 [out, in / 32].
++pub const Packed = struct { codes: Tensor, scales: Tensor };
++/// A routed expert, non-gated: latent -> hidden (up), squared ReLU, hidden -> latent (down).
++pub const Expert = struct { up: Packed, down: Packed };
++/// A sublayer's wide-residual logits: the streams it reads, the ones it writes, and what each keeps.
++pub const Link = struct { read: Tensor, write: Tensor, retention: Tensor };
++
++pub const Gdp = struct {
++    q: Linear,
++    k: Linear,
++    v: Linear,
++    out: Linear,
++    gate: Linear,
++    beta: Linear,
++    decay: Linear,
++    q_conv: Tensor,
++    k_conv: Tensor,
++    v_conv: Tensor,
++    out_norm: Tensor,
++    a_log: Tensor,
++    dt_bias: Tensor,
++};
++
++pub const Indexer = struct {
++    q: Linear,
++    k: Linear,
++    weights: Linear,
++    q_norm: Tensor,
++    q_norm_bias: Tensor,
++    k_norm: Tensor,
++    k_norm_bias: Tensor,
++};
++
++pub const Attention = struct { q: Linear, k: Linear, v: Linear, out: Linear, indexer: Indexer };
++
++pub const Moe = struct {
++    pre_norm: Tensor,
++    /// shortcut_moe_reader: which streams the MoE reads; the MTP layer has none.
++    shortcut: ?Tensor,
++    router: Linear,
++    bias: Tensor,
++    /// dim -> latent, the latent's norm, and latent -> dim around the routed experts.
++    down: Linear,
++    latent_norm: Tensor,
++    up: Linear,
++    shared_up: Linear,
++    shared_down: Linear,
++    experts: []const Expert,
++};
++
++pub const Dense = struct { up: Linear, down: Linear };
++pub const Part = union(config.Kind) { gdp: Gdp, attention: Attention, moe: Moe, dense: Dense };
++pub const Sublayer = struct { norm: Tensor, link: Link, part: Part };
++
++pub const Mtp = struct {
++    attention_norm: Tensor,
++    attention: Attention,
++    ffn_norm: Tensor,
++    moe: Moe,
++    linear: Linear,
++    norm: Tensor,
++    norm_e: Tensor,
++    norm_h: Tensor,
++};
++
++pub const VisionLayer = struct {
++    attention_norm: Tensor,
++    q: Linear,
++    k: Linear,
++    v: Linear,
++    out: Linear,
++    ffn_norm: Tensor,
++    w1: Linear,
++    w2: Linear,
++    w3: Linear,
++};
++
++pub const Vision = struct {
++    patch_conv: Tensor,
++    ln_pre: Tensor,
++    layers: []const VisionLayer,
++    pre_norm: Tensor,
++    merger: Linear,
++    adapter_in: Linear,
++    adapter_out: Linear,
++};
++
++pub const Weights = struct {
++    arena: std.heap.ArenaAllocator,
++    ck: ck.Checkpoint,
++    embed: Tensor,
++    norm: Tensor,
++    output: Linear,
++    readout: Tensor,
++    sublayers: []const Sublayer,
++    mtp: ?Mtp,
++    vision: ?Vision,
++    /// Tensors the index names, and projections with a qscale_weight beside them.
++    tensors: usize,
++    qscales: usize,
++
++    pub fn deinit(w: *Weights) void {
++        w.ck.close();
++        w.arena.deinit();
++        w.* = undefined;
++    }
++};
++
++pub const Error = error{ OutOfMemory, BadMistral5Checkpoint };
++
++const Loader = struct {
++    ck: *ck.Checkpoint,
++    c: *const config.Config,
++    a: std.mem.Allocator,
++    why: *[]const u8,
++    qscales: usize = 0,
++    name: [256]u8 = undefined,
++
++    fn fail(l: *Loader, comptime fmt: []const u8, args: anytype) Error {
++        l.why.* = std.fmt.allocPrint(l.a, "mistral5: " ++ fmt, args) catch return error.OutOfMemory;
++        return error.BadMistral5Checkpoint;
++    }
++
++    fn join(l: *Loader, prefix: []const u8, suffix: []const u8) Error![]const u8 {
++        return std.fmt.bufPrint(&l.name, "{s}{s}", .{ prefix, suffix }) catch return l.fail("tensor name {s}{s} is too long", .{ prefix, suffix });
++    }
++
++    /// `prefix ++ suffix`, of one of `dtypes` and exactly `shape`.
++    fn any(l: *Loader, prefix: []const u8, suffix: []const u8, dtypes: []const DType, shape: []const usize) Error!Tensor {
++        const name = try l.join(prefix, suffix);
++        const t = (l.ck.stored(name) catch return error.OutOfMemory) orelse return l.fail("{s} is missing", .{name});
++        for (dtypes) |d| if (t.is(d, shape)) return t;
++        return l.fail("{s} is {t} {any}; expected {t} {any}", .{ name, t.dtype, t.shape[0..t.rank], dtypes[0], shape });
++    }
++
++    fn tensor(l: *Loader, prefix: []const u8, suffix: []const u8, dtype: DType, shape: []const usize) Error!Tensor {
++        return l.any(prefix, suffix, &.{dtype}, shape);
++    }
++
++    fn bf16(l: *Loader, prefix: []const u8, suffix: []const u8, shape: []const usize) Error!Tensor {
++        return l.tensor(prefix, suffix, .bf16, shape);
++    }
++
++    /// `prefix ++ base ++ ".weight"` [out, in] in BF16, and its qscale_weight when present.
++    fn linear(l: *Loader, prefix: []const u8, base: []const u8, out: usize, in: usize) Error!Linear {
++        var b: [128]u8 = undefined;
++        const p = std.fmt.bufPrint(&b, "{s}{s}.", .{ prefix, base }) catch return l.fail("tensor name {s}{s} is too long", .{ prefix, base });
++        const weight = try l.bf16(p, "weight", &.{ out, in });
++        if (!l.ck.has(try l.join(p, "qscale_weight"))) return .{ .weight = weight, .qscale = null };
++        const block = l.c.qscale_block orelse return l.fail("{s}qscale_weight is present, and params.json has no quantization", .{p});
++        if (in % block != 0) return l.fail("{s}weight's {d} columns are not whole {d}-blocks", .{ p, in, block });
++        l.qscales += 1;
++        return .{ .weight = weight, .qscale = try l.tensor(p, "qscale_weight", .f32, &.{ out, in / block }) };
++    }
++
++    /// `prefix ++ base` [out, in] as MXFP4 codes and E8M0 scales.
++    fn packed4(l: *Loader, prefix: []const u8, base: []const u8, out: usize, in: usize) Error!Packed {
++        var b: [128]u8 = undefined;
++        const p = std.fmt.bufPrint(&b, "{s}{s}.", .{ prefix, base }) catch return l.fail("tensor name {s}{s} is too long", .{ prefix, base });
++        if (in % 32 != 0) return l.fail("{s}weight's {d} columns are not whole MXFP4 blocks of 32", .{ p, in });
++        return .{
++            .codes = try l.tensor(p, "weight", .u8, &.{ out, in / 2 }),
++            .scales = try l.any(p, "weight_scale", &.{ .u8, .f8_e8m0 }, &.{ out, in / 32 }),
++        };
++    }
++
++    fn link(l: *Loader, prefix: []const u8, side: []const u8) Error!Link {
++        var b: [128]u8 = undefined;
++        const p = std.fmt.bufPrint(&b, "{s}{s}_connection.", .{ prefix, side }) catch return l.fail("tensor name {s} is too long", .{prefix});
++        const n = l.c.residual.streams;
++        return .{
++            .read = try l.bf16(p, "reader.read_logit", &.{n}),
++            .write = try l.bf16(p, "writer.write_logit", &.{n}),
++            .retention = try l.bf16(p, "writer.discount.retention_logit", &.{n}),
++        };
++    }
++
++    fn gdp(l: *Loader, p: []const u8) Error!Gdp {
++        const g = l.c.gdp;
++        const d = l.c.dim;
++        const qk = g.qk_heads * g.qk_head_dim;
++        const vw = g.v_heads * g.v_head_dim;
++        const h = g.householder;
++        return .{
++            .q = try l.linear(p, "attention.wq", qk, d),
++            .k = try l.linear(p, "attention.wk", qk * h, d),
++            .v = try l.linear(p, "attention.wv", vw * h, d),
++            .out = try l.linear(p, "attention.wo", d, vw),
++            .gate = try l.linear(p, "attention.wo_gate", vw, d),
++            .beta = try l.linear(p, "attention.w_beta", g.v_heads * h, d),
++            .decay = try l.linear(p, "attention.w_decay", g.v_heads, d),
++            .q_conv = try l.bf16(p, "attention.q_conv1d.weight", &.{ qk, g.conv }),
++            .k_conv = try l.bf16(p, "attention.k_conv1d.weight", &.{ qk * h, g.conv }),
++            .v_conv = try l.bf16(p, "attention.v_conv1d.weight", &.{ vw * h, g.conv }),
++            .out_norm = try l.bf16(p, "attention.o_norm.weight", &.{vw}),
++            .a_log = try l.bf16(p, "attention.decay.A_log", &.{g.v_heads}),
++            .dt_bias = try l.bf16(p, "attention.decay.dt_bias", &.{g.v_heads}),
++        };
++    }
++
++    fn attention(l: *Loader, p: []const u8) Error!Attention {
++        const c = l.c;
++        const q = c.heads * c.head_dim;
++        const kv = c.kv_heads * c.head_dim;
++        const ix = c.dsa.heads * c.dsa.head_dim;
++        return .{
++            .q = try l.linear(p, "attention.wq", q, c.dim),
++            .k = try l.linear(p, "attention.wk", kv, c.dim),
++            .v = try l.linear(p, "attention.wv", kv, c.dim),
++            .out = try l.linear(p, "attention.wo", c.dim, q),
++            .indexer = .{
++                .q = try l.linear(p, "attention.indexer.wq_b", ix, c.dim),
++                .k = try l.linear(p, "attention.indexer.wk", c.dsa.head_dim, c.dim),
++                .weights = try l.linear(p, "attention.indexer.weights_proj", c.dsa.heads, c.dim),
++                .q_norm = try l.bf16(p, "attention.indexer.q_input_norm.weight", &.{c.dim}),
++                .q_norm_bias = try l.bf16(p, "attention.indexer.q_input_norm.bias", &.{c.dim}),
++                .k_norm = try l.bf16(p, "attention.indexer.k_norm.weight", &.{c.dsa.head_dim}),
++                .k_norm_bias = try l.bf16(p, "attention.indexer.k_norm.bias", &.{c.dsa.head_dim}),
++            },
++        };
++    }
++
++    fn moe(l: *Loader, arena: std.mem.Allocator, p: []const u8, shortcut: bool) Error!Moe {
++        const m = l.c.moe;
++        const d = l.c.dim;
++        const experts = try arena.alloc(Expert, m.experts);
++        for (experts, 0..) |*e, i| {
++            var b: [128]u8 = undefined;
++            const ep = std.fmt.bufPrint(&b, "{s}experts.{d}.", .{ p, i }) catch return l.fail("tensor name {s} is too long", .{p});
++            e.* = .{ .up = try l.packed4(ep, "w1", m.hidden, m.latent), .down = try l.packed4(ep, "w2", m.latent, m.hidden) };
++        }
++        return .{
++            .pre_norm = try l.bf16(p, "shortcut_moe_pre_norm.weight", &.{d}),
++            .shortcut = if (shortcut) try l.bf16(p, "shortcut_moe_reader.read_logit", &.{l.c.residual.streams}) else null,
++            .router = try l.linear(p, "gate", m.experts, d),
++            .bias = try l.tensor(p, "router_biases", .f32, &.{m.experts}),
++            .down = try l.linear(p, "routed_expert_down_proj", m.latent, d),
++            .latent_norm = try l.bf16(p, "routed_expert_norm.weight", &.{m.latent}),
++            .up = try l.linear(p, "routed_expert_up_proj", d, m.latent),
++            .shared_up = try l.linear(p, "shared_experts.w1", m.hidden * m.shared, d),
++            .shared_down = try l.linear(p, "shared_experts.w2", d, m.hidden * m.shared),
++            .experts = experts,
++        };
++    }
++
++    fn sublayer(l: *Loader, arena: std.mem.Allocator, s: config.Sublayer) Error!Sublayer {
++        var b: [32]u8 = undefined;
++        const p = std.fmt.bufPrint(&b, "layers.{d}.", .{s.at}) catch unreachable;
++        const mixer = s.kind == .gdp or s.kind == .attention;
++        return .{
++            .norm = try l.bf16(p, if (mixer) "attention_norm.weight" else "ffn_norm.weight", &.{l.c.dim}),
++            .link = try l.link(p, if (mixer) "attention" else "ffn"),
++            .part = switch (s.kind) {
++                .gdp => .{ .gdp = try l.gdp(p) },
++                .attention => .{ .attention = try l.attention(p) },
++                .moe => .{ .moe = try l.moe(arena, p, true) },
++                .dense => .{ .dense = .{
++                    .up = try l.linear(p, "ffn.ffn.w1", l.c.hidden_dim, l.c.dim),
++                    .down = try l.linear(p, "ffn.ffn.w2", l.c.dim, l.c.hidden_dim),
++                } },
++            },
++        };
++    }
++
++    fn mtp(l: *Loader, arena: std.mem.Allocator) Error!Mtp {
++        const p = "mtp_layers.0.";
++        const d = l.c.dim;
++        return .{
++            .attention_norm = try l.bf16(p, "attention_norm.weight", &.{d}),
++            .attention = try l.attention(p),
++            .ffn_norm = try l.bf16(p, "ffn_norm.weight", &.{d}),
++            .moe = try l.moe(arena, p, false),
++            .linear = try l.linear("", "mtp_linear", d, 2 * d),
++            .norm = try l.bf16("", "mtp_norm.weight", &.{d}),
++            .norm_e = try l.bf16("", "mtp_norm_e.weight", &.{d}),
++            .norm_h = try l.bf16("", "mtp_norm_h.weight", &.{d}),
++        };
++    }
++
++    fn vision(l: *Loader, arena: std.mem.Allocator, v: config.Vision) Error!Vision {
++        const w = v.width;
++        const layers = try arena.alloc(VisionLayer, v.layers);
++        for (layers, 0..) |*layer, i| {
++            var b: [64]u8 = undefined;
++            const p = std.fmt.bufPrint(&b, "vision_encoder.transformer.layers.{d}.", .{i}) catch unreachable;
++            layer.* = .{
++                .attention_norm = try l.bf16(p, "attention_norm.weight", &.{w}),
++                .q = try l.linear(p, "attention.wq", w, w),
++                .k = try l.linear(p, "attention.wk", w, w),
++                .v = try l.linear(p, "attention.wv", w, w),
++                .out = try l.linear(p, "attention.wo", w, w),
++                .ffn_norm = try l.bf16(p, "ffn_norm.weight", &.{w}),
++                .w1 = try l.linear(p, "feed_forward.w1", v.intermediate, w),
++                .w2 = try l.linear(p, "feed_forward.w2", w, v.intermediate),
++                .w3 = try l.linear(p, "feed_forward.w3", v.intermediate, w),
++            };
++        }
++        return .{
++            .patch_conv = try l.bf16("vision_encoder.", "patch_conv.weight", &.{ w, v.channels, v.patch, v.patch }),
++            .ln_pre = try l.bf16("vision_encoder.", "ln_pre.weight", &.{w}),
++            .layers = layers,
++            .pre_norm = try l.bf16("", "pre_mm_projector_norm.weight", &.{w}),
++            .merger = try l.linear("", "patch_merger.merging_layer", w, w * v.merge * v.merge),
++            .adapter_in = try l.linear("", "vision_language_adapter.w_in", l.c.dim, w),
++            .adapter_out = try l.linear("", "vision_language_adapter.w_out", l.c.dim, l.c.dim),
++        };
++    }
++};
++
++/// The shards `index_file` names in `dir`, sorted and each named once; a missing one is refused by name.
++fn shards(a: std.mem.Allocator, io: std.Io, dir: []const u8, map: std.json.ObjectMap, l: *Loader) Error![]const []const u8 {
++    var names: std.ArrayList([]const u8) = .empty;
++    for (map.values()) |v| {
++        for (names.items) |n| {
++            if (std.mem.eql(u8, n, v.string)) break;
++        } else try names.append(a, v.string);
++    }
++    std.mem.sort([]const u8, names.items, {}, struct {
++        fn lt(_: void, x: []const u8, y: []const u8) bool {
++            return std.mem.order(u8, x, y) == .lt;
++        }
++    }.lt);
++    for (names.items) |n| {
++        const path = try std.fs.path.join(a, &.{ dir, n });
++        std.Io.Dir.cwd().access(io, path, .{}) catch return l.fail("{s} is missing from {s}: the download is not complete", .{ n, dir });
++    }
++    return names.items;
++}
++
++/// Every tensor `index_file` names in `dir`, by sublayer; `why` (in `a`) names a missing or misshaped one.
++pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const config.Config, a: std.mem.Allocator, why: *[]const u8) !Weights {
++    var w: Weights = undefined;
++    w.arena = .init(gpa);
++    errdefer w.arena.deinit();
++    const arena = w.arena.allocator();
++    w.ck = .{ .gpa = gpa, .io = io };
++    errdefer w.ck.close();
++    var l: Loader = .{ .ck = &w.ck, .c = c, .a = a, .why = why };
++    const path = try std.fs.path.join(arena, &.{ dir, index_file });
++    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 << 20)) catch |e|
++        return l.fail("cannot read {s} ({s})", .{ path, @errorName(e) });
++    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |e|
++        return l.fail("{s} is not JSON ({s})", .{ index_file, @errorName(e) });
++    const map = index_names.plainWeightMap(doc) catch return l.fail("{s} has no weight_map of plain shard names", .{index_file});
++    for (try shards(arena, io, dir, map, &l)) |name| {
++        w.ck.add(dir, name) catch |e| return l.fail("cannot map {s} ({s})", .{ name, @errorName(e) });
++    }
++    var it = map.iterator();
++    while (it.next()) |e| if (!w.ck.has(e.key_ptr.*))
++        return l.fail("{s} names {s} in {s}, which does not hold it", .{ index_file, e.key_ptr.*, e.value_ptr.string });
++    w.embed = try l.bf16("", "tok_embeddings.weight", &.{ c.vocab, c.dim });
++    w.norm = try l.bf16("", "norm.weight", &.{c.dim});
++    w.output = try l.linear("", "output", c.vocab, c.dim);
++    w.readout = try l.bf16("", "wide_residual_readout.read_logit", &.{c.residual.streams});
++    const subs = try arena.alloc(Sublayer, c.sublayers().len);
++    for (subs, c.sublayers()) |*out, s| out.* = try l.sublayer(arena, s);
++    w.sublayers = subs;
++    w.mtp = if (c.mtp != null) try l.mtp(arena) else null;
++    w.vision = if (c.vision) |v| try l.vision(arena, v) else null;
++    for (w.ck.files.items) |*f| for (f.names.keys()) |k| {
++        if (!w.ck.used.contains(k)) return l.fail("{s} in {s} is not part of the mistral5 layout", .{ k, std.fs.path.basename(f.path) });
++    };
++    w.tensors = map.count();
++    w.qscales = l.qscales;
++    return w;
++}
+diff --git a/zig/src/families/mistral5/weights_test.zig b/zig/src/families/mistral5/weights_test.zig
+new file mode 100644
+index 000000000..6446ee05d
+--- /dev/null
++++ b/zig/src/families/mistral5/weights_test.zig
+@@ -0,0 +1,263 @@
++//! The weight map over a tiny synthetic consolidated checkpoint, laid out as NemoChonk's: two shards and an index.
++const std = @import("std");
++const config = @import("config.zig");
++const weights = @import("weights.zig");
++
++/// One synthetic tensor: its name, safetensors dtype, shape and zeroed bytes.
++const Entry = struct { name: []const u8, dtype: []const u8, shape: []const usize, bytes: []const u8 };
++
++/// A safetensors image of `entries`, back to back after a header padded to 16 bytes.
++fn image(a: std.mem.Allocator, entries: []const Entry) ![]u8 {
++    var header: std.ArrayList(u8) = .empty;
++    try header.append(a, '{');
++    var offset: usize = 0;
++    for (entries, 0..) |e, i| {
++        try header.print(a, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ if (i > 0) "," else "", e.name, e.dtype });
++        for (e.shape, 0..) |d, j| try header.print(a, "{s}{d}", .{ if (j > 0) "," else "", d });
++        try header.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ offset, offset + e.bytes.len });
++        offset += e.bytes.len;
++    }
++    try header.append(a, '}');
++    while ((8 + header.items.len) % 16 != 0) try header.append(a, ' ');
++    var out: std.ArrayList(u8) = .empty;
++    try out.appendSlice(a, std.mem.asBytes(&std.mem.nativeToLittle(u64, header.items.len)));
++    try out.appendSlice(a, header.items);
++    for (entries) |e| try out.appendSlice(a, e.bytes);
++    return out.items;
++}
++
++/// The Nano's layout at toy sizes: M * E - in three checkpoint layers, an MTP layer and a one-layer tower.
++fn tiny() config.Config {
++    var c: config.Config = .{
++        .dim = 32,
++        .vocab = 16,
++        .max_positions = 64,
++        .norm_eps = 1e-5,
++        .rope_theta = 1e4,
++        .heads = 2,
++        .kv_heads = 1,
++        .head_dim = 16,
++        .hidden_dim = 64,
++        .clamp = 16,
++        .logits_f32 = true,
++        .qscale_block = 32,
++        .gdp = .{ .qk_heads = 2, .v_heads = 2, .qk_head_dim = 8, .v_head_dim = 4, .conv = 4, .householder = 3 },
++        .dsa = .{ .topk = 4, .heads = 2, .head_dim = 8, .norm_eps = 1e-6, .fp8_indexer = true, .fp8_kv_cache = true },
++        .moe = .{ .experts = 4, .topk = 2, .hidden = 64, .latent = 32, .shared = 1, .routed_scale = 1, .renorm = .normalized_sigmoid },
++        .residual = .{ .streams = 3, .write_init_scale = 0.01, .retention_init = 0.999, .max_forget = 0.1 },
++        .mtp = .{ .layers = 1, .depth = 1 },
++        .vision = .{ .layers = 1, .width = 32, .heads = 2, .intermediate = 64, .channels = 3, .patch = 2, .merge = 2, .image_size = 4, .image_token = 10 },
++        .sublayer_count = 4,
++        .sublayer_list = undefined,
++    };
++    const list = [_]config.Sublayer{ .{ .kind = .gdp, .at = 0 }, .{ .kind = .attention, .at = 1 }, .{ .kind = .moe, .at = 1 }, .{ .kind = .dense, .at = 3 } };
++    @memcpy(c.sublayer_list[0..list.len], &list);
++    return c;
++}
++
++const Sink = struct {
++    a: std.mem.Allocator,
++    list: std.ArrayList(Entry) = .empty,
++
++    fn add(s: *Sink, dtype: []const u8, shape: []const usize, comptime fmt: []const u8, args: anytype) !void {
++        var n: usize = if (std.mem.eql(u8, dtype, "F32")) 4 else if (std.mem.eql(u8, dtype, "BF16")) 2 else 1;
++        for (shape) |d| n *= d;
++        const bytes = try s.a.alloc(u8, n);
++        @memset(bytes, 0);
++        const name = try std.fmt.allocPrint(s.a, fmt, args);
++        try s.list.append(s.a, .{ .name = name, .dtype = dtype, .shape = try s.a.dupe(usize, shape), .bytes = bytes });
++    }
++
++    fn bf16(s: *Sink, shape: []const usize, comptime fmt: []const u8, args: anytype) !void {
++        try s.add("BF16", shape, fmt, args);
++    }
++
++    /// A projection's weight, and its qscale_weight when `scaled`.
++    fn linear(s: *Sink, scaled: bool, out: usize, in: usize, comptime fmt: []const u8, args: anytype) !void {
++        try s.bf16(&.{ out, in }, fmt ++ ".weight", args);
++        if (scaled) try s.add("F32", &.{ out, in / 32 }, fmt ++ ".qscale_weight", args);
++    }
++
++    fn link(s: *Sink, at: usize, side: []const u8) !void {
++        try s.bf16(&.{3}, "layers.{d}.{s}_connection.reader.read_logit", .{ at, side });
++        try s.bf16(&.{3}, "layers.{d}.{s}_connection.writer.write_logit", .{ at, side });
++        try s.bf16(&.{3}, "layers.{d}.{s}_connection.writer.discount.retention_logit", .{ at, side });
++    }
++
++    fn attention(s: *Sink, p: []const u8) !void {
++        try s.linear(true, 32, 32, "{s}attention.wq", .{p});
++        try s.linear(true, 16, 32, "{s}attention.wk", .{p});
++        try s.linear(true, 16, 32, "{s}attention.wv", .{p});
++        try s.linear(true, 32, 32, "{s}attention.wo", .{p});
++        try s.linear(true, 16, 32, "{s}attention.indexer.wq_b", .{p});
++        try s.linear(false, 8, 32, "{s}attention.indexer.wk", .{p});
++        try s.linear(false, 2, 32, "{s}attention.indexer.weights_proj", .{p});
++        for ([_][]const u8{ "weight", "bias" }) |w| {
++            try s.bf16(&.{32}, "{s}attention.indexer.q_input_norm.{s}", .{ p, w });
++            try s.bf16(&.{8}, "{s}attention.indexer.k_norm.{s}", .{ p, w });
++        }
++    }
++
++    fn moe(s: *Sink, p: []const u8, shortcut: bool) !void {
++        for (0..4) |e| {
++            try s.add("U8", &.{ 64, 16 }, "{s}experts.{d}.w1.weight", .{ p, e });
++            try s.add("U8", &.{ 64, 1 }, "{s}experts.{d}.w1.weight_scale", .{ p, e });
++            try s.add("U8", &.{ 32, 32 }, "{s}experts.{d}.w2.weight", .{ p, e });
++            try s.add("U8", &.{ 32, 2 }, "{s}experts.{d}.w2.weight_scale", .{ p, e });
++        }
++        try s.bf16(&.{32}, "{s}shortcut_moe_pre_norm.weight", .{p});
++        if (shortcut) try s.bf16(&.{3}, "{s}shortcut_moe_reader.read_logit", .{p});
++        try s.linear(false, 4, 32, "{s}gate", .{p});
++        try s.add("F32", &.{4}, "{s}router_biases", .{p});
++        try s.linear(false, 32, 32, "{s}routed_expert_down_proj", .{p});
++        try s.bf16(&.{32}, "{s}routed_expert_norm.weight", .{p});
++        try s.linear(false, 32, 32, "{s}routed_expert_up_proj", .{p});
++        try s.linear(true, 64, 32, "{s}shared_experts.w1", .{p});
++        try s.linear(true, 32, 64, "{s}shared_experts.w2", .{p});
++    }
++
++    /// Every tensor of `tiny`'s checkpoint, under the consolidated names.
++    fn checkpoint(s: *Sink) !void {
++        try s.bf16(&.{ 16, 32 }, "tok_embeddings.weight", .{});
++        try s.bf16(&.{32}, "norm.weight", .{});
++        try s.bf16(&.{ 16, 32 }, "output.weight", .{});
++        try s.bf16(&.{3}, "wide_residual_readout.read_logit", .{});
++        // layer 0: M
++        try s.bf16(&.{32}, "layers.0.attention_norm.weight", .{});
++        try s.link(0, "attention");
++        for ([_]struct { []const u8, usize, usize }{
++            .{ "wq", 16, 32 },     .{ "wk", 48, 32 },    .{ "wv", 24, 32 },     .{ "wo", 32, 8 },
++            .{ "wo_gate", 8, 32 }, .{ "w_beta", 6, 32 }, .{ "w_decay", 2, 32 },
++        }) |t| try s.linear(false, t[1], t[2], "layers.0.attention.{s}", .{t[0]});
++        try s.bf16(&.{ 16, 4 }, "layers.0.attention.q_conv1d.weight", .{});
++        try s.bf16(&.{ 48, 4 }, "layers.0.attention.k_conv1d.weight", .{});
++        try s.bf16(&.{ 24, 4 }, "layers.0.attention.v_conv1d.weight", .{});
++        try s.bf16(&.{8}, "layers.0.attention.o_norm.weight", .{});
++        try s.bf16(&.{2}, "layers.0.attention.decay.A_log", .{});
++        try s.bf16(&.{2}, "layers.0.attention.decay.dt_bias", .{});
++        // layer 1: * and its E
++        try s.bf16(&.{32}, "layers.1.attention_norm.weight", .{});
++        try s.link(1, "attention");
++        try s.attention("layers.1.");
++        try s.bf16(&.{32}, "layers.1.ffn_norm.weight", .{});
++        try s.link(1, "ffn");
++        try s.moe("layers.1.", true);
++        // layer 3: -
++        try s.bf16(&.{32}, "layers.3.ffn_norm.weight", .{});
++        try s.link(3, "ffn");
++        try s.linear(true, 64, 32, "layers.3.ffn.ffn.w1", .{});
++        try s.linear(true, 32, 64, "layers.3.ffn.ffn.w2", .{});
++        // the MTP head
++        try s.bf16(&.{32}, "mtp_layers.0.attention_norm.weight", .{});
++        try s.attention("mtp_layers.0.");
++        try s.bf16(&.{32}, "mtp_layers.0.ffn_norm.weight", .{});
++        try s.moe("mtp_layers.0.", false);
++        try s.linear(true, 32, 64, "mtp_linear", .{});
++        for ([_][]const u8{ "mtp_norm", "mtp_norm_e", "mtp_norm_h" }) |n| try s.bf16(&.{32}, "{s}.weight", .{n});
++        // the vision tower
++        try s.bf16(&.{ 32, 3, 2, 2 }, "vision_encoder.patch_conv.weight", .{});
++        try s.bf16(&.{32}, "vision_encoder.ln_pre.weight", .{});
++        const v = "vision_encoder.transformer.layers.0.";
++        for ([_][]const u8{ "wq", "wk", "wv", "wo" }) |n| try s.linear(false, 32, 32, "{s}attention.{s}", .{ v, n });
++        try s.bf16(&.{32}, "{s}attention_norm.weight", .{v});
++        try s.bf16(&.{32}, "{s}ffn_norm.weight", .{v});
++        try s.linear(false, 64, 32, "{s}feed_forward.w1", .{v});
++        try s.linear(false, 32, 64, "{s}feed_forward.w2", .{v});
++        try s.linear(false, 64, 32, "{s}feed_forward.w3", .{v});
++        try s.bf16(&.{32}, "pre_mm_projector_norm.weight", .{});
++        try s.linear(false, 32, 128, "patch_merger.merging_layer", .{});
++        try s.linear(false, 32, 32, "vision_language_adapter.w_in", .{});
++        try s.linear(false, 32, 32, "vision_language_adapter.w_out", .{});
++    }
++
++    fn find(s: *Sink, name: []const u8) usize {
++        for (s.list.items, 0..) |e, i| if (std.mem.eql(u8, e.name, name)) return i;
++        unreachable;
++    }
++};
++
++const shard_names = [_][]const u8{ "consolidated-00001-of-00002.safetensors", "consolidated-00002-of-00002.safetensors" };
++
++/// The entries in two shards beside an index naming `extra_shard` too when given.
++fn write(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, entries: []const Entry, extra_shard: ?[]const u8) !void {
++    const half = entries.len / 2;
++    for (shard_names, [_][]const Entry{ entries[0..half], entries[half..] }) |name, part|
++        try dir.writeFile(io, .{ .sub_path = name, .data = try image(a, part) });
++    var index: std.ArrayList(u8) = .empty;
++    try index.appendSlice(a, "{\"metadata\":{},\"weight_map\":{");
++    for (entries, 0..) |e, i| try index.print(a, "{s}\"{s}\":\"{s}\"", .{ if (i > 0) "," else "", e.name, shard_names[@intFromBool(i >= half)] });
++    if (extra_shard) |s| try index.print(a, ",\"late.weight\":\"{s}\"", .{s});
++    try index.appendSlice(a, "}}");
++    try dir.writeFile(io, .{ .sub_path = weights.index_file, .data = index.items });
++}
++
++const Edit = union(enum) { none, drop: []const u8, reshape: []const u8, extra, shard };
++
++/// `tiny`'s checkpoint with one `edit`, opened; the refusal's text in `why`.
++fn load(a: std.mem.Allocator, edit: Edit, why: *[]const u8) !weights.Weights {
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var sink: Sink = .{ .a = a };
++    try sink.checkpoint();
++    switch (edit) {
++        .none, .shard => {},
++        .drop => |name| _ = sink.list.orderedRemove(sink.find(name)),
++        .reshape => |name| sink.list.items[sink.find(name)].shape = &.{ 1, 1 },
++        .extra => try sink.bf16(&.{2}, "layers.0.stray.weight", .{}),
++    }
++    for (sink.list.items) |*e| if (edit == .reshape and std.mem.eql(u8, e.name, edit.reshape)) {
++        e.bytes = e.bytes[0..if (std.mem.eql(u8, e.dtype, "BF16")) 2 else 1];
++    };
++    try write(a, io, tmp.dir, sink.list.items, if (edit == .shard) "consolidated-00003-of-00003.safetensors" else null);
++    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
++    const c = tiny();
++    return weights.open(std.testing.allocator, io, dir, &c, a, why);
++}
++
++test "mistral5 weights: every tensor of a synthetic checkpoint lands in its sublayer, mapped in place" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    var why: []const u8 = "";
++    var w = try load(arena.allocator(), .none, &why);
++    defer w.deinit();
++    try std.testing.expectEqual(@as(usize, 4), w.sublayers.len);
++    try std.testing.expect(w.sublayers[0].part == .gdp and w.sublayers[3].part == .dense);
++    try std.testing.expectEqual(@as(usize, 3 * 16), w.sublayers[0].part.gdp.k.weight.dim(0));
++    try std.testing.expect(w.sublayers[0].part.gdp.q.qscale == null);
++    const att = w.sublayers[1].part.attention;
++    try std.testing.expectEqual(@as(usize, 1), att.q.qscale.?.dim(1));
++    try std.testing.expect(att.indexer.k.qscale == null);
++    const moe = w.sublayers[2].part.moe;
++    try std.testing.expectEqual(@as(usize, 4), moe.experts.len);
++    try std.testing.expectEqual(weights.DType.u8, moe.experts[3].up.codes.dtype);
++    try std.testing.expectEqual(@as(usize, 16), moe.experts[3].up.codes.dim(1));
++    try std.testing.expectEqual(@as(usize, 2), moe.experts[3].down.scales.dim(1));
++    try std.testing.expect(moe.shortcut != null and w.mtp.?.moe.shortcut == null);
++    try std.testing.expectEqual(@as(usize, 1), w.vision.?.layers.len);
++    // 5 attention-side qscales a layer (q, k, v, o, indexer q), 2 shared, 2 dense, and mtp_linear
++    try std.testing.expectEqual(@as(usize, 7 + 2 + 7 + 1), w.qscales);
++    try std.testing.expectEqual(@as(usize, 2), w.ck.files.items.len);
++}
++
++test "mistral5 weights: missing, misshaped, stray tensors and a missing shard are refused by name" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cases = [_]struct { Edit, []const u8 }{
++        .{ .{ .drop = "layers.1.experts.2.w2.weight_scale" }, "mistral5: layers.1.experts.2.w2.weight_scale is missing" },
++        .{ .{ .reshape = "layers.0.attention.wk.weight" }, "mistral5: layers.0.attention.wk.weight is bf16 { 1, 1 }; expected bf16 { 48, 32 }" },
++        .{ .extra, "mistral5: layers.0.stray.weight in consolidated-00002-of-00002.safetensors is not part of the mistral5 layout" },
++    };
++    for (cases) |case| {
++        var why: []const u8 = "";
++        if (load(a, case[0], &why)) |w| {
++            var kept = w;
++            kept.deinit();
++            return error.TestExpectedRefusal;
++        } else |_| try std.testing.expectEqualStrings(case[1], why);
++    }
++    var why: []const u8 = "";
++    try std.testing.expectError(error.BadMistral5Checkpoint, load(a, .shard, &why));
++    try std.testing.expectStringStartsWith(why, "mistral5: consolidated-00003-of-00003.safetensors is missing from ");
++}
+diff --git a/zig/src/tensorfold.zig b/zig/src/tensorfold.zig
+index ff6e9718d..7f563e248 100644
+--- a/zig/src/tensorfold.zig
++++ b/zig/src/tensorfold.zig
+@@ -157,6 +157,7 @@ pub const llama = @import("families/llama/llama.zig");
+ pub const flint = @import("families/flint/flint.zig");
+ pub const ricursive = @import("families/ricursive/ricursive.zig");
+ pub const lfm2_moe = @import("families/lfm2_moe/lfm2_moe.zig");
++pub const mistral5 = @import("families/mistral5/mistral5.zig");
+ pub const flashnext_pack = @import("families/flashnext/pack.zig");
+ pub const lfm3 = @import("families/lfm3/lfm3.zig");
+ pub const sensenova_loop = @import("families/sensenova_loop/sensenova_loop.zig");

@@ -1,0 +1,615 @@
+From edb9dfbe50b28b7fbec9e3ae217a48f90a6d9e8d Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 05:54:43 +1100
+Subject: [PATCH 43/47] mistral5: unique top-k ranks, split decode attention
+
+- top-k ranks score then lower position as one 64-bit key: ties at the threshold no longer overflow the 8192 candidates
+- all-tied scores at pos 20000: 3094-3097 candidates (was 20001, full rescore); 64K prompt now finishes (was over 30 min)
+- decode attention split over 16 threadgroups of 128 keys and merged when the prompt path is on: 7.1 to 0.29 ms a token at 128K
+- decode at depth (tf-mistral5-run --skip N, zeroed caches): 36.6 ms at 0, 38.8 at 32K, 39.5 at 128K, 41.5 at 512K
+- decode stages mqa.score, mqa.topk, mqa.attend in profiles
+---
+ zig/kernels/metal/mistral5/prompt_attn.metal  | 45 +++++++++++--
+ zig/kernels/metal/mistral5/prompt_index.metal | 24 ++++---
+ .../metal/mistral5/prompt_select.metal        | 65 ++++++++-----------
+ zig/src/families/mistral5/metal_forward.zig   | 13 ++--
+ zig/src/families/mistral5/metal_lane.zig      |  2 +-
+ zig/src/families/mistral5/metal_prompt.zig    | 16 ++++-
+ .../mistral5/metal_prompt_kernels.zig         | 26 +++++++-
+ .../families/mistral5/metal_prompt_test.zig   | 27 ++++++--
+ zig/tools/mistral5_run.zig                    | 10 ++-
+ 9 files changed, 157 insertions(+), 71 deletions(-)
+
+diff --git a/zig/kernels/metal/mistral5/prompt_attn.metal b/zig/kernels/metal/mistral5/prompt_attn.metal
+index 87f4dcd85..f02c786b3 100644
+--- a/zig/kernels/metal/mistral5/prompt_attn.metal
++++ b/zig/kernels/metal/mistral5/prompt_attn.metal
+@@ -13,13 +13,15 @@ inline short2 m5p_home(ushort l) {
+   return short2(short((l & 8) + ((l & 1) << 2)), short(((l & 16) >> 2) | ((l >> 1) & 3)));
+ }
+ 
+-struct m5p_attend_args { uint q_ld; };
++// split: keys a threadgroup takes (decode rows: partial sums merged by m5p_attend_merge); 0: every key of the row.
++struct m5p_attend_args { uint q_ld, split; };
+ 
+ // o[row, h] = softmax(q_h . K[idx] / 16) V[idx], online softmax; a threadgroup a row, simdgroup sg dims 64 sg..+64.
+ [[kernel, max_total_threads_per_threadgroup(128)]] void m5p_attend(
+     const device bfloat* q [[buffer(0)]], const device bfloat* kc [[buffer(1)]], const device bfloat* vc [[buffer(2)]],
+     const device uint* idx [[buffer(3)]], const device uint* count [[buffer(4)]], device bfloat* o [[buffer(5)]],
+-    constant m5p_attend_args& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
++    constant m5p_attend_args& a [[buffer(6)]], device float* po [[buffer(7)]], device float2* pml [[buffer(8)]],
++    uint2 tg [[threadgroup_position_in_grid]], uint2 tgs [[threadgroups_per_grid]],
+     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+   constexpr uint LD_P = 36;
+   const uint row = tg.y;
+@@ -27,6 +29,8 @@ struct m5p_attend_args { uint q_ld; };
+   const short2 hm = m5p_home(ushort(lane));
+   const uint hy = uint(hm.y), hx = uint(hm.x);
+   const uint n = count[row];
++  const uint kb = a.split == 0 ? 0 : min(n, tg.x * a.split);
++  const uint ke = a.split == 0 ? n : min(n, kb + a.split);
+   const device uint* ids = idx + ulong(row) * 2048;
+ 
+   threadgroup float part[4 * AH * BK];
+@@ -62,12 +66,12 @@ struct m5p_attend_args { uint q_ld; };
+   const bfloat4 zb = bfloat4(bfloat(0.0f));
+   const half4 zh = half4(0.0h);
+ 
+-  for (uint k0 = 0; k0 < n; k0 += BK) {
++  for (uint k0 = kb; k0 < ke; k0 += BK) {
+     bool ok[4];
+     ulong off[4];
+     for (uint i = 0; i < 4; ++i) {
+       const uint j = k0 + hy + 8 * i;
+-      ok[i] = j < n;
++      ok[i] = j < ke;
+       off[i] = ok[i] ? ulong(ids[j]) * AD + d0 + hx : 0ul;
+     }
+     // 1. Partial scores over this simdgroup's dims: S[h, key] for 16 heads by 32 keys.
+@@ -93,7 +97,7 @@ struct m5p_attend_args { uint q_ld; };
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     // 2. Online softmax: simdgroup sg owns heads 4 sg..+3, a lane a key.
+-    const bool live = k0 + lane < n;
++    const bool live = k0 + lane < ke;
+     for (uint i = 0; i < 4; ++i) {
+       const uint h = 4 * sg + i;
+       const uint at = h * BK + lane;
+@@ -148,6 +152,19 @@ struct m5p_attend_args { uint q_ld; };
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+   }
++  if (a.split != 0) {
++    // partial sums of this split: unnormalized o [16, 256] f32 and each head's max and sum
++    const ulong at = ulong(row) * tgs.x + tg.x;
++    if (lane == 0)
++      for (uint i = 0; i < 4; ++i) pml[at * AH + 4 * sg + i] = float2(m_h[i], l_h[i]);
++    device float* pa = po + (at * AH + hy) * AD + d0 + hx;
++    device float* pb = pa + 8 * AD;
++    for (short e = 0; e < 4; ++e) {
++      pa[e] = o0[e], pa[16 + e] = o0[8 + e], pa[32 + e] = o1[e], pa[48 + e] = o1[8 + e];
++      pb[e] = o0[4 + e], pb[16 + e] = o0[12 + e], pb[32 + e] = o1[4 + e], pb[48 + e] = o1[12 + e];
++    }
++    return;
++  }
+   if (lane == 0) {
+     for (uint i = 0; i < 4; ++i) inv_l[4 * sg + i] = l_h[i] == 0.0f ? 0.0f : 1.0f / l_h[i];
+   }
+@@ -166,3 +183,21 @@ struct m5p_attend_args { uint q_ld; };
+     yb[48 + e] = bfloat(o1[12 + e] * ib);
+   }
+ }
++
++// o[row, h, d] = sum of e^(m - M) o_part over splits / sum of e^(m - M) l, M their largest max.
++[[kernel]] void m5p_attend_merge(const device float* po [[buffer(0)]], const device float2* pml [[buffer(1)]],
++                                 device bfloat* o [[buffer(2)]], constant uint& splits [[buffer(3)]],
++                                 uint3 at [[thread_position_in_grid]]) {
++  const uint d = at.x, h = at.y, row = at.z;
++  float big = -INFINITY;
++  for (uint c = 0; c < splits; ++c) big = max(big, pml[(ulong(row) * splits + c) * AH + h].x);
++  float sum = 0.0f, acc = 0.0f;
++  for (uint c = 0; c < splits; ++c) {
++    const float2 ml = pml[(ulong(row) * splits + c) * AH + h];
++    if (ml.y == 0.0f) continue;
++    const float e = metal::precise::exp(ml.x - big);
++    sum += e * ml.y;
++    acc += e * po[((ulong(row) * splits + c) * AH + h) * AD + d];
++  }
++  o[(ulong(row) * AH + h) * AD + d] = bfloat(sum == 0.0f ? 0.0f : acc / sum);
++}
+diff --git a/zig/kernels/metal/mistral5/prompt_index.metal b/zig/kernels/metal/mistral5/prompt_index.metal
+index 116093b02..417a8e4d5 100644
+--- a/zig/kernels/metal/mistral5/prompt_index.metal
++++ b/zig/kernels/metal/mistral5/prompt_index.metal
+@@ -23,6 +23,11 @@ inline uint m5p_order_key(float f) {
+   return (u & 0x80000000u) != 0 ? ~u : (u | 0x80000000u);
+ }
+ 
++// Score then lower position as one unique key: a tie at a threshold can never swell the candidates.
++inline ulong m5p_rank(float f, uint s) {
++  return (ulong(m5p_order_key(f)) << 32) | ulong(~s);
++}
++
+ // Scores of rows r0..r0 + SR against keys s0..s0 + SK into dots[row][key]; rel holds the relu'd head dots.
+ inline void m5p_ix_tile(const device bfloat* qi, const device bfloat* w, uint w_ld, const device bfloat* keys, uint nkeys,
+                         uint rows, uint r0, uint s0, threadgroup float* rel, threadgroup float* dots, uint t) {
+@@ -73,10 +78,10 @@ inline void m5p_ix_tile(const device bfloat* qi, const device bfloat* w, uint w_
+   kg[ulong(at.y) * ID + at.x] = kic[ulong(at.y) * a.stride * ID + at.x];
+ }
+ 
+-// samp[r, j]: the order key of row r's score of sampled key j (valid while j * stride <= pos + r).
++// samp[r, j]: row r's rank key of sampled key j (valid while j * stride <= pos + r).
+ [[kernel, max_total_threads_per_threadgroup(128)]] void m5p_ix_samples(
+     const device bfloat* qi [[buffer(0)]], const device bfloat* w [[buffer(1)]], const device bfloat* kg [[buffer(2)]],
+-    device uint* samp [[buffer(3)]], constant m5p_ix_args& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
++    device ulong* samp [[buffer(3)]], constant m5p_ix_args& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+     uint t [[thread_index_in_threadgroup]]) {
+   threadgroup float rel[IH * SR * SK], dots[SR * SK];
+   const uint r0 = tg.y * SR, s0 = tg.x * SK;
+@@ -84,14 +89,14 @@ inline void m5p_ix_tile(const device bfloat* qi, const device bfloat* w, uint w_
+   m5p_ix_tile(qi, w, a.w_ld, kg, a.samples, a.rows, r0, s0, rel, dots, t);
+   for (uint e = t; e < SR * SK; e += 128) {
+     const uint r = r0 + e / SK, j = s0 + e % SK;
+-    if (r < a.rows && j < a.samples) samp[ulong(r) * IXM + j] = m5p_order_key(dots[e]);
++    if (r < a.rows && j < a.samples) samp[ulong(r) * IXM + j] = m5p_rank(dots[e], j * a.stride);
+   }
+ }
+ 
+-// Every key s <= pos + r whose score's order key reaches theta[r] goes to row r's candidates (first IXC kept).
++// Every key s <= pos + r whose rank key reaches theta[r] goes to row r's candidates (first IXC kept).
+ [[kernel, max_total_threads_per_threadgroup(128)]] void m5p_ix_emit(
+     const device bfloat* qi [[buffer(0)]], const device bfloat* w [[buffer(1)]], const device bfloat* kic [[buffer(2)]],
+-    const device uint* theta [[buffer(3)]], device atomic_uint* cnt [[buffer(4)]], device uint* ck [[buffer(5)]],
++    const device ulong* theta [[buffer(3)]], device atomic_uint* cnt [[buffer(4)]], device uint* ck [[buffer(5)]],
+     device uint* cp [[buffer(6)]], constant m5p_ix_args& a [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+     uint t [[thread_index_in_threadgroup]]) {
+   threadgroup float rel[IH * SR * SK], dots[SR * SK];
+@@ -103,7 +108,7 @@ inline void m5p_ix_tile(const device bfloat* qi, const device bfloat* w, uint w_
+     const uint r = r0 + e / SK, s = s0 + e % SK;
+     if (r >= a.rows || s > a.pos + r) continue;
+     const uint key = m5p_order_key(dots[e]);
+-    if (key < theta[r]) continue;
++    if (m5p_rank(dots[e], s) < theta[r]) continue;
+     const uint i = atomic_fetch_add_explicit(&cnt[r], 1u, memory_order_relaxed);
+     if (i < IXC) {
+       ck[ulong(r) * IXC + i] = key;
+@@ -113,14 +118,15 @@ inline void m5p_ix_tile(const device bfloat* qi, const device bfloat* w, uint w_
+ }
+ 
+ // Decode rows: the same candidates from materialized scores [rows, score_ld] f32. Grid (pos + rows, rows).
+-[[kernel]] void m5p_ix_emit_scores(const device float* scores [[buffer(0)]], const device uint* theta [[buffer(1)]],
++[[kernel]] void m5p_ix_emit_scores(const device float* scores [[buffer(0)]], const device ulong* theta [[buffer(1)]],
+                                    device atomic_uint* cnt [[buffer(2)]], device uint* ck [[buffer(3)]],
+                                    device uint* cp [[buffer(4)]], constant m5p_ix_args& a [[buffer(5)]],
+                                    uint2 at [[thread_position_in_grid]]) {
+   const uint s = at.x, r = at.y;
+   if (r >= a.rows || s > a.pos + r) return;
+-  const uint key = m5p_order_key(scores[ulong(r) * a.score_ld + s]);
+-  if (key < theta[r]) return;
++  const float x = scores[ulong(r) * a.score_ld + s];
++  if (m5p_rank(x, s) < theta[r]) return;
++  const uint key = m5p_order_key(x);
+   const uint i = atomic_fetch_add_explicit(&cnt[r], 1u, memory_order_relaxed);
+   if (i < IXC) {
+     ck[ulong(r) * IXC + i] = key;
+diff --git a/zig/kernels/metal/mistral5/prompt_select.metal b/zig/kernels/metal/mistral5/prompt_select.metal
+index bdad80c2b..019b3d2dc 100644
+--- a/zig/kernels/metal/mistral5/prompt_select.metal
++++ b/zig/kernels/metal/mistral5/prompt_select.metal
+@@ -16,16 +16,17 @@ inline uint m5p_xscan(uint v, threadgroup uint* tmp, uint t, thread uint& total)
+   return base + pre;
+ }
+ 
+-// The want-th largest of keys key_at(0..n) digit by digit: {threshold key, keys equal to it kept, keys equal to it}.
++// The want-th largest of unique 64-bit keys key_at(0..n), digit by digit (0 marks an unused slot).
+ template <typename F>
+-inline uint3 m5p_radix(F key_at, uint n, uint want, threadgroup atomic_uint* hist, threadgroup uint* pick, uint t) {
+-  uint prefix = 0, mask = 0, need = want, equal = 0;
+-  for (int shift = 24; shift >= 0; shift -= 8) {
++inline ulong m5p_radix(F key_at, uint n, uint want, threadgroup atomic_uint* hist, threadgroup uint* pick, uint t) {
++  ulong prefix = 0, mask = 0;
++  uint need = want;
++  for (int shift = 56; shift >= 0; shift -= 8) {
+     for (uint i = t; i < 256; i += XTG) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     for (uint s = t; s < n; s += XTG) {
+-      const uint key = key_at(s);
+-      if ((key & mask) == prefix) atomic_fetch_add_explicit(&hist[(key >> shift) & 255u], 1u, memory_order_relaxed);
++      const ulong key = key_at(s);
++      if ((key & mask) == prefix) atomic_fetch_add_explicit(&hist[uint(key >> shift) & 255u], 1u, memory_order_relaxed);
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     if (t == 0) {
+@@ -38,24 +39,22 @@ inline uint3 m5p_radix(F key_at, uint n, uint want, threadgroup atomic_uint* his
+       }
+       pick[0] = digit;
+       pick[1] = need - above;
+-      pick[2] = atomic_load_explicit(&hist[digit], memory_order_relaxed);
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+-    prefix |= pick[0] << shift;
+-    mask |= 255u << shift;
++    prefix |= ulong(pick[0]) << shift;
++    mask |= 255ul << shift;
+     need = pick[1];
+-    equal = pick[2];
+   }
+-  return uint3(prefix, need, equal);
++  return prefix;
+ }
+ 
+ // A row's threshold: its k-th largest sample, k = 1.5 IXK m / n + 8 (0 when k covers all); mode 1 reads scores.
+ [[kernel, max_total_threads_per_threadgroup(XTG)]] void m5p_ix_thresh(
+-    const device uint* samp [[buffer(0)]], const device float* scores [[buffer(1)]], device uint* theta [[buffer(2)]],
++    const device ulong* samp [[buffer(0)]], const device float* scores [[buffer(1)]], device ulong* theta [[buffer(2)]],
+     device uint* cnt [[buffer(3)]], constant m5p_ix_args& a [[buffer(4)]], constant uint& mode [[buffer(5)]],
+     uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+   threadgroup atomic_uint hist[256];
+-  threadgroup uint pick[3];
++  threadgroup uint pick[2];
+   const uint n = a.pos + r + 1;
+   const uint m = min(IXM, (n - 1) / a.stride + 1);
+   const uint k = (3 * IXK * m + 2 * n - 1) / (2 * n) + 8;
+@@ -64,15 +63,15 @@ inline uint3 m5p_radix(F key_at, uint n, uint want, threadgroup atomic_uint* his
+     if (t == 0) theta[r] = 0;
+     return;
+   }
+-  uint3 got;
++  ulong got;
+   if (mode == 0) {
+-    const device uint* row = samp + ulong(r) * IXM;
++    const device ulong* row = samp + ulong(r) * IXM;
+     got = m5p_radix([&](uint j) { return row[j]; }, m, k, hist, pick, t);
+   } else {
+     const device float* row = scores + ulong(r) * a.score_ld;
+-    got = m5p_radix([&](uint j) { return m5p_order_key(row[ulong(j) * a.stride]); }, m, k, hist, pick, t);
++    got = m5p_radix([&](uint j) { return m5p_rank(row[ulong(j) * a.stride], j * a.stride); }, m, k, hist, pick, t);
+   }
+-  if (t == 0) theta[r] = got.x;
++  if (t == 0) theta[r] = got;
+ }
+ 
+ // Row r's score of key s by the scalar sum m5_mqa_index_score uses (the select's fallback when candidates overflow).
+@@ -115,7 +114,7 @@ inline void m5p_sort(threadgroup uint* list, uint t) {
+     constant m5p_ix_args& a [[buffer(9)]], constant uint& mode [[buffer(10)]], uint r [[threadgroup_position_in_grid]],
+     uint t [[thread_index_in_threadgroup]]) {
+   threadgroup atomic_uint hist[256];
+-  threadgroup uint pick[3];
++  threadgroup uint pick[2];
+   threadgroup uint tmp[XTG / 32];
+   threadgroup uint list[IXK];
+   const uint n = a.pos + r + 1;
+@@ -129,14 +128,12 @@ inline void m5p_sort(threadgroup uint* list, uint t) {
+   if (c >= IXK && c <= IXC) {
+     const device uint* key = ck + ulong(r) * IXC;
+     const device uint* at = cp + ulong(r) * IXC;
+-    const uint3 thr = m5p_radix([&](uint i) { return key[i]; }, c, IXK, hist, pick, t);
+-    // among keys equal to the threshold, the lowest positions: the largest complemented positions
+-    uint low = 0;
+-    if (thr.y < thr.z) low = m5p_radix([&](uint i) { return key[i] == thr.x ? ~at[i] : 0u; }, c, thr.y, hist, pick, t).x;
++    auto rank = [&](uint i) { return (ulong(key[i]) << 32) | ulong(~at[i]); };
++    const ulong thr = m5p_radix(rank, c, IXK, hist, pick, t);
+     uint written = 0;
+     for (uint base = 0; base < c; base += XTG) {
+       const uint i = base + t;
+-      const bool keep = i < c && (key[i] > thr.x || (key[i] == thr.x && (thr.y == thr.z || ~at[i] >= low)));
++      const bool keep = i < c && rank(i) >= thr;
+       uint total;
+       const uint o = m5p_xscan(keep ? 1u : 0u, tmp, t, total);
+       if (keep) list[written + o] = at[i];
+@@ -148,24 +145,18 @@ inline void m5p_sort(threadgroup uint* list, uint t) {
+     if (t == 0) count[r] = IXK;
+     return;
+   }
+-  // Fallback: every key's score, the threshold digit by digit, then the kept keys in position order.
++  // Fallback (a sample far off the row's quantile): every key's rank again, then the kept keys in position order.
+   const device float* row = scores + ulong(r) * a.score_ld;
+-  auto key_of = [&](uint s) {
+-    return m5p_order_key(mode == 0 ? m5p_ix_score(qi, w, a.w_ld, kic, r, s) : row[s]);
+-  };
+-  const uint3 thr = m5p_radix(key_of, n, IXK, hist, pick, t);
+-  uint written = 0, equal_seen = 0;
++  auto rank_of = [&](uint s) { return m5p_rank(mode == 0 ? m5p_ix_score(qi, w, a.w_ld, kic, r, s) : row[s], s); };
++  const ulong thr = m5p_radix(rank_of, n, IXK, hist, pick, t);
++  uint written = 0;
+   for (uint base = 0; base < n; base += XTG) {
+     const uint s = base + t;
+-    const uint key = s < n ? key_of(s) : 0u;
+-    const bool equal = s < n && key == thr.x;
+-    uint equal_total, kept_total;
+-    const uint rank = m5p_xscan(equal ? 1u : 0u, tmp, t, equal_total);
+-    const bool keep = s < n && (key > thr.x || (equal && equal_seen + rank < thr.y));
+-    const uint o = m5p_xscan(keep ? 1u : 0u, tmp, t, kept_total);
++    const bool keep = s < n && rank_of(s) >= thr;
++    uint total;
++    const uint o = m5p_xscan(keep ? 1u : 0u, tmp, t, total);
+     if (keep) out[written + o] = s;
+-    written += kept_total;
+-    equal_seen += equal_total;
++    written += total;
+   }
+   if (t == 0) count[r] = IXK;
+ }
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+index d86bed5e0..015cca7db 100644
+--- a/zig/src/families/mistral5/metal_forward.zig
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -145,8 +145,8 @@ pub const Pending = struct {
+ 
+ /// Groups of split projections the partial scratch holds, at tk.part_bytes each.
+ const part_slots = 8;
+-/// Top-k past a sampled threshold for streams past `from` keys (metal_prompt_kernels.zig), on shared scratch.
+-pub const Long = struct { p: *const pk.Pipelines, picked: pk.Picked, from: u32 };
++/// Prompt-path kernels for decode rows: top-k past a sampled threshold past `from` keys, split attention always.
++pub const Long = struct { p: *const pk.Pipelines, picked: pk.Picked, from: u32, po: pk.Ref, pml: pk.Ref };
+ 
+ /// One call's results, valid until the next call.
+ pub const Out = struct { logits: []const f32, ids: []const u32 };
+@@ -527,15 +527,20 @@ pub const Forward = struct {
+         const w: R5 = .{ .buf = f.ref(.kiw).buf, .off = mqa.idx_dim * 2 };
+         mqa.encodeIndexScore(p, enc, as(R5, f.ref(.qi)), w, kiw_ld, kic, as(R5, f.ref(.scores)), pos, rows);
+         enc.barrier();
++        enc = try f.stage("mqa.score");
+         const top = .{ as(R5, f.ref(.scores)), as(R5, f.ref(.idx)), as(R5, f.ref(.count)) };
+         if (f.long != null and pos + rows > f.long.?.from) {
+             pk.encodeTopkScores(f.long.?.p, enc, as(pk.Ref, f.ref(.scores)), as(pk.Ref, f.ref(.idx)), as(pk.Ref, f.ref(.count)), f.long.?.picked, pos, rows);
+         } else mqa.encodeTopK(p, enc, top[0], top[1], top[2], pos, rows);
+         enc.barrier();
++        enc = try f.stage("mqa.topk");
+         const sel = .{ as(R5, f.ref(.idx)), as(R5, f.ref(.count)) };
+-        mqa.encodeAttend(p, enc, as(R5, qkv), mqa_ld, kc, vc, sel[0], sel[1], as(R5, f.ref(.o)), rows);
++        if (f.long) |l| {
++            const P = pk.Ref;
++            pk.encodeAttendSplit(l.p, enc, as(P, qkv), mqa_ld, as(P, c.k), as(P, c.v), as(P, f.ref(.idx)), as(P, f.ref(.count)), as(P, f.ref(.o)), l.po, l.pml, rows);
++        } else mqa.encodeAttend(p, enc, as(R5, qkv), mqa_ld, kc, vc, sel[0], sel[1], as(R5, f.ref(.o)), rows);
+         enc.barrier();
+-        enc = try f.stage("mqa.core");
++        enc = try f.stage("mqa.attend");
+         try f.linear(enc, .o, a.out, out, 0, D, rows, mqa_q);
+         _ = try f.stage("mqa.out");
+     }
+diff --git a/zig/src/families/mistral5/metal_lane.zig b/zig/src/families/mistral5/metal_lane.zig
+index eeed0fcfc..209a0bf58 100644
+--- a/zig/src/families/mistral5/metal_lane.zig
++++ b/zig/src/families/mistral5/metal_lane.zig
+@@ -92,7 +92,7 @@ pub const Lanes = struct {
+         const mib = try env.read(usize, "TF_M5_PROMPT_SCORES_MIB", 256);
+         if (chunk > fwd.max_rows) l.wide = try Wide.init(gpa, m, chunk, capacity, mib << 20);
+         if (l.wide) |w| for (l.slots) |*s| {
+-            s.f.long = .{ .p = &w.k.p, .picked = w.p.picked(), .from = w.p.long_from };
++            s.f.long = w.p.long();
+         };
+         return l;
+     }
+diff --git a/zig/src/families/mistral5/metal_prompt.zig b/zig/src/families/mistral5/metal_prompt.zig
+index 2fd470cd2..d944a4922 100644
+--- a/zig/src/families/mistral5/metal_prompt.zig
++++ b/zig/src/families/mistral5/metal_prompt.zig
+@@ -80,6 +80,9 @@ pub const Buf = enum {
+     cnt,
+     ck,
+     cp,
++    /// Decode rows' split attention: partial outputs [16, splits, 16, 256] f32 and maxima and sums.
++    apo,
++    apml,
+     /// MoE: router logits f32, picks, latent r, routed sum and its norm; the sorted picks and expert scratch.
+     router,
+     pick_ids,
+@@ -127,10 +130,13 @@ fn bytes(b: Buf, rows: usize, block: usize, capacity: usize, hidden: usize, xk:
+         .ki => rows * mqa.idx_dim * 2,
+         .scores => block * capacity * 4,
+         .idx => rows * mqa.topk * 4,
+-        .samp => rows * pk.index_samples * 4,
++        .samp => rows * pk.index_samples * 8,
+         .kg => pk.index_samples * mqa.idx_dim * 2,
+-        .theta, .cnt => rows * 4,
++        .theta => rows * 8,
++        .cnt => rows * 4,
+         .ck, .cp => rows * pk.index_candidates * 4,
++        .apo => fwd.max_rows * pk.attend_splits * mqa.heads * mqa.head_dim * 4,
++        .apml => fwd.max_rows * pk.attend_splits * mqa.heads * 8,
+         .router => rows * pk.experts * 4,
+         .pick_ids, .pick_w => pairs * 4,
+         .r, .routed, .rn => rows * pk.latent * 2,
+@@ -196,7 +202,11 @@ pub const Prompt = struct {
+         return .{ .buf = p.bufs[@backingInt(b)] };
+     }
+ 
+-    /// The long top-k scratch, which decode-sized calls on the same engine thread may share (Forward.long).
++    /// Decode-sized calls' long top-k and split attention, on this scratch (one engine thread: calls never overlap).
++    pub fn long(p: *const Prompt) fwd.Long {
++        return .{ .p = &p.k.p, .picked = p.picked(), .from = p.long_from, .po = as(pk.Ref, p.ref(.apo)), .pml = as(pk.Ref, p.ref(.apml)) };
++    }
++
+     pub fn picked(p: *const Prompt) pk.Picked {
+         const P = pk.Ref;
+         return .{ .samp = as(P, p.ref(.samp)), .kg = as(P, p.ref(.kg)), .theta = as(P, p.ref(.theta)), .cnt = as(P, p.ref(.cnt)), .ck = as(P, p.ref(.ck)), .cp = as(P, p.ref(.cp)) };
+diff --git a/zig/src/families/mistral5/metal_prompt_kernels.zig b/zig/src/families/mistral5/metal_prompt_kernels.zig
+index 6d8aa3aa5..c76dbd33d 100644
+--- a/zig/src/families/mistral5/metal_prompt_kernels.zig
++++ b/zig/src/families/mistral5/metal_prompt_kernels.zig
+@@ -6,7 +6,7 @@ const sources = @import("kernel_sources");
+ /// A buffer and a byte offset into it.
+ pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
+ 
+-const Kernel = enum { gemm_bf16, gemm_f32, select, sort_plan, sort_place, gather, xm_up, xm_down, combine, ix_scores, ix_gather, ix_samples, ix_emit, ix_emit_scores, ix_thresh, ix_select, attend, gdp_norm, gdp_recur };
++const Kernel = enum { gemm_bf16, gemm_f32, select, sort_plan, sort_place, gather, xm_up, xm_down, combine, ix_scores, ix_gather, ix_samples, ix_emit, ix_emit_scores, ix_thresh, ix_select, attend, attend_merge, gdp_norm, gdp_recur };
+ const kernel_names = @typeInfo(Kernel).@"enum".field_names;
+ 
+ const GemmArgs = extern struct { rows: u32, n: u32, k: u32, ldy: u32, col: u32 };
+@@ -162,10 +162,30 @@ pub fn encodeAttend(p: *const Pipelines, enc: mtl.ComputeEncoder, q: Ref, q_ld:
+     // q [rows, q_ld] (4096 used), kc, vc [capacity, 256], o [rows, 16, 256] bf16; idx [rows, 2048], count [rows] u32.
+     enc.setPipeline(p.get(.attend));
+     bind(enc, &.{ q, kc, vc, idx, count, o });
+-    enc.setValue(q_ld, 6);
++    enc.setValue([2]u32{ q_ld, 0 }, 6);
++    for ([_]usize{ 7, 8 }) |i| enc.setBuffer(o.buf, o.off, i);
+     enc.dispatchGroups(mtl.Size.of(1, rows, 1), mtl.Size.of(128, 1, 1));
+ }
+ 
++/// Keys a split of encodeAttendSplit takes, and the splits a row's 2048 keys make.
++pub const attend_split = 128;
++pub const attend_splits = index_keys / attend_split;
++
++/// encodeAttend for decode rows: key splits on their own threadgroups, merged; po, pml hold the partial sums.
++pub fn encodeAttendSplit(p: *const Pipelines, enc: mtl.ComputeEncoder, q: Ref, q_ld: u32, kc: Ref, vc: Ref, idx: Ref, count: Ref, o: Ref, po: Ref, pml: Ref, rows: u32) void {
++    enc.setPipeline(p.get(.attend));
++    bind(enc, &.{ q, kc, vc, idx, count, o });
++    enc.setValue([2]u32{ q_ld, attend_split }, 6);
++    enc.setBuffer(po.buf, po.off, 7);
++    enc.setBuffer(pml.buf, pml.off, 8);
++    enc.dispatchGroups(mtl.Size.of(attend_splits, rows, 1), mtl.Size.of(128, 1, 1));
++    enc.barrier();
++    enc.setPipeline(p.get(.attend_merge));
++    bind(enc, &.{ po, pml, o });
++    enc.setValue(@as(u32, attend_splits), 3);
++    enc.dispatchThreads(mtl.Size.of(256, 16, rows), mtl.Size.of(256, 1, 1));
++}
++
+ /// G7 as gdp.encodeRecur without frames; kq [rows, 24, 4, 128] f32 scratch holds the unit keys and query.
+ pub fn encodeRecur(p: *const Pipelines, enc: mtl.ComputeEncoder, qkv: Ref, kq: Ref, g: Ref, b: Ref, state: Ref, o: Ref, rows: u32) void {
+     enc.setPipeline(p.get(.gdp_norm));
+@@ -182,7 +202,7 @@ pub fn encodeRecur(p: *const Pipelines, enc: mtl.ComputeEncoder, qkv: Ref, kq: R
+ const recur_rows = 32;
+ const recur_lanes = 8;
+ 
+-/// Top-k scratch for `rows` rows: samp, kg [samples, 128], theta, cnt, candidate keys ck and positions cp.
++/// Top-k scratch for `rows` rows: samp [rows, samples] u64, kg, theta [rows] u64, cnt, candidate keys ck, positions cp.
+ pub const Picked = struct { samp: Ref, kg: Ref, theta: Ref, cnt: Ref, ck: Ref, cp: Ref };
+ 
+ /// Each row's top 2048 keys (I6), no scores materialized: sampled threshold, candidates past it, their exact top.
+diff --git a/zig/src/families/mistral5/metal_prompt_test.zig b/zig/src/families/mistral5/metal_prompt_test.zig
+index 7389c23dc..3534b19c0 100644
+--- a/zig/src/families/mistral5/metal_prompt_test.zig
++++ b/zig/src/families/mistral5/metal_prompt_test.zig
+@@ -42,7 +42,10 @@ pub const Rig = struct {
+         enc.end();
+         cb.commit();
+         cb.wait();
+-        if (cb.failure()) |_| return error.GpuFailed;
++        if (cb.failure()) |why| {
++            std.debug.print("command buffer failed: {s}\n", .{why});
++            return error.GpuFailed;
++        }
+         return cb.gpuSeconds();
+     }
+ };
+@@ -304,10 +307,12 @@ test "prompt indexer scores match an fp32 reference below each row's causal edge
+     try testing.expect(worst < 1e-4);
+ }
+ 
+-const AttendCall = struct { p: *const pk.Pipelines, q: mtl.Buffer, k: mtl.Buffer, v: mtl.Buffer, idx: mtl.Buffer, count: mtl.Buffer, o: mtl.Buffer, rows: u32 };
++const AttendCall = struct { p: *const pk.Pipelines, q: mtl.Buffer, k: mtl.Buffer, v: mtl.Buffer, idx: mtl.Buffer, count: mtl.Buffer, o: mtl.Buffer, rows: u32, split: ?[3]mtl.Buffer = null };
+ 
+ fn encodeAttend(c: *const AttendCall, enc: mtl.ComputeEncoder) void {
+-    pk.encodeAttend(c.p, enc, .{ .buf = c.q }, 4608, .{ .buf = c.k }, .{ .buf = c.v }, .{ .buf = c.idx }, .{ .buf = c.count }, .{ .buf = c.o }, c.rows);
++    if (c.split == null) pk.encodeAttend(c.p, enc, .{ .buf = c.q }, 4608, .{ .buf = c.k }, .{ .buf = c.v }, .{ .buf = c.idx }, .{ .buf = c.count }, .{ .buf = c.o }, c.rows);
++    const b = c.split orelse return;
++    pk.encodeAttendSplit(c.p, enc, .{ .buf = c.q }, 4608, .{ .buf = c.k }, .{ .buf = c.v }, .{ .buf = c.idx }, .{ .buf = c.count }, .{ .buf = b[0] }, .{ .buf = b[1] }, .{ .buf = b[2] }, c.rows);
+ }
+ 
+ test "prompt sparse attention matches an fp32 reference" {
+@@ -338,8 +343,15 @@ test "prompt sparse attention matches an fp32 reference" {
+         count.slice(u32, rows)[i] = counts[i];
+         for (0..counts[i]) |j| idx.slice(u32, rows * 2048)[i * 2048 + j] = if (i == 4) @intCast(j) else prng.random().uintLessThan(u32, keys);
+     }
++    var split: [3]mtl.Buffer = undefined;
++    split[0] = try r.buffer(u16, rows * 4096);
++    split[1] = try r.buffer(f32, rows * pk.attend_splits * 4096);
++    split[2] = try r.buffer(f32, rows * pk.attend_splits * 32);
++    defer for (split) |b| b.deinit();
+     const c: AttendCall = .{ .p = &r.p, .q = q, .k = k, .v = v, .idx = idx, .count = count, .o = o, .rows = rows };
+     _ = try r.run(&c, encodeAttend);
++    const c2: AttendCall = .{ .p = &r.p, .q = q, .k = k, .v = v, .idx = idx, .count = count, .o = o, .rows = rows, .split = split };
++    _ = try r.run(&c2, encodeAttend);
+     const want = try a.alloc(f32, rows * 4096);
+     defer a.free(want);
+     const p = try a.alloc(f32, 2048);
+@@ -369,6 +381,7 @@ test "prompt sparse attention matches an fp32 reference" {
+         }
+     };
+     try expectClose(want, @as([]const u16, o.slice(u16, rows * 4096)), 1e-2);
++    try expectClose(want, @as([]const u16, split[0].slice(u16, rows * 4096)), 1e-2);
+ }
+ 
+ test "prompt MXFP4 experts speed at a 2048-row chunk (printed)" {
+@@ -511,7 +524,7 @@ test "prompt top-k past a sampled threshold equals the decode top-k on the same
+     defer r.deinit();
+     var mp = try mqa.Pipelines.load(r.device);
+     defer mp.deinit();
+-    // A sampled threshold (stride 4), every key a candidate (n near 2 * 2048), and all scores tied (the fallback).
++    // A sampled threshold (stride 4), every key a candidate (n near 2 * 2048), and every score tied.
+     const cases = [_]struct { pos: u32, rows: u32, zero_w: bool }{ .{ .pos = 30000, .rows = 40, .zero_w = false }, .{ .pos = 2500, .rows = 20, .zero_w = false }, .{ .pos = 20000, .rows = 3, .zero_w = true } };
+     for (cases) |cs| {
+         const n = cs.pos + cs.rows;
+@@ -538,16 +551,16 @@ test "prompt top-k past a sampled threshold equals the decode top-k on the same
+             y.deinit();
+         };
+         var pb: [6]mtl.Buffer = undefined;
+-        const lens = [6]usize{ rows * pk.index_samples * 4, pk.index_samples * 256, rows * 4, rows * 4, rows * pk.index_candidates * 4, rows * pk.index_candidates * 4 };
++        const lens = [6]usize{ rows * pk.index_samples * 8, pk.index_samples * 256, rows * 8, rows * 4, rows * pk.index_candidates * 4, rows * pk.index_candidates * 4 };
+         for (&pb, lens) |*b, l| b.* = try r.buffer(u8, l);
+         defer for (pb) |b| b.deinit();
+         const picked: pk.Picked = .{ .samp = .{ .buf = pb[0] }, .kg = .{ .buf = pb[1] }, .theta = .{ .buf = pb[2] }, .cnt = .{ .buf = pb[3] }, .ck = .{ .buf = pb[4] }, .cp = .{ .buf = pb[5] } };
+         const c: TopkCall = .{ .p = &r.p, .m = &mp, .qi = bufs[0], .w = bufs[1], .kic = bufs[2], .scores = bufs[3], .idx = idx, .count = count, .picked = picked, .pos = cs.pos, .rows = rows };
+         const s = try r.run(&c, encodeTopks);
+-        // the last call's candidate counts: within capacity on the sampled path, past it on the tied one
++        // the last call's candidate counts: within capacity, ties included (score then position is one unique key)
+         const cnt = pb[3].slice(u32, rows);
+         std.debug.print("top-k pos {d}, {d} rows: {d:.2} ms (all three), candidates {d}..{d}\n", .{ cs.pos, rows, s * 1e3, std.mem.min(u32, cnt), std.mem.max(u32, cnt) });
+-        if (cs.zero_w) try testing.expect(std.mem.min(u32, cnt) > pk.index_candidates) else try testing.expect(std.mem.max(u32, cnt) <= pk.index_candidates and std.mem.min(u32, cnt) >= 2048);
++        try testing.expect(std.mem.max(u32, cnt) <= pk.index_candidates and std.mem.min(u32, cnt) >= 2048);
+         for (1..3) |k| {
+             try testing.expectEqualSlices(u32, count[0].slice(u32, rows), count[k].slice(u32, rows));
+             for (0..rows) |i| {
+diff --git a/zig/tools/mistral5_run.zig b/zig/tools/mistral5_run.zig
+index e2f44d855..7dfe29868 100644
+--- a/zig/tools/mistral5_run.zig
++++ b/zig/tools/mistral5_run.zig
+@@ -13,6 +13,7 @@ const usage =
+     \\  --stop ends the decode after that id; --rows scores frozen rows teacher-forced, kl_score.py's position lines
+     \\  --prompt N: prompt chunks of N rows (17-8192) on the prompt path (GEMMs, grouped experts); prefill records the last row
+     \\  --scores-mib M: the prompt path's indexer score scratch (default 256); --profile-prompt: GPU ms by prompt stage
++    \\  --skip N: start the stream at position N over zeroed caches (decode timing at depth without a prefill)
+     \\
+ ;
+ 
+@@ -34,6 +35,8 @@ const Args = struct {
+     prompt: u32 = 0,
+     scores_mib: usize = 256,
+     profile_prompt: bool = false,
++    /// Positions the stream starts at, its caches left as they are (decode timing at depth, no prefill).
++    skip: u32 = 0,
+ };
+ 
+ /// One position's record: the id fed there and the top 20 [id, logit] for the next token.
+@@ -63,9 +66,10 @@ pub fn main(init: std.process.Init) !void {
+     if (args.prompt > 0) {
+         kernels = try m5.prompt.Kernels.load(m) orelse return error.NoTensorUnits;
+         wide = try m5.prompt.Prompt.init(m, &kernels.?, args.prompt, args.context, args.scores_mib << 20);
+-        f.long = .{ .p = &kernels.?.p, .picked = wide.?.picked(), .from = wide.?.long_from };
++        f.long = wide.?.long();
+     }
+     const chunk = if (args.prompt > 0) args.prompt else args.chunk;
++    st.pos = args.skip;
+     if (args.rows) |path| {
+         const rows = try positions_dump.readRows(a, io, path);
+         const t = now(io);
+@@ -200,6 +204,8 @@ fn parse(a: std.mem.Allocator, io: std.Io, argv: []const [:0]const u8) !Args {
+             out.scores_mib = try std.fmt.parseInt(usize, v, 10);
+         } else if (std.mem.eql(u8, k, "--profile-prompt")) {
+             out.profile_prompt = std.mem.eql(u8, v, "1");
++        } else if (std.mem.eql(u8, k, "--skip")) {
++            out.skip = try std.fmt.parseInt(u32, v, 10);
+         } else if (std.mem.eql(u8, k, "--top")) {
+             out.top = try std.fmt.parseInt(usize, v, 10);
+         } else return error.Usage;
+@@ -208,7 +214,7 @@ fn parse(a: std.mem.Allocator, io: std.Io, argv: []const [:0]const u8) !Args {
+     if (out.top < 1) return error.Usage;
+     if (out.chunk < 1 or out.chunk > m5.forward.max_rows) return error.Usage;
+     if (out.prompt != 0 and (out.prompt <= m5.forward.max_rows or out.prompt > 8192)) return error.Usage;
+-    if (out.ids.len + out.new > out.context) return error.ContextTooSmall;
++    if (out.skip + out.ids.len + out.new > out.context) return error.ContextTooSmall;
+     return out;
+ }
+ 

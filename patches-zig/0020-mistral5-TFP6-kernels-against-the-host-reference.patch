@@ -1,0 +1,533 @@
+From 6e393715c889325dacfa2f8f60d8f33f9fb4977a Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:40:03 +1100
+Subject: [PATCH 20/47] mistral5: TFP6 kernels against the host reference
+
+- every rate build, padding, mixed rates, 1..16 rows; the expert path end to end
+- TF_M5_TFQ_PACK checks a pack's own shards; TF_M5_TFQ_BENCH times kernels
+---
+ zig/src/families/mistral5/metal_tests.zig     |   2 +
+ .../mistral5/metal_tfq_bench_test.zig         |  61 +++
+ zig/src/families/mistral5/metal_tfq_test.zig  | 434 ++++++++++++++++++
+ 3 files changed, 497 insertions(+)
+ create mode 100644 zig/src/families/mistral5/metal_tfq_bench_test.zig
+ create mode 100644 zig/src/families/mistral5/metal_tfq_test.zig
+
+diff --git a/zig/src/families/mistral5/metal_tests.zig b/zig/src/families/mistral5/metal_tests.zig
+index 346efd9dd..5371c99c0 100644
+--- a/zig/src/families/mistral5/metal_tests.zig
++++ b/zig/src/families/mistral5/metal_tests.zig
+@@ -5,4 +5,6 @@ test {
+     _ = @import("metal_moe_test.zig");
+     _ = @import("metal_glue_test.zig");
+     _ = @import("metal_forward_test.zig");
++    _ = @import("metal_tfq_test.zig");
++    _ = @import("metal_tfq_bench_test.zig");
+ }
+diff --git a/zig/src/families/mistral5/metal_tfq_bench_test.zig b/zig/src/families/mistral5/metal_tfq_bench_test.zig
+new file mode 100644
+index 000000000..5234dee68
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_tfq_bench_test.zig
+@@ -0,0 +1,61 @@
++//! TFP6 kernel timings at the Nano's shapes beside the BF16 matvec; set TF_M5_TFQ_BENCH to run (informational only).
++const std = @import("std");
++const mtl = @import("metal");
++const tfq = @import("metal_tfq.zig");
++const tk = @import("metal_tfq_kernels.zig");
++const glue = @import("metal_glue.zig");
++const t = @import("metal_tfq_test.zig");
++
++const testing = std.testing;
++const shared = mtl.ResourceOptions.shared;
++const reps = 50;
++
++/// Microseconds a call: `reps` calls in one command buffer, GPU time over the count.
++fn time(r: *t.Rig, work: anytype, args: anytype) !f64 {
++    const cb, const enc = r.begin();
++    for (0..reps) |_| @call(.auto, work, .{enc} ++ args);
++    try r.end(cb, enc);
++    return cb.gpuSeconds() * 1e6 / reps;
++}
++
++test "mistral5 tfq bench: dense TFP6 against BF16, and one layer's routed experts" {
++    if (testing.environ.getPosix("TF_M5_TFQ_BENCH") == null) return error.SkipZigTest;
++    var r = try t.Rig.init();
++    defer r.deinit();
++    var g = try glue.Pipelines.load(r.device);
++    defer g.deinit();
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var prng = std.Random.DefaultPrng.init(64);
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const shapes = [_][3]u32{ .{ 3072, 3072, 8 }, .{ 9216, 3072, 8 }, .{ 3072, 4096, 8 }, .{ 768, 3072, 8 }, .{ 4096, 3072, 8 }, .{ 32768, 3072, 12 } };
++    var specs: [shapes.len]t.Spec = undefined;
++    for (&specs, shapes, 0..) |*s, sh, i| s.* = .{ .name = try std.fmt.allocPrint(a, "t{d}", .{i}), .r = sh[0], .c = sh[1], .rate = sh[2] };
++    var s = try t.shardFile(a, prng.random(), &tmp, "bench.tffp6", &specs, r.device);
++    defer s.close(testing.io);
++    const x = try r.buffer(16 * 4096 * 2);
++    defer x.deinit();
++    const xrot = try r.buffer(16 * 4096 * 4);
++    defer xrot.deinit();
++    const y = try r.buffer(16 * 32768 * 4);
++    defer y.deinit();
++    const w = try r.buffer(32768 * 4096 * 2);
++    defer w.deinit();
++    for (s.view.metas, shapes) |*m, sh| for ([_]u32{ 1, 4, 16 }) |rows| {
++        const b: tk.Linear = .{ .x = .{ .buf = x }, .ldx = sh[1], .xrot = .{ .buf = xrot }, .y = .{ .buf = y }, .ldy = sh[0], .out = .bf16 };
++        const us = try time(&r, struct {
++            fn f(enc: mtl.ComputeEncoder, p: *const tk.Pipelines, sh_: *const tfq.Shard, m_: tfq.Meta, b_: tk.Linear, n: u32) void {
++                tk.encodeLinear(p, enc, sh_, m_, b_, n);
++            }
++        }.f, .{ &r.p, &s, m, b, rows });
++        const bf = try time(&r, struct {
++            fn f(enc: mtl.ComputeEncoder, p: *const glue.Pipelines, xb: mtl.Buffer, wb: mtl.Buffer, yb: mtl.Buffer, n: u32, o: u32, k: u32) void {
++                glue.encodeMatvec(p, enc, .{ .buf = xb }, .{ .buf = wb }, .{ .buf = yb }, n, o, k);
++            }
++        }.f, .{ &g, x, w, y, rows, sh[0], sh[1] });
++        const mb = @as(f64, @floatFromInt(m.word_count * 4)) / 1e6;
++        std.debug.print("[{d}, {d}] rate {d} rows {d}: tfp6 {d:.1} us ({d:.0} GB/s), bf16 {d:.1} us\n", .{ sh[0], sh[1], sh[2], rows, us, mb / us * 1e3, bf });
++    };
++}
+diff --git a/zig/src/families/mistral5/metal_tfq_test.zig b/zig/src/families/mistral5/metal_tfq_test.zig
+new file mode 100644
+index 000000000..621cfa7be
+--- /dev/null
++++ b/zig/src/families/mistral5/metal_tfq_test.zig
+@@ -0,0 +1,434 @@
++//! Mistral 5's TFQ pack kernels on the GPU against core's normative TFP6 host matvec (f64, A16 activations).
++const std = @import("std");
++const mtl = @import("metal");
++const core = @import("core");
++const tfq = @import("metal_tfq.zig");
++const tk = @import("metal_tfq_kernels.zig");
++const glue = @import("metal_glue.zig");
++const moe = @import("metal_moe.zig");
++const config = @import("config.zig");
++const weights = @import("weights.zig");
++
++const format = core.tfq6_format;
++const testing = std.testing;
++const shared = mtl.ResourceOptions.shared;
++const row_counts = [_]u32{ 1, 2, 7, 8, 9, 16 };
++
++/// A synthetic tensor: one rate_x2, or a rate a 128-row block (`blocks`); orig 0 keeps the padded size.
++pub const Spec = struct { name: []const u8, r: u32, c: u32, rate: u32 = 0, blocks: []const u8 = &.{}, orig_r: u32 = 0, orig_c: u32 = 0, su: bool = true, sv: bool = true };
++
++fn words(s: Spec) !u64 {
++    if (s.blocks.len == 0) return format.tensorU32Words(s.r, s.c, s.rate);
++    var n: u64 = 0;
++    for (s.blocks) |r2| n += @as(u64, s.c / 128) * 256 * r2;
++    return n;
++}
++
++/// A valid TFP6 shard of `specs`: random codes, block scales near 0.02, and S_u, S_v near 1.
++fn shardBytes(a: std.mem.Allocator, rng: std.Random, specs: []const Spec) ![]u8 {
++    const n = specs.len;
++    const metas = try a.alloc(format.Tfp6TensorMeta, n);
++    var sc: u64 = 0;
++    var vec: u64 = 0;
++    var w: u64 = 0;
++    for (specs, metas) |s, *m| {
++        m.* = std.mem.zeroes(format.Tfp6TensorMeta);
++        @memcpy(m.name[0..s.name.len], s.name);
++        m.* = .{ .name = m.name, .r = s.r, .c = s.c, .orig_r = s.orig_r, .orig_c = s.orig_c, .rate_x2 = s.rate, .flags = 0, .sc_off = @intCast(sc), .su_off = format.no_vec, .sv_off = format.no_vec, .snr_db = 20, .word_off = w, .word_count = try words(s), .weight_xxh64 = 0, .block_meta_off = 0 };
++        if (s.su) {
++            m.flags |= format.flag_has_su;
++            m.su_off = @intCast(vec);
++            vec += std.mem.alignForward(u64, s.c, 4);
++        }
++        if (s.sv) {
++            m.flags |= format.flag_has_sv;
++            m.sv_off = @intCast(vec);
++            vec += std.mem.alignForward(u64, s.r, 4);
++        }
++        sc += format.matScales(s.r, s.c);
++        w += m.word_count;
++    }
++    const off_scales = format.alignUp16k(64 + n * 128);
++    const off_su_sv = format.alignUp16k(off_scales + sc * 2);
++    var bm = format.alignUp8(off_su_sv + vec * 2);
++    for (specs, metas) |s, *m| if (s.blocks.len > 0) {
++        m.flags |= format.flag_per_rowblk_rate;
++        m.rate_x2 = 0;
++        m.block_meta_off = bm;
++        bm += format.rowblkMetaBytes(s.r / 128);
++    };
++    const off_weights = format.alignUp16k(bm);
++    const out = try a.alloc(u8, @intCast(format.alignUp16k(off_weights + w * 4)));
++    @memset(out, 0);
++    const h: format.Tfp6Header = .{ .magic = format.magic_tfp6, .version = format.format_version, .num_tensors = @intCast(n), .flags = 0, .off_meta = 64, .off_scales = off_scales, .off_su_sv = off_su_sv, .off_weights = off_weights, .total_scale_halfs = sc, .total_weight_words = w };
++    @memcpy(out[0..64], std.mem.asBytes(&h));
++    for (std.mem.bytesAsSlice(u16, out[@intCast(off_scales)..][0..@intCast(sc * 2)])) |*v| v.* = @bitCast(@as(f16, @floatCast(0.01 + 0.02 * rng.float(f32))));
++    for (std.mem.bytesAsSlice(u16, out[@intCast(off_su_sv)..][0..@intCast(vec * 2)])) |*v| v.* = @bitCast(@as(f16, @floatCast(0.8 + 0.4 * rng.float(f32))));
++    rng.bytes(out[@intCast(off_weights)..][0..@intCast(w * 4)]);
++    for (specs, metas, 0..) |s, *m, i| {
++        if (s.blocks.len > 0) {
++            const nbr = s.r / 128;
++            const at: usize = @intCast(m.block_meta_off);
++            @memcpy(out[at..][0..nbr], s.blocks);
++            const offs = std.mem.bytesAsSlice(u64, out[at + @as(usize, @intCast(format.alignUp8(nbr))) ..][0 .. (nbr + 1) * 8]);
++            offs[0] = 0;
++            for (s.blocks, 0..) |r2, br| offs[br + 1] = offs[br] + @as(u64, s.c / 128) * 256 * r2;
++        }
++        const start: usize = @intCast(off_weights + m.word_off * 4);
++        m.weight_xxh64 = std.hash.XxHash64.hash(0, out[start..][0..@intCast(m.word_count * 4)]);
++        @memcpy(out[64 + i * 128 ..][0..128], std.mem.asBytes(m));
++    }
++    return out;
++}
++
++/// `specs` written to a file in `tmp`, opened (validated) and bound as the loader does.
++pub fn shardFile(a: std.mem.Allocator, rng: std.Random, tmp: *testing.TmpDir, name: []const u8, specs: []const Spec, device: mtl.Device) !tfq.Shard {
++    try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = try shardBytes(a, rng, specs) });
++    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
++    var s = try tfq.Shard.open(testing.io, try std.fs.path.join(a, &.{ dir, name }));
++    errdefer s.close(testing.io);
++    try s.bind(device);
++    return s;
++}
++
++/// y [m.r] = W x for x [m.c] (zero past orig_c), by core's normative A16 matvec a row block at a time when mixed.
++fn hostMatvec(view: format.Tfp6Shard, m: tfq.Meta, x: []const f32, y: []f64) !void {
++    const w = view.tensorWords(m);
++    const sc = view.tensorScales(m);
++    const su = view.tensorSu(m);
++    const sv = view.tensorSv(m);
++    const bm = view.rowblkMeta(m) orelse return format.matvecRef(w, sc, m.r, m.c, m.rate_x2, su, sv, x, false, y);
++    const nbc = m.c / 128;
++    for (bm.rates, 0..) |r2, br| {
++        const svb = if (sv) |v| v[br * 128 ..] else null;
++        try format.matvecRef(w[@intCast(bm.word_offs[br])..], sc[br * nbc ..], 128, m.c, r2, su, svb, x, false, y[br * 128 ..][0..128]);
++    }
++}
++
++fn toBf16(v: f32) u16 {
++    const u: u32 = @bitCast(v);
++    return @truncate((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
++}
++
++fn fromBf16(b: u16) f32 {
++    return @bitCast(@as(u32, b) << 16);
++}
++
++/// Largest |got - want| over the largest |want|.
++fn relErr(got: []const f32, want: []const f64) f64 {
++    var e: f64 = 0;
++    var top: f64 = 1e-30;
++    for (got, want) |g, w| {
++        e = @max(e, @abs(@as(f64, g) - w));
++        top = @max(top, @abs(w));
++    }
++    return e / top;
++}
++
++pub const Rig = struct {
++    device: mtl.Device,
++    queue: mtl.Queue,
++    p: tk.Pipelines,
++
++    pub fn init() !Rig {
++        const device = mtl.Device.init() catch return error.SkipZigTest;
++        errdefer device.deinit();
++        const queue = try device.queue();
++        errdefer queue.deinit();
++        return .{ .device = device, .queue = queue, .p = try tk.Pipelines.load(device) };
++    }
++
++    pub fn deinit(r: *Rig) void {
++        r.p.deinit();
++        r.queue.deinit();
++        r.device.deinit();
++    }
++
++    pub fn buffer(r: *Rig, n: usize) !mtl.Buffer {
++        const b = try r.device.buffer(@max(n, 16), shared);
++        @memset(b.slice(u8, @max(n, 16)), 0);
++        return b;
++    }
++
++    pub fn begin(r: *Rig) struct { mtl.CommandBuffer, mtl.ComputeEncoder } {
++        const cb = r.queue.commandBuffer();
++        return .{ cb, cb.compute(.serial) };
++    }
++
++    pub fn end(_: *Rig, cb: mtl.CommandBuffer, enc: mtl.ComputeEncoder) !void {
++        enc.end();
++        cb.commit();
++        cb.wait();
++        if (cb.failure()) |_| return error.GpuFailed;
++    }
++};
++
++/// Every tensor of `s` at each row count and both output types against hostMatvec; returns the worst error seen.
++fn checkDense(r: *Rig, a: std.mem.Allocator, rng: std.Random, s: *const tfq.Shard, counts: []const u32) !f64 {
++    var worst: f64 = 0;
++    for (s.view.metas) |*m| {
++        const n = m.origR();
++        const k = m.origC();
++        const ldx = k + 8;
++        const ldy = n + 4;
++        const x = try r.buffer(16 * ldx * 2);
++        defer x.deinit();
++        const xrot = try r.buffer(16 * m.c * 4);
++        defer xrot.deinit();
++        const y = try r.buffer(16 * ldy * 4 + 16);
++        defer y.deinit();
++        const xs = x.slice(u16, 16 * ldx);
++        for (xs) |*v| v.* = toBf16(rng.float(f32) * 2 - 1);
++        const want = try a.alloc(f64, 16 * m.r);
++        const xf = try a.alloc(f32, m.c);
++        for (0..std.mem.max(u32, counts)) |row| {
++            @memset(xf, 0);
++            for (xf[0..k], xs[row * ldx ..][0..k]) |*f, b| f.* = fromBf16(b);
++            try hostMatvec(s.view, m, xf, want[row * m.r ..][0..m.r]);
++        }
++        for (counts) |rows| for ([2]tk.Out{ .bf16, .f32 }) |out| {
++            const size: usize = if (out == .bf16) 2 else 4;
++            @memset(y.slice(u8, 16 * ldy * 4 + 16), 0xFF);
++            const cb, const enc = r.begin();
++            const b: tk.Linear = .{ .x = .{ .buf = x }, .ldx = ldx, .xrot = .{ .buf = xrot }, .y = .{ .buf = y, .off = 2 * size }, .ldy = ldy, .out = out };
++            tk.encodeLinear(&r.p, enc, s, m, b, rows);
++            try r.end(cb, enc);
++            const got = try a.alloc(f32, n);
++            for (0..rows) |row| {
++                const at = (2 + row * ldy) * size;
++                const bytes = y.slice(u8, 16 * ldy * 4 + 16)[at..];
++                for (got, 0..) |*g, i| g.* = if (out == .bf16) fromBf16(std.mem.bytesAsSlice(u16, bytes[0 .. n * 2])[i]) else std.mem.bytesAsSlice(f32, bytes[0 .. n * 4])[i];
++                const e = relErr(got, want[row * m.r ..][0..n]);
++                if (e > @as(f64, if (out == .bf16) 8e-3 else 1e-4)) {
++                    std.debug.print("{s} rows {d} row {d} {t}: relative error {e}\n", .{ m.nameSlice(), rows, row, out, e });
++                    return error.TestUnexpectedResult;
++                }
++                worst = @max(worst, e);
++                // The column just past the last output keeps its sentinel.
++                if (n < ldy) try testing.expectEqual(@as(u8, 0xFF), bytes[n * size]);
++            }
++        };
++    }
++    return worst;
++}
++
++test "mistral5 tfq: dense TFP6 matvecs at every rate build, padded and mixed, against the host reference" {
++    var r = try Rig.init();
++    defer r.deinit();
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var prng = std.Random.DefaultPrng.init(61);
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const specs = [_]Spec{
++        .{ .name = "r8", .r = 384, .c = 3072, .rate = 8 },
++        .{ .name = "r6", .r = 256, .c = 512, .rate = 6, .sv = false },
++        .{ .name = "r7", .r = 128, .c = 768, .rate = 7, .su = false },
++        .{ .name = "r12", .r = 256, .c = 384, .rate = 12 },
++        .{ .name = "r3", .r = 128, .c = 256, .rate = 3, .su = false, .sv = false },
++        .{ .name = "padded", .r = 256, .c = 384, .rate = 9, .orig_r = 200, .orig_c = 300 },
++        .{ .name = "mixed", .r = 384, .c = 256, .blocks = &.{ 5, 12, 8 } },
++    };
++    var s = try shardFile(a, prng.random(), &tmp, "dense.tffp6", &specs, r.device);
++    defer s.close(testing.io);
++    _ = try checkDense(&r, a, prng.random(), &s, &row_counts);
++}
++
++/// Distinct ids < experts for each row's picks, and positive weights.
++fn picks(rng: std.Random, ids: []u32, w: []f32, topk: usize, experts: u32) void {
++    var row: usize = 0;
++    while (row * topk < ids.len) : (row += 1) {
++        const ri = ids[row * topk ..][0..topk];
++        for (ri, 0..) |*id, j| {
++            while (true) {
++                id.* = rng.uintLessThan(u32, experts);
++                if (std.mem.indexOfScalar(u32, ri[0..j], id.*) == null) break;
++            }
++        }
++        for (w[row * topk ..][0..topk]) |*v| v.* = 0.05 + 0.2 * rng.float(f32);
++    }
++}
++
++test "mistral5 tfq: routed experts (spread, up, clamped squared ReLU, down, weighted sum) against the host reference" {
++    var r = try Rig.init();
++    defer r.deinit();
++    var g = try glue.Pipelines.load(r.device);
++    defer g.deinit();
++    var mp = try moe.Pipelines.load(r.device);
++    defer mp.deinit();
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var prng = std.Random.DefaultPrng.init(62);
++    const rng = prng.random();
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const E = 12;
++    const H = moe.hidden;
++    const L = moe.latent;
++    const K = moe.topk;
++    var specs: [2 * E]Spec = undefined;
++    const rate_list = [_]u32{ 5, 6, 7, 8, 12, 4 };
++    for (0..E) |e| {
++        const rate = rate_list[e % rate_list.len];
++        specs[2 * e] = .{ .name = try std.fmt.allocPrint(a, "e{d:0>3}.up", .{e}), .r = H, .c = L, .rate = rate };
++        specs[2 * e + 1] = .{ .name = try std.fmt.allocPrint(a, "e{d:0>3}.down", .{e}), .r = L, .c = H, .rate = rate };
++    }
++    specs[2 * 3 + 1] = .{ .name = "e003.down", .r = L, .c = H, .blocks = &.{ 6, 8, 5, 7, 12, 3 } };
++    var s = try shardFile(a, rng, &tmp, "moe_L01.tffp6", &specs, r.device);
++    defer s.close(testing.io);
++    const descs = try r.buffer(2 * E * @sizeOf(tfq.ExpertDesc));
++    defer descs.deinit();
++    const d = descs.slice(tfq.ExpertDesc, 2 * E);
++    for (0..E) |e| {
++        const ud = try tfq.expert(s.view, e, H, L);
++        d[e] = try tfq.descriptor(ud[0]);
++        d[E + e] = try tfq.descriptor(ud[1]);
++    }
++    const ex: tk.Experts = .{ .shard = &s, .descs = descs, .experts = E };
++    for ([_]u32{ 1, 3 }) |rows| {
++        const bufs = .{ try r.buffer(rows * L * 2), try r.buffer(rows * K * L * 2), try r.buffer(rows * K * 4), try r.buffer(rows * K * 4), try r.buffer(rows * K * H * 2), try r.buffer(rows * K * L * 4), try r.buffer(rows * L * 2) };
++        defer inline for (bufs) |b| b.deinit();
++        const x, const rr, const ids, const wts, const act, const y, const out = bufs;
++        for (x.slice(u16, rows * L)) |*v| v.* = toBf16(rng.float(f32) * 2 - 1);
++        picks(rng, ids.slice(u32, rows * K), wts.slice(f32, rows * K), K, E);
++        const cb, const enc = r.begin();
++        tk.encodeSpread(&r.p, enc, .{ .buf = x }, .{ .buf = rr }, rows, K, L);
++        tk.encodeExperts(&r.p, enc, ex, true, .{ .x = .{ .buf = rr }, .ids = .{ .buf = ids }, .out = .{ .buf = act }, .rows = rows, .topk = K }, H, L);
++        glue.encodeRelu2(&g, enc, .{ .buf = act }, .{ .buf = act }, rows * K, H);
++        tk.encodeExperts(&r.p, enc, ex, false, .{ .x = .{ .buf = act }, .ids = .{ .buf = ids }, .out = .{ .buf = y }, .rows = rows, .topk = K }, L, H);
++        moe.encodeCombine(&mp, enc, .{ .buf = y }, .{ .buf = wts }, .{ .buf = out }, rows);
++        try r.end(cb, enc);
++        // Host: h = W1 r, rounded to bf16 as the kernel stores it; a = bf16(relu(16 tanh(h / 16))^2); sum of w W2 a.
++        const xf = try a.alloc(f32, L);
++        const h = try a.alloc(f64, H);
++        const af = try a.alloc(f32, H);
++        const yk = try a.alloc(f64, L);
++        const want = try a.alloc(f64, L);
++        const got = try a.alloc(f32, L);
++        for (0..rows) |row| {
++            for (xf, x.slice(u16, rows * L)[row * L ..][0..L]) |*f, b| f.* = fromBf16(b);
++            @memset(want, 0);
++            for (0..K) |j| {
++                const e = ids.slice(u32, rows * K)[row * K + j];
++                const ud = try tfq.expert(s.view, e, H, L);
++                try hostMatvec(s.view, ud[0], xf, h);
++                for (af, h) |*v, hv| {
++                    const c = @max(16 * std.math.tanh(fromBf16(toBf16(@floatCast(hv))) / 16), 0);
++                    v.* = fromBf16(toBf16(c * c));
++                }
++                try hostMatvec(s.view, ud[1], af, yk);
++                for (want, yk) |*o, v| o.* += wts.slice(f32, rows * K)[row * K + j] * v;
++            }
++            for (got, out.slice(u16, rows * L)[row * L ..][0..L]) |*f, b| f.* = fromBf16(b);
++            const e = relErr(got, want);
++            if (e > 1e-2) {
++                std.debug.print("experts rows {d} row {d}: relative error {e}\n", .{ rows, row, e });
++                return error.TestUnexpectedResult;
++            }
++        }
++    }
++}
++
++// Unset TF_M5_TFQ_PACK skips: every dense TFP6 tensor and each layer's experts in a (tiny) pack's shards.
++test "mistral5 tfq: a pack's own TFP6 shards against the host reference" {
++    const dir = testing.environ.getPosix("TF_M5_TFQ_PACK") orelse return error.SkipZigTest;
++    var r = try Rig.init();
++    defer r.deinit();
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var prng = std.Random.DefaultPrng.init(63);
++    const rng = prng.random();
++    var d = try std.Io.Dir.cwd().openDir(testing.io, dir, .{ .iterate = true });
++    defer d.close(testing.io);
++    var it = d.iterate();
++    var seen: usize = 0;
++    while (try it.next(testing.io)) |entry| {
++        if (!std.mem.endsWith(u8, entry.name, ".tffp6")) continue;
++        var s = try tfq.Shard.open(testing.io, try std.fs.path.join(a, &.{ dir, entry.name }));
++        defer s.close(testing.io);
++        try s.bind(r.device);
++        for (s.view.metas) |*m| try testing.expect(tfq.supported(m));
++        if (tfq.moeLayer(entry.name) == null) {
++            const worst = try checkDense(&r, a, rng, &s, &.{ 1, 5 });
++            std.debug.print("{s}: {d} dense tensors, worst relative error {e}\n", .{ entry.name, s.view.metas.len, worst });
++        } else try checkExperts(&r, a, rng, &s);
++        seen += 1;
++    }
++    try testing.expect(seen > 0);
++    try loadsAsPack(a, dir);
++}
++
++/// The loader's view of a full-size pack: every projection the forward runs is TFP6, and every MoE's experts.
++fn loadsAsPack(a: std.mem.Allocator, dir: []const u8) !void {
++    var why: []const u8 = "";
++    errdefer std.debug.print("{s}\n", .{why});
++    const c = config.Config.read(a, testing.io, dir, &why) catch |e| switch (e) {
++        error.UnsupportedMistral5Geometry => return std.debug.print("loader not checked: {s}\n", .{why}),
++        else => return e,
++    };
++    const pack = (try tfq.Pack.open(testing.allocator, testing.io, dir, &c, a, &why)).?;
++    defer pack.close();
++    var w = try weights.openWith(testing.allocator, testing.io, dir, &c, &pack.names, a, &why);
++    defer w.deinit();
++    try testing.expect(w.output.tfp6 != null);
++    for (w.sublayers) |sl| try testing.expect(switch (sl.part) {
++        .gdp => |g| g.q.tfp6 != null and g.k.tfp6 != null and g.v.tfp6 != null and g.gate.tfp6 != null and g.out.tfp6 != null,
++        .attention => |x| x.q.tfp6 != null and x.out.tfp6 != null and x.indexer.q.tfp6 != null and x.indexer.k.tfp6 != null,
++        .moe => |e| e.tfp6 != null and e.experts.len == 0 and e.up.tfp6 != null and e.down.tfp6 != null and e.shared_up.tfp6 != null,
++        .dense => |d| d.up.tfp6 != null and d.down.tfp6 != null,
++    });
++    try testing.expect(w.mtp.?.moe.tfp6 != null);
++}
++
++/// Each expert's up and down of a layer shard, two picks a row over two rows, against hostMatvec.
++fn checkExperts(r: *Rig, a: std.mem.Allocator, rng: std.Random, s: *const tfq.Shard) !void {
++    const E: u32 = @intCast(s.view.metas.len / 2);
++    const H = s.view.find("e000.up").?.r;
++    const L = s.view.find("e000.up").?.c;
++    const descs = try r.buffer(2 * E * @sizeOf(tfq.ExpertDesc));
++    defer descs.deinit();
++    const d = descs.slice(tfq.ExpertDesc, 2 * E);
++    for (0..E) |e| {
++        const ud = try tfq.expert(s.view, e, H, L);
++        d[e] = try tfq.descriptor(ud[0]);
++        d[E + e] = try tfq.descriptor(ud[1]);
++    }
++    const ex: tk.Experts = .{ .shard = s, .descs = descs, .experts = E };
++    const K: u32 = @min(E, 2);
++    const rows: u32 = 2;
++    for ([2]bool{ true, false }) |up| {
++        const n = if (up) H else L;
++        const k = if (up) L else H;
++        const x = try r.buffer(rows * K * k * 2);
++        defer x.deinit();
++        const ids = try r.buffer(rows * K * 4);
++        defer ids.deinit();
++        const y = try r.buffer(rows * K * n * 4);
++        defer y.deinit();
++        for (x.slice(u16, rows * K * k)) |*v| v.* = toBf16(rng.float(f32) * 2 - 1);
++        const w = try a.alloc(f32, rows * K);
++        picks(rng, ids.slice(u32, rows * K), w, K, E);
++        const cb, const enc = r.begin();
++        tk.encodeExperts(&r.p, enc, ex, up, .{ .x = .{ .buf = x }, .ids = .{ .buf = ids }, .out = .{ .buf = y }, .rows = rows, .topk = K }, n, k);
++        try r.end(cb, enc);
++        const xf = try a.alloc(f32, k);
++        const want = try a.alloc(f64, n);
++        const got = try a.alloc(f32, n);
++        for (0..rows * K) |pick| {
++            for (xf, x.slice(u16, rows * K * k)[pick * k ..][0..k]) |*f, b| f.* = fromBf16(b);
++            const ud = try tfq.expert(s.view, ids.slice(u32, rows * K)[pick], H, L);
++            try hostMatvec(s.view, if (up) ud[0] else ud[1], xf, want);
++            // up writes bf16, down f32
++            for (got, 0..) |*g, i| g.* = if (up) fromBf16(y.slice(u16, rows * K * n)[pick * n + i]) else y.slice(f32, rows * K * n)[pick * n + i];
++            const e = relErr(got, want);
++            if (e > @as(f64, if (up) 8e-3 else 1e-4)) {
++                std.debug.print("expert {d} {s}: relative error {e}\n", .{ ids.slice(u32, rows * K)[pick], if (up) "up" else "down", e });
++                return error.TestUnexpectedResult;
++            }
++        }
++    }
++    std.debug.print("{d} experts [{d}, {d}] checked\n", .{ E, H, L });
++}

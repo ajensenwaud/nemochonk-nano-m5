@@ -1,0 +1,503 @@
+From 537d91e23eeb6da81a0eb68580041819f18751ab Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:21:29 +1100
+Subject: [PATCH 26/47] mistral5: roll a verify window back to a kept prefix
+
+- GDP conv and recurrence store each row's state in window frames when asked.
+- State.keep(n): caches by position; conv and recurrent state restored by a blit before the next call.
+- Forward.window: a step of up to 4 rows with frames.
+- Tests: frames against row-by-row kernels; 4 rows kept to n then steps equal n rows then steps, bit for bit.
+---
+ zig/kernels/metal/mistral5/gdp.metal          | 27 +++++--
+ zig/src/families/mistral5/metal_forward.zig   | 27 ++++++-
+ zig/src/families/mistral5/metal_gdp.zig       | 16 +++--
+ zig/src/families/mistral5/metal_gdp_test.zig  | 56 +++++++++++++--
+ zig/src/families/mistral5/metal_lane.zig      |  3 +-
+ zig/src/families/mistral5/metal_state.zig     | 72 +++++++++++++++++--
+ .../families/mistral5/metal_window_test.zig   | 47 ++++++++++++
+ 7 files changed, 222 insertions(+), 26 deletions(-)
+
+diff --git a/zig/kernels/metal/mistral5/gdp.metal b/zig/kernels/metal/mistral5/gdp.metal
+index 0b346b613..e82c031d9 100644
+--- a/zig/kernels/metal/mistral5/gdp.metal
++++ b/zig/kernels/metal/mistral5/gdp.metal
+@@ -28,11 +28,13 @@ inline float m5_softplus(float x) {
+ }
+ 
+ // G3: a thread a channel; out = silu(sum_i w[c, i] * seq[t + i]) over seq = the 3 kept inputs then the rows.
+-struct m5_conv_args { uint rows, ldx; };
++// With stride > 0, the state after row r < rows - 1 also goes to snaps + r * stride (a verify window's frames).
++struct m5_conv_args { uint rows, ldx, stride; };
+ [[kernel]] void m5_gdp_conv(const device bfloat* x [[buffer(0)]], const device bfloat* wq [[buffer(1)]],
+                             const device bfloat* wk [[buffer(2)]], const device bfloat* wv [[buffer(3)]],
+                             device bfloat* state [[buffer(4)]], device bfloat* y [[buffer(5)]],
+-                            constant m5_conv_args& p [[buffer(6)]], uint c [[thread_position_in_grid]]) {
++                            constant m5_conv_args& p [[buffer(6)]], device bfloat* snaps [[buffer(7)]],
++                            uint c [[thread_position_in_grid]]) {
+   if (c >= C) return;
+   // The checkpoint's q, k and v conv weights, each [its channels, TAPS], the last tap on the current token.
+   const device bfloat* w = c < QW ? wq + c * TAPS : c < QW + KW ? wk + (c - QW) * TAPS : wv + (c - QW - KW) * TAPS;
+@@ -45,6 +47,12 @@ struct m5_conv_args { uint rows, ldx; };
+     s0 = s1;
+     s1 = s2;
+     s2 = xr;
++    if (p.stride > 0 && r + 1 < p.rows) {
++      device bfloat* f = snaps + size_t(r) * p.stride;
++      f[c] = static_cast<bfloat>(s0);
++      f[C + c] = static_cast<bfloat>(s1);
++      f[2 * C + c] = static_cast<bfloat>(s2);
++    }
+   }
+   // The kept inputs were bf16 values, so these stores are exact.
+   state[c] = static_cast<bfloat>(s0);
+@@ -80,12 +88,14 @@ inline void m5_l2(const device bfloat* src, uint lane, thread float (&out)[4]) {
+ }
+ 
+ // G7: value rows never mix, so a simdgroup runs VPS rows of head tg.y alone, a lane holding 4 key columns of each.
++// With stride > 0, the state after row r < rows - 1 also goes to snaps + r * stride, as the conv's.
++struct m5_recur_args { uint rows, stride; };
+ [[kernel]] void m5_gdp_recur(const device bfloat* qkv [[buffer(0)]], const device float* g [[buffer(1)]],
+                              const device float* b [[buffer(2)]], device float* state [[buffer(3)]],
+-                             device bfloat* o [[buffer(4)]], constant uint& rows [[buffer(5)]],
+-                             uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+-                             uint lane [[thread_index_in_simdgroup]]) {
+-  const uint head = tg.y, v0 = (tg.x * SGS + sg) * VPS;
++                             device bfloat* o [[buffer(4)]], constant m5_recur_args& p [[buffer(5)]],
++                             device float* snaps [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
++                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  const uint rows = p.rows, head = tg.y, v0 = (tg.x * SGS + sg) * VPS;
+   device float* s = state + (size_t(head) * DV + v0) * DK;
+   float st[VPS][4];
+   for (uint v = 0; v < VPS; v++)
+@@ -116,6 +126,11 @@ inline void m5_l2(const device bfloat* src, uint lane, thread float (&out)[4]) {
+       const float out = simd_sum(dot);
+       if (lane == 0) o[size_t(r) * H * DV + head * DV + v0 + v] = static_cast<bfloat>(out);
+     }
++    if (p.stride > 0 && r + 1 < rows) {
++      device float* f = snaps + size_t(r) * p.stride + (size_t(head) * DV + v0) * DK;
++      for (uint v = 0; v < VPS; v++)
++        for (uint i = 0; i < 4; i++) f[v * DK + lane + 32 * i] = st[v][i];
++    }
+   }
+   for (uint v = 0; v < VPS; v++)
+     for (uint i = 0; i < 4; i++) s[v * DK + lane + 32 * i] = st[v][i];
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+index 1781bd5af..f478b4ea8 100644
+--- a/zig/src/families/mistral5/metal_forward.zig
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -9,7 +9,8 @@ const mqa = @import("metal_mqa.zig");
+ const moe = @import("metal_moe.zig");
+ const glue = @import("metal_glue.zig");
+ const tk = @import("metal_tfq_kernels.zig");
+-const State = @import("metal_state.zig").State;
++const state = @import("metal_state.zig");
++const State = state.State;
+ 
+ const Ref = model.Ref;
+ const as = model.as;
+@@ -149,6 +150,8 @@ pub const Forward = struct {
+     /// The call's command buffer and encoder; a profiled stage swaps them.
+     cb: mtl.CommandBuffer = undefined,
+     enc: mtl.ComputeEncoder = undefined,
++    /// Whether this call keeps each row's GDP state for `State.keep` (a verify window).
++    framing: bool = false,
+ 
+     pub fn init(m: *const model.Model, st: *State) !Forward {
+         const xrot_k: u32 = if (m.pack) |p| p.max_k else 0;
+@@ -178,10 +181,22 @@ pub const Forward = struct {
+         return x.slice(T, x.length() / @sizeOf(T));
+     }
+ 
++    /// `step` for a verify window: each row's GDP state is kept, so `State.keep` can roll back to any prefix.
++    pub fn window(f: *Forward, ids: []const u32) !Out {
++        if (ids.len > state.max_window) return error.Mistral5WindowTooWide;
++        const start = f.st.pos;
++        f.framing = true;
++        defer f.framing = false;
++        const out = try f.step(ids);
++        f.st.last = .{ .start = start, .rows = @intCast(ids.len) };
++        return out;
++    }
++
+     /// Runs `ids` after the stream's tokens: fp32 logits [rows, vocab] and greedy ids [rows]; advances the position.
+     pub fn step(f: *Forward, ids: []const u32) !Out {
+         const rows: u32 = @intCast(ids.len);
+         try f.fits(rows);
++        f.st.last = null;
+         @memcpy(f.host(u32, .ids)[0..rows], ids);
+         const m = f.m;
+         f.begin();
+@@ -240,6 +255,7 @@ pub const Forward = struct {
+ 
+     fn begin(f: *Forward) void {
+         f.cb = f.m.queue.commandBuffer();
++        f.st.encodeRestore(f.cb);
+         f.enc = f.cb.compute(.serial);
+         moe.useWeights(f.enc, f.m.shards);
+     }
+@@ -376,12 +392,12 @@ pub const Forward = struct {
+             .k = as(gdp.At, try m.ref(g.k_conv)),
+             .v = as(gdp.At, try m.ref(g.v_conv)),
+         };
+-        gdp.encodeConv(p, enc, at(proj, 0), gdp_ld, conv, as(gdp.At, f.st.convAt(gi)), as(gdp.At, f.ref(.conv)), rows);
++        gdp.encodeConv(p, enc, at(proj, 0), gdp_ld, conv, as(gdp.At, f.st.convAt(gi)), as(gdp.At, f.ref(.conv)), rows, f.frames(.conv, gi));
+         const a_log = as(gdp.At, try m.ref(g.a_log));
+         const dt_bias = as(gdp.At, try m.ref(g.dt_bias));
+         const gb = .{ as(gdp.At, f.ref(.g)), as(gdp.At, f.ref(.b)) };
+         gdp.encodePrep(p, enc, at(proj, gdp_decay), gdp_ld, at(proj, gdp_beta), gdp_ld, a_log, dt_bias, gb[0], gb[1], rows);
+-        gdp.encodeRecur(p, enc, as(gdp.At, f.ref(.conv)), gb[0], gb[1], as(gdp.At, f.st.recAt(gi)), as(gdp.At, f.ref(.o)), rows);
++        gdp.encodeRecur(p, enc, as(gdp.At, f.ref(.conv)), gb[0], gb[1], as(gdp.At, f.st.recAt(gi)), as(gdp.At, f.ref(.o)), rows, f.frames(.rec, gi));
+         const o_norm = as(gdp.At, try m.ref(g.out_norm));
+         gdp.encodeGatedNorm(p, enc, as(gdp.At, f.ref(.o)), at(proj, gdp_gate), gdp_ld, o_norm, as(gdp.At, f.ref(.y)), rows);
+         enc = try f.stage("gdp.core");
+@@ -389,6 +405,11 @@ pub const Forward = struct {
+         _ = try f.stage("gdp.out");
+     }
+ 
++    fn frames(f: *const Forward, which: enum { conv, rec }, gi: usize) ?gdp.Frames {
++        if (!f.framing) return null;
++        return if (which == .conv) f.st.convFrames(gi) else f.st.recFrames(gi);
++    }
++
+     /// Section 5: A1 and the indexer's projections by matvec; norms, cache, scores, top-k and A4 by the MQA kernels.
+     fn mqaMixer(f: *Forward, a: *const weights.Attention, ai: usize, rows: u32) !void {
+         const m = f.m;
+diff --git a/zig/src/families/mistral5/metal_gdp.zig b/zig/src/families/mistral5/metal_gdp.zig
+index d2baeb03c..826499d38 100644
+--- a/zig/src/families/mistral5/metal_gdp.zig
++++ b/zig/src/families/mistral5/metal_gdp.zig
+@@ -67,8 +67,11 @@ pub const At = struct { buf: mtl.Buffer, off: usize = 0 };
+ /// The q, k and v conv weights as the checkpoint ships them: [3072, 4], [9216, 4], [4608, 4] bf16.
+ pub const ConvWeights = struct { q: At, k: At, v: At };
+ 
++/// A verify window's state frames: the state after row r < rows - 1 lands at `at` + r * `stride` elements.
++pub const Frames = struct { at: At, stride: u32 };
++
+ /// G3: x [rows, ldx] bf16 (q|k|v first), state [3, channels] bf16 in place -> y [rows, channels] bf16.
+-pub fn encodeConv(p: *const Pipelines, enc: mtl.ComputeEncoder, x: At, ldx: u32, w: ConvWeights, state: At, y: At, rows: u32) void {
++pub fn encodeConv(p: *const Pipelines, enc: mtl.ComputeEncoder, x: At, ldx: u32, w: ConvWeights, state: At, y: At, rows: u32, frames: ?Frames) void {
+     std.debug.assert(rows >= 1 and ldx >= channels);
+     enc.setPipeline(p.conv);
+     enc.setBuffer(x.buf, x.off, 0);
+@@ -77,7 +80,10 @@ pub fn encodeConv(p: *const Pipelines, enc: mtl.ComputeEncoder, x: At, ldx: u32,
+     enc.setBuffer(w.v.buf, w.v.off, 3);
+     enc.setBuffer(state.buf, state.off, 4);
+     enc.setBuffer(y.buf, y.off, 5);
+-    enc.setValue([2]u32{ rows, ldx }, 6);
++    enc.setValue([3]u32{ rows, ldx, if (frames) |f| f.stride else 0 }, 6);
++    // without frames the kernel never writes slot 7; the state fills it so every slot is bound
++    const snaps = if (frames) |f| f.at else state;
++    enc.setBuffer(snaps.buf, snaps.off, 7);
+     enc.dispatchThreads(mtl.Size.of(channels, 1, 1), mtl.Size.of(256, 1, 1));
+ }
+ 
+@@ -108,7 +114,7 @@ pub fn encodePrep(
+ }
+ 
+ /// G7: qkv [rows, channels] bf16, g [rows, 24], b [rows, 72] f32, state [24, 64, 128] f32 in place, o [rows, 1536].
+-pub fn encodeRecur(p: *const Pipelines, enc: mtl.ComputeEncoder, qkv: At, g: At, b: At, state: At, o: At, rows: u32) void {
++pub fn encodeRecur(p: *const Pipelines, enc: mtl.ComputeEncoder, qkv: At, g: At, b: At, state: At, o: At, rows: u32, frames: ?Frames) void {
+     std.debug.assert(rows >= 1);
+     enc.setPipeline(p.recur);
+     enc.setBuffer(qkv.buf, qkv.off, 0);
+@@ -116,7 +122,9 @@ pub fn encodeRecur(p: *const Pipelines, enc: mtl.ComputeEncoder, qkv: At, g: At,
+     enc.setBuffer(b.buf, b.off, 2);
+     enc.setBuffer(state.buf, state.off, 3);
+     enc.setBuffer(o.buf, o.off, 4);
+-    enc.setValue(rows, 5);
++    enc.setValue([2]u32{ rows, if (frames) |f| f.stride else 0 }, 5);
++    const snaps = if (frames) |f| f.at else state;
++    enc.setBuffer(snaps.buf, snaps.off, 6);
+     enc.dispatchGroups(mtl.Size.of(v_dim / (vps * sgs), heads, 1), mtl.Size.of(32 * sgs, 1, 1));
+ }
+ 
+diff --git a/zig/src/families/mistral5/metal_gdp_test.zig b/zig/src/families/mistral5/metal_gdp_test.zig
+index 909cd96cc..5c62330eb 100644
+--- a/zig/src/families/mistral5/metal_gdp_test.zig
++++ b/zig/src/families/mistral5/metal_gdp_test.zig
+@@ -132,7 +132,7 @@ test "mistral5 metal gdp: conv matches the host and keeps the last 3 inputs as s
+         defer std.testing.allocator.free(want);
+         convRef(x.slice(u16, rows * c_len), w.slice(u16, c_len * 4), want_state, want, rows);
+         const s = r.begin();
+-        gdp.encodeConv(&r.p, s.enc, at(x), c_len, stacked(w), at(state), at(y), rows);
++        gdp.encodeConv(&r.p, s.enc, at(x), c_len, stacked(w), at(state), at(y), rows, null);
+         try s.finish();
+         try expectBf16(y.slice(u16, rows * c_len), want, 1e-5);
+         try std.testing.expectEqualSlices(u16, want_state, state.slice(u16, 3 * c_len));
+@@ -160,8 +160,8 @@ test "mistral5 metal gdp: conv reads x through its row stride" {
+     noise(prng.random(), w.slice(u16, c_len * 4), -0.5, 0.5);
+     for (0..rows) |i| @memcpy(packed_x.slice(u16, rows * c_len)[i * c_len ..][0..c_len], x.slice(u16, rows * ldx)[i * ldx ..][0..c_len]);
+     const s = r.begin();
+-    gdp.encodeConv(&r.p, s.enc, at(x), ldx, stacked(w), at(states[0]), at(ys[0]), rows);
+-    gdp.encodeConv(&r.p, s.enc, at(packed_x), c_len, stacked(w), at(states[1]), at(ys[1]), rows);
++    gdp.encodeConv(&r.p, s.enc, at(x), ldx, stacked(w), at(states[0]), at(ys[0]), rows, null);
++    gdp.encodeConv(&r.p, s.enc, at(packed_x), c_len, stacked(w), at(states[1]), at(ys[1]), rows, null);
+     try s.finish();
+     try std.testing.expectEqualSlices(u16, ys[1].slice(u16, rows * c_len), ys[0].slice(u16, rows * c_len));
+     try std.testing.expectEqualSlices(u16, states[1].slice(u16, 3 * c_len), states[0].slice(u16, 3 * c_len));
+@@ -301,7 +301,7 @@ test "mistral5 metal gdp: recurrence matches the host token by token, fp32 state
+         var want_o: [max_rows * gdp.out_width]f32 = undefined;
+         recurRef(in.qkv.slice(u16, max_rows * gdp.channels), in.g.slice(f32, max_rows * gdp.heads), in.b.slice(f32, max_rows * gdp.betas), want_state, &want_o, rows);
+         const s = r.begin();
+-        gdp.encodeRecur(&r.p, s.enc, at(in.qkv), at(in.g), at(in.b), at(in.state), at(o), rows);
++        gdp.encodeRecur(&r.p, s.enc, at(in.qkv), at(in.g), at(in.b), at(in.state), at(o), rows, null);
+         try s.finish();
+         // The dots sum 128 products in another order: a few fp32 roundings of the state's scale (about 1).
+         try expectF32(in.state.slice(f32, state_len), want_state, 1e-6, 1e-6);
+@@ -319,8 +319,8 @@ test "mistral5 metal gdp: recurrence over 16 rows equals 3 rows then 13 rows, bi
+     const os = [2]mtl.Buffer{ try r.buffer(u16, max_rows * gdp.out_width), try r.buffer(u16, max_rows * gdp.out_width) };
+     defer for (os) |b| b.deinit();
+     const s = r.begin();
+-    gdp.encodeRecur(&r.p, s.enc, at(one.qkv), at(one.g), at(one.b), at(one.state), at(os[0]), max_rows);
+-    gdp.encodeRecur(&r.p, s.enc, at(split.qkv), at(split.g), at(split.b), at(split.state), at(os[1]), 3);
++    gdp.encodeRecur(&r.p, s.enc, at(one.qkv), at(one.g), at(one.b), at(one.state), at(os[0]), max_rows, null);
++    gdp.encodeRecur(&r.p, s.enc, at(split.qkv), at(split.g), at(split.b), at(split.state), at(os[1]), 3, null);
+     gdp.encodeRecur(
+         &r.p,
+         s.enc,
+@@ -330,12 +330,56 @@ test "mistral5 metal gdp: recurrence over 16 rows equals 3 rows then 13 rows, bi
+         at(split.state),
+         .{ .buf = os[1], .off = 3 * gdp.out_width * 2 },
+         max_rows - 3,
++        null,
+     );
+     try s.finish();
+     try std.testing.expectEqualSlices(f32, one.state.slice(f32, state_len), split.state.slice(f32, state_len));
+     try std.testing.expectEqualSlices(u16, os[0].slice(u16, max_rows * gdp.out_width), os[1].slice(u16, max_rows * gdp.out_width));
+ }
+ 
++test "mistral5 metal gdp: a window's frames hold the conv and recurrent states after each row but the last" {
++    var r = try Rig.init();
++    defer r.deinit();
++    const rows = 4;
++    const c_len = gdp.channels;
++    const whole = try RecurIn.init(&r, 53);
++    defer whole.deinit();
++    const steps = try RecurIn.init(&r, 53);
++    defer steps.deinit();
++    const w = try r.buffer(u16, c_len * 4);
++    defer w.deinit();
++    const conv = [2]mtl.Buffer{ try r.buffer(u16, 3 * c_len), try r.buffer(u16, 3 * c_len) };
++    defer for (conv) |b| b.deinit();
++    const y = try r.buffer(u16, max_rows * c_len);
++    defer y.deinit();
++    const o = try r.buffer(u16, max_rows * gdp.out_width);
++    defer o.deinit();
++    // frames a stride apart with a gap between them, as a state's frames hold every block
++    const conv_frames = try r.buffer(u16, (rows - 1) * 4 * c_len);
++    defer conv_frames.deinit();
++    const rec_frames = try r.buffer(f32, (rows - 1) * 2 * state_len);
++    defer rec_frames.deinit();
++    var prng = std.Random.DefaultPrng.init(59);
++    noise(prng.random(), w.slice(u16, c_len * 4), -0.5, 0.5);
++    noise(prng.random(), conv[0].slice(u16, 3 * c_len), -3, 3);
++    @memcpy(conv[1].slice(u16, 3 * c_len), conv[0].slice(u16, 3 * c_len));
++    var s = r.begin();
++    gdp.encodeConv(&r.p, s.enc, at(whole.qkv), c_len, stacked(w), at(conv[0]), at(y), rows, .{ .at = at(conv_frames), .stride = 4 * c_len });
++    gdp.encodeRecur(&r.p, s.enc, at(whole.qkv), at(whole.g), at(whole.b), at(whole.state), at(o), rows, .{ .at = at(rec_frames), .stride = 2 * state_len });
++    try s.finish();
++    for (0..rows - 1) |row| {
++        s = r.begin();
++        const q: gdp.At = .{ .buf = steps.qkv, .off = row * c_len * 2 };
++        gdp.encodeConv(&r.p, s.enc, q, c_len, stacked(w), at(conv[1]), at(y), 1, null);
++        const g: gdp.At = .{ .buf = steps.g, .off = row * gdp.heads * 4 };
++        const b: gdp.At = .{ .buf = steps.b, .off = row * gdp.betas * 4 };
++        gdp.encodeRecur(&r.p, s.enc, q, g, b, at(steps.state), at(o), 1, null);
++        try s.finish();
++        try std.testing.expectEqualSlices(u16, conv[1].slice(u16, 3 * c_len), conv_frames.slice(u16, (rows - 1) * 4 * c_len)[row * 4 * c_len ..][0 .. 3 * c_len]);
++        try std.testing.expectEqualSlices(f32, steps.state.slice(f32, state_len), rec_frames.slice(f32, (rows - 1) * 2 * state_len)[row * 2 * state_len ..][0..state_len]);
++    }
++}
++
+ test "mistral5 metal gdp: gated norm is RMSNorm of o * silu(gate) per 64-wide head" {
+     var r = try Rig.init();
+     defer r.deinit();
+diff --git a/zig/src/families/mistral5/metal_lane.zig b/zig/src/families/mistral5/metal_lane.zig
+index b3f97124f..97362b23c 100644
+--- a/zig/src/families/mistral5/metal_lane.zig
++++ b/zig/src/families/mistral5/metal_lane.zig
+@@ -107,8 +107,7 @@ pub const Lanes = struct {
+         if (ids.len + s.max_new + 1 > l.capacity) return error.Mistral5ContextFull;
+         for (ids) |id| if (id >= l.m.config.vocab) return error.TokenOutsideVocabulary;
+         for (l.slots) |*slot| if (slot.stream == null) {
+-            for ([_]@TypeOf(slot.st.conv){ slot.st.conv, slot.st.rec }) |b| @memset(b.contents()[0..b.length()], 0);
+-            slot.st.pos = 0;
++            slot.st.clear();
+             slot.stream = s;
+             slot.at = 0;
+             slot.rows = 0;
+diff --git a/zig/src/families/mistral5/metal_state.zig b/zig/src/families/mistral5/metal_state.zig
+index 59e04eb56..389af63c9 100644
+--- a/zig/src/families/mistral5/metal_state.zig
++++ b/zig/src/families/mistral5/metal_state.zig
+@@ -6,6 +6,10 @@ const gdp = @import("metal_gdp.zig");
+ const mqa = @import("metal_mqa.zig");
+ const Ref = @import("metal_model.zig").Ref;
+ 
++/// The widest verify window `keep` can roll back: a pending row and three drafts.
++pub const max_window = 4;
++const frames = max_window - 1;
++
+ pub const State = struct {
+     /// [GDP blocks][3, channels] bf16: each GDP block's last three conv inputs.
+     conv: mtl.Buffer,
+@@ -15,29 +19,49 @@ pub const State = struct {
+     k: mtl.Buffer,
+     v: mtl.Buffer,
+     ki: mtl.Buffer,
++    /// A window's frames: frame r is every block's conv (then recurrent) state after row r, laid out as `conv` (`rec`).
++    conv_frames: mtl.Buffer,
++    rec_frames: mtl.Buffer,
+     capacity: u32,
+     /// Tokens the stream holds; the next call's first row sits here.
+     pos: u32 = 0,
++    g: u32,
++    /// The last call when it was a window with frames: where it started and its rows.
++    last: ?struct { start: u32, rows: u32 } = null,
++    /// A kept prefix's frame, copied into conv and rec before the next call's kernels.
++    restore: ?u32 = null,
+ 
+     /// Zeroed state for `c`'s blocks, with room for `capacity` positions in each cache.
+     pub fn init(device: mtl.Device, c: *const config.Config, capacity: u32) !State {
+         const g: usize = c.count(.gdp);
+         const a: usize = c.count(.attention);
+-        const bytes = [5]usize{
++        const bytes = [7]usize{
+             g * gdp.conv_state_bytes,
+             g * gdp.state_bytes,
+             a * capacity * mqa.head_dim * 2,
+             a * capacity * mqa.head_dim * 2,
+             a * capacity * mqa.idx_dim * 2,
++            frames * g * gdp.conv_state_bytes,
++            frames * g * gdp.state_bytes,
+         };
+-        var bufs: [5]mtl.Buffer = undefined;
++        var bufs: [7]mtl.Buffer = undefined;
+         var made: usize = 0;
+         errdefer for (bufs[0..made]) |b| b.deinit();
+         for (&bufs, bytes) |*b, n| {
+             b.* = try device.buffer(@max(n, 16), mtl.ResourceOptions.shared);
+             made += 1;
+         }
+-        var s: State = .{ .conv = bufs[0], .rec = bufs[1], .k = bufs[2], .v = bufs[3], .ki = bufs[4], .capacity = capacity };
++        var s: State = .{
++            .conv = bufs[0],
++            .rec = bufs[1],
++            .k = bufs[2],
++            .v = bufs[3],
++            .ki = bufs[4],
++            .conv_frames = bufs[5],
++            .rec_frames = bufs[6],
++            .capacity = capacity,
++            .g = @intCast(g),
++        };
+         s.reset();
+         return s;
+     }
+@@ -50,11 +74,49 @@ pub const State = struct {
+     /// Back to an empty stream; the GPU must not be using the state.
+     pub fn reset(s: *State) void {
+         for (s.all()) |b| @memset(b.contents()[0..b.length()], 0);
++        s.clear();
++    }
++
++    /// An empty stream without clearing the caches: they are read only below `pos`.
++    pub fn clear(s: *State) void {
++        for ([_]mtl.Buffer{ s.conv, s.rec }) |b| @memset(b.contents()[0..b.length()], 0);
+         s.pos = 0;
++        s.last = null;
++        s.restore = null;
++    }
++
++    fn all(s: *const State) [7]mtl.Buffer {
++        return .{ s.conv, s.rec, s.k, s.v, s.ki, s.conv_frames, s.rec_frames };
++    }
++
++    /// Rolls the last window back to its first `n` rows: the caches by position, conv and rec by `restore`.
++    pub fn keep(s: *State, n: u32) !void {
++        const w = s.last orelse return error.Mistral5NoWindow;
++        if (n < 1 or n > w.rows) return error.Mistral5KeepOutsideWindow;
++        s.pos = w.start + n;
++        s.last = null;
++        if (n < w.rows) s.restore = n - 1;
++    }
++
++    /// The pending restore as blits on `cb`, ahead of its compute encoder.
++    pub fn encodeRestore(s: *State, cb: mtl.CommandBuffer) void {
++        const f = s.restore orelse return;
++        const b = cb.blit();
++        const conv = s.g * gdp.conv_state_bytes;
++        const rec = s.g * gdp.state_bytes;
++        b.copy(s.conv_frames, f * conv, s.conv, 0, conv);
++        b.copy(s.rec_frames, f * rec, s.rec, 0, rec);
++        b.end();
++        s.restore = null;
++    }
++
++    /// GDP block `i`'s window frames, conv and recurrent.
++    pub fn convFrames(s: *const State, i: usize) gdp.Frames {
++        return .{ .at = .{ .buf = s.conv_frames, .off = i * gdp.conv_state_bytes }, .stride = s.g * gdp.conv_state_bytes / 2 };
+     }
+ 
+-    fn all(s: *const State) [5]mtl.Buffer {
+-        return .{ s.conv, s.rec, s.k, s.v, s.ki };
++    pub fn recFrames(s: *const State, i: usize) gdp.Frames {
++        return .{ .at = .{ .buf = s.rec_frames, .off = i * gdp.state_bytes }, .stride = s.g * gdp.state_bytes / 4 };
+     }
+ 
+     /// GDP block `i`'s conv state (i counts GDP blocks only).
+diff --git a/zig/src/families/mistral5/metal_window_test.zig b/zig/src/families/mistral5/metal_window_test.zig
+index 87daa1556..41b151acf 100644
+--- a/zig/src/families/mistral5/metal_window_test.zig
++++ b/zig/src/families/mistral5/metal_window_test.zig
+@@ -88,3 +88,50 @@ test "mistral5 metal window: a call's rows equal one-row steps" {
+     }
+     std.debug.print("windows of 2-16 rows: greedy ids equal one-row steps; logits {s}\n", .{if (exact) "bit for bit" else "close"});
+ }
++
++// Unset TF_M5_SNAPSHOT skips. A window of 4 rows kept to n, then more steps, equals n rows then the same steps.
++test "mistral5 metal window: keep(n) rolls a window back to its first n rows" {
++    const dir = testing.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    const r = try Rig.init(dir);
++    defer r.deinit();
++    const vocab = r.m.config.vocab;
++    const a = testing.allocator;
++    var fed: [8]u32 = undefined;
++    var next = (try r.f.step(&prompt)).ids[prompt.len - 1];
++    for (&fed) |*t| {
++        t.* = next;
++        next = (try r.f.step(&.{next})).ids[0];
++    }
++    const want = try a.alloc(f32, 2 * vocab);
++    defer a.free(want);
++    const junk = [3]u32{ 1000, 2000, 3000 };
++    for (1..5) |n| {
++        // n rows, then a window of 4 kept to 2, then one step.
++        r.s.reset();
++        _ = try r.f.step(&prompt);
++        _ = try r.f.step(fed[0..n]);
++        _ = try r.f.step(fed[n..][0..2]);
++        @memcpy(want[0..vocab], (try r.f.step(fed[n + 2 ..][0..1])).logits);
++        _ = try r.f.step(fed[n + 3 ..][0..1]);
++        @memcpy(want[vocab..], r.f.host(f32, .logits)[0..vocab]);
++
++        r.s.reset();
++        _ = try r.f.step(&prompt);
++        var win: [4]u32 = undefined;
++        @memcpy(win[0..n], fed[0..n]);
++        @memcpy(win[n..], junk[0 .. 4 - n]);
++        _ = try r.f.window(&win);
++        try r.s.keep(@intCast(n));
++        try testing.expectEqual(prompt.len + n, r.s.pos);
++        @memcpy(win[0..2], fed[n..][0..2]);
++        @memcpy(win[2..], junk[0..2]);
++        _ = try r.f.window(&win);
++        try r.s.keep(2);
++        const got = try r.f.step(fed[n + 2 ..][0..1]);
++        try testing.expectEqualSlices(u32, @ptrCast(want[0..vocab]), @ptrCast(got.logits));
++        _ = try r.f.step(fed[n + 3 ..][0..1]);
++        try testing.expectEqualSlices(u32, @ptrCast(want[vocab..]), @ptrCast(r.f.host(f32, .logits)[0..vocab]));
++    }
++    try testing.expectError(error.Mistral5NoWindow, r.s.keep(1));
++    std.debug.print("keep(1..4) after a 4-row window, then a kept 2 of 4, equals the rows alone, bit for bit\n", .{});
++}

@@ -1,0 +1,154 @@
+From eb22494fa46e0ae72d2e0d2436ac28394a9f5684 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:10:41 +1100
+Subject: [PATCH 11/47] mistral5: MoE experts read 2-byte aligned codes
+
+- The shards place expert codes 2 or 4 bytes off; uint loads there read wrong words
+- Codes load as 2-byte halves; the expert test now skews its tensors by 2 bytes
+---
+ zig/kernels/metal/mistral5/moe.metal         | 20 ++++++++++++--------
+ zig/src/families/mistral5/metal_moe.zig      |  4 ++--
+ zig/src/families/mistral5/metal_moe_test.zig | 19 +++++++++++--------
+ 3 files changed, 25 insertions(+), 18 deletions(-)
+
+diff --git a/zig/kernels/metal/mistral5/moe.metal b/zig/kernels/metal/mistral5/moe.metal
+index 911d6fefd..5e2f0dcbc 100644
+--- a/zig/kernels/metal/mistral5/moe.metal
++++ b/zig/kernels/metal/mistral5/moe.metal
+@@ -16,7 +16,7 @@ constant constexpr uint NPG = 8 * NPS;
+ // The rows of a call and one float parameter (the route scale or the activation clamp).
+ struct m5_moe_args { uint rows; float f; };
+ 
+-// E1: simdgroup sg of group g gives logit 8 g + sg of every row, lanes taking 4 columns (8-byte aligned) a step.
++// E1: simdgroup sg of group g gives logit 8 g + sg of every row, lanes taking 4 columns a step.
+ [[kernel]] void m5_moe_router(const device bfloat* xs [[buffer(0)]], const device bfloat* gate [[buffer(1)]],
+                               device float* logits [[buffer(2)]], constant m5_moe_args& p [[buffer(3)]],
+                               uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+@@ -95,6 +95,11 @@ inline float2 m5_fp4_pair(uint b) {
+   return float2(as_type<half2>(mags | signs));
+ }
+ 
++// A little-endian 4-byte word from two 2-byte loads: the checkpoint's code rows are only 2-byte aligned.
++inline uint m5_word(const device ushort* h) {
++  return uint(h[0]) | (uint(h[1]) << 16);
++}
++
+ // Eight E2M1 codes of a 4-byte word, in column order, each times 2^-14.
+ inline void m5_fp4_word(uint w, thread float4& lo, thread float4& hi) {
+   lo = float4(m5_fp4_pair(w & 0xFFu), m5_fp4_pair((w >> 8) & 0xFFu));
+@@ -131,12 +136,12 @@ inline bool m5_members(const device uint* ids, uint p, uint pairs, thread uint (
+   // Group x owns hidden units NPG x on; lanes take 4 code bytes (8 columns in one scale block) a step.
+   for (uint j = 0; j < NPS; j++) {
+     const uint n = g.x * NPG + sg * NPS + j;
+-    const device uint* codes = (const device uint*)(x.w1 + size_t(n) * (LAT / 2));
++    const device ushort* codes = (const device ushort*)(x.w1 + size_t(n) * (LAT / 2));
+     const device uchar* scales = x.w1s + size_t(n) * (LAT / 32);
+     float acc[MAXR] = {};
+     for (uint c = lane; c < LAT / 8; c += 32) {
+       float4 wlo, whi;
+-      m5_fp4_word(codes[c], wlo, whi);
++      m5_fp4_word(m5_word(codes + 2 * c), wlo, whi);
+       const uchar e = scales[c / 4];
+       for (uint m = 0; m < MAXR; m++) {
+         if (m >= count) break;
+@@ -155,7 +160,7 @@ inline bool m5_members(const device uint* ids, uint p, uint pairs, thread uint (
+   }
+ }
+ 
+-// E5 down: y[pair, n] = act[pair] . W2_e[n] in fp32, grouped as m5_moe_up; W2 codes 8-byte aligned.
++// E5 down: y[pair, n] = act[pair] . W2_e[n] in fp32, grouped as m5_moe_up.
+ [[kernel]] void m5_moe_down(const device bfloat* act [[buffer(0)]], const device uint* ids [[buffer(1)]],
+                             const device m5_expert* table [[buffer(2)]], device float* y [[buffer(3)]],
+                             constant m5_moe_args& p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
+@@ -166,14 +171,13 @@ inline bool m5_members(const device uint* ids, uint p, uint pairs, thread uint (
+   // Lanes take 8 code bytes (16 columns in one scale block) a step.
+   for (uint j = 0; j < NPS; j++) {
+     const uint n = g.x * NPG + sg * NPS + j;
+-    const device uint2* codes = (const device uint2*)(x.w2 + size_t(n) * (HID / 2));
++    const device ushort* codes = (const device ushort*)(x.w2 + size_t(n) * (HID / 2));
+     const device uchar* scales = x.w2s + size_t(n) * (HID / 32);
+     float acc[MAXR] = {};
+     for (uint c = lane; c < HID / 16; c += 32) {
+-      const uint2 w = codes[c];
+       float4 w0, w1, w2, w3;
+-      m5_fp4_word(w.x, w0, w1);
+-      m5_fp4_word(w.y, w2, w3);
++      m5_fp4_word(m5_word(codes + 4 * c), w0, w1);
++      m5_fp4_word(m5_word(codes + 4 * c + 2), w2, w3);
+       const uchar e = scales[c / 2];
+       for (uint m = 0; m < MAXR; m++) {
+         if (m >= count) break;
+diff --git a/zig/src/families/mistral5/metal_moe.zig b/zig/src/families/mistral5/metal_moe.zig
+index 0df8d8987..e890f316e 100644
+--- a/zig/src/families/mistral5/metal_moe.zig
++++ b/zig/src/families/mistral5/metal_moe.zig
+@@ -32,7 +32,7 @@ pub fn fits(c: *const config.Config) bool {
+ /// A caller-owned buffer and a byte offset into it.
+ pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
+ 
+-/// A layer's table holds one by expert id: GPU addresses of w1, w1 scales, w2, w2 scales (codes 8-byte aligned).
++/// A layer's table holds one by expert id: GPU addresses of w1, w1 scales, w2, w2 scales (2-byte aligned).
+ pub const ExpertPtrs = extern struct { w1: u64, w1s: u64, w2: u64, w2s: u64 };
+ 
+ /// The table entry for one expert's four tensors.
+@@ -91,7 +91,7 @@ fn bind(enc: mtl.ComputeEncoder, refs: []const Ref) void {
+     for (refs, 0..) |r, i| enc.setBuffer(r.buf, r.off, i);
+ }
+ 
+-/// E1: xs [rows, dim] bf16, gate [experts, dim] bf16 (8-byte aligned) -> logits [rows, experts] f32.
++/// E1: xs [rows, dim] bf16, gate [experts, dim] bf16 (2-byte aligned) -> logits [rows, experts] f32.
+ pub fn encodeRouter(p: *const Pipelines, enc: mtl.ComputeEncoder, xs: Ref, gate: Ref, logits: Ref, rows: u32) void {
+     std.debug.assert(rows >= 1 and rows <= max_rows);
+     enc.setPipeline(p.router);
+diff --git a/zig/src/families/mistral5/metal_moe_test.zig b/zig/src/families/mistral5/metal_moe_test.zig
+index 36af1e8d8..b719862dd 100644
+--- a/zig/src/families/mistral5/metal_moe_test.zig
++++ b/zig/src/families/mistral5/metal_moe_test.zig
+@@ -7,6 +7,8 @@ const shared = mtl.ResourceOptions.shared;
+ const row_counts = [_]u32{ 1, 3, 16 };
+ const clamp: f32 = 16;
+ const routed_scale: f32 = 3.16;
++/// Expert tensors start 2 bytes off any wider boundary, as the checkpoint's shards place them.
++const skew = 2;
+ 
+ const Rig = struct {
+     device: mtl.Device,
+@@ -190,9 +192,9 @@ test "mistral5 metal moe: experts match the host's MXFP4 experts and weighted su
+     const sizes = [4]usize{ moe.w1_bytes, moe.w1_scale_bytes, moe.w2_bytes, moe.w2_scale_bytes };
+     var bufs: [4]mtl.Buffer = undefined;
+     for (&bufs, sizes, 0..) |*b, n, i| {
+-        b.* = try r.buffer(u8, pool * n);
++        b.* = try r.buffer(u8, skew + pool * n);
+         // Codes (buffers 0 and 2) are any byte; scales 2^-17 .. 2^3.
+-        for (b.slice(u8, pool * n)) |*v| v.* = if (i % 2 == 0) rng.int(u8) else rng.intRangeAtMost(u8, 110, 130);
++        for (b.slice(u8, skew + pool * n)) |*v| v.* = if (i % 2 == 0) rng.int(u8) else rng.intRangeAtMost(u8, 110, 130);
+     }
+     defer for (bufs) |b| b.deinit();
+     const table = try r.buffer(moe.ExpertPtrs, moe.experts);
+@@ -200,10 +202,10 @@ test "mistral5 metal moe: experts match the host's MXFP4 experts and weighted su
+     for (table.slice(moe.ExpertPtrs, moe.experts), 0..) |*t, e| {
+         const at = e % pool;
+         t.* = moe.expertPtrs(
+-            .{ .buf = bufs[0], .off = at * sizes[0] },
+-            .{ .buf = bufs[1], .off = at * sizes[1] },
+-            .{ .buf = bufs[2], .off = at * sizes[2] },
+-            .{ .buf = bufs[3], .off = at * sizes[3] },
++            .{ .buf = bufs[0], .off = skew + at * sizes[0] },
++            .{ .buf = bufs[1], .off = skew + at * sizes[1] },
++            .{ .buf = bufs[2], .off = skew + at * sizes[2] },
++            .{ .buf = bufs[3], .off = skew + at * sizes[3] },
+         );
+     }
+     const w1 = try a.alloc(f32, moe.hidden * moe.latent);
+@@ -245,8 +247,9 @@ test "mistral5 metal moe: experts match the host's MXFP4 experts and weighted su
+         const y = try a.alloc(f32, pairs * moe.latent);
+         defer a.free(y);
+         for (0..pool) |at| {
+-            dequant(bufs[0].slice(u8, pool * sizes[0])[at * sizes[0] ..][0..sizes[0]], bufs[1].slice(u8, pool * sizes[1])[at * sizes[1] ..][0..sizes[1]], w1);
+-            dequant(bufs[2].slice(u8, pool * sizes[2])[at * sizes[2] ..][0..sizes[2]], bufs[3].slice(u8, pool * sizes[3])[at * sizes[3] ..][0..sizes[3]], w2);
++            const off = [4]usize{ skew + at * sizes[0], skew + at * sizes[1], skew + at * sizes[2], skew + at * sizes[3] };
++            dequant(bufs[0].contents()[off[0]..][0..sizes[0]], bufs[1].contents()[off[1]..][0..sizes[1]], w1);
++            dequant(bufs[2].contents()[off[2]..][0..sizes[2]], bufs[3].contents()[off[3]..][0..sizes[3]], w2);
+             for (0..pairs) |q| {
+                 if (ids[q] % pool != at) continue;
+                 for (xr, lat[q / moe.topk * moe.latent ..][0..moe.latent]) |*v, bits| v.* = fromBf16(bits);

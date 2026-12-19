@@ -1,0 +1,446 @@
+From 684c1a6059381b1a2e0e6fdc85534cc2e71eedaa Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 05:41:58 +1100
+Subject: [PATCH 38/47] mistral5: image input as mistral-common builds it
+
+- size rule, cv2 cubic resize, CLIP normalisation, 14px patches
+- [IMG] rows with [IMG_BREAK] per row and [IMG_END]
+- chat: image_url parts in user messages, image moved first as mistral-common does
+- tests against the recipe's g6 goldens: same ids, same pixels
+---
+ zig/src/families/mistral5/chat.zig       |  25 +++-
+ zig/src/families/mistral5/chat_test.zig  |  22 +++-
+ zig/src/families/mistral5/image.zig      | 160 +++++++++++++++++++++++
+ zig/src/families/mistral5/image_test.zig | 115 ++++++++++++++++
+ zig/src/families/mistral5/mistral5.zig   |   3 +
+ 5 files changed, 319 insertions(+), 6 deletions(-)
+ create mode 100644 zig/src/families/mistral5/image.zig
+ create mode 100644 zig/src/families/mistral5/image_test.zig
+
+diff --git a/zig/src/families/mistral5/chat.zig b/zig/src/families/mistral5/chat.zig
+index 649e99d06..d6995021a 100644
+--- a/zig/src/families/mistral5/chat.zig
++++ b/zig/src/families/mistral5/chat.zig
+@@ -43,7 +43,8 @@ pub const Options = struct {
+ };
+ 
+ const Role = enum { system, user, assistant, tool };
+-const Chunk = union(enum) { text: []const u8, think: struct { text: []const u8, closed: bool } };
++/// An image chunk is one [IMG] placeholder; the server writes the image's rows in its place.
++const Chunk = union(enum) { text: []const u8, think: struct { text: []const u8, closed: bool }, image };
+ const Content = union(enum) { none, text: []const u8, chunks: []const Chunk };
+ const Call = struct { id: []const u8, name: []const u8, args: []const u8 };
+ const Msg = struct { role: Role, content: Content = .none, calls: []const Call = &.{}, call_id: []const u8 = "", prefix: bool = false };
+@@ -59,7 +60,7 @@ fn refuse(why: *[]const u8, text: []const u8) Error {
+     return error.Refused;
+ }
+ 
+-/// The prompt's pieces for `messages`; `why` names a refusal (mistral-common's validation, or an image part).
++/// The prompt's pieces for `messages`; `why` names a refusal (mistral-common's validation).
+ pub fn render(a: Allocator, messages: Value, o: Options, why: *[]const u8) Error![]Piece {
+     if (messages != .array or messages.array.items.len == 0) return refuse(why, "mistral5 chat: messages must be a non-empty list");
+     const msgs = try a.alloc(Msg, messages.array.items.len);
+@@ -84,7 +85,7 @@ pub fn render(a: Allocator, messages: Value, o: Options, why: *[]const u8) Error
+         .user => {
+             if (i == first_user) try e.toolsAndSettings(o);
+             try e.special("[INST]");
+-            try e.content(m.content, false);
++            try e.content(try imageFirst(a, m.content), false);
+             try e.special("[/INST]");
+         },
+         .tool => {
+@@ -163,8 +164,11 @@ fn content(a: Allocator, raw: ?Value, role: Role, why: *[]const u8) Error!Conten
+             if (t != .string) return refuse(why, "mistral5 chat: a thinking part's thinking must be a string");
+             const closed = if (field(part, "closed")) |x| x == .bool and x.bool else true;
+             c.* = .{ .think = .{ .text = t.string, .closed = closed } };
++        } else if (std.mem.eql(u8, kind.string, "image_url") and role == .user) {
++            if (field(part, "image_url") == null) return refuse(why, "mistral5 chat: an image_url part has no image_url");
++            c.* = .image;
+         } else if (std.mem.indexOf(u8, kind.string, "image") != null or std.mem.indexOf(u8, kind.string, "audio") != null) {
+-            return refuse(why, "mistral5: image and audio input are not served; send text parts only");
++            return refuse(why, "mistral5 chat: images are image_url parts of a user message; audio is not served");
+         } else return refuse(why, "mistral5 chat: content parts are text (and thinking for an assistant)");
+     }
+     return .{ .chunks = chunks };
+@@ -293,7 +297,7 @@ fn aggregate(a: Allocator, run: []const Msg) Allocator.Error!Content {
+                     held = true;
+                     new_message = false;
+                 },
+-                .think => {
++                .think, .image => {
+                     if (held) try out.append(a, .{ .text = try text.toOwnedSlice(a) });
+                     held = false;
+                     try out.append(a, c);
+@@ -306,6 +310,16 @@ fn aggregate(a: Allocator, run: []const Msg) Allocator.Error!Content {
+     return .{ .chunks = out.items };
+ }
+ 
++/// `_maybe_put_image_first`: text chunks then one image become that image, then the texts.
++fn imageFirst(a: Allocator, c: Content) Allocator.Error!Content {
++    if (c != .chunks or c.chunks.len < 2 or c.chunks[c.chunks.len - 1] != .image) return c;
++    for (c.chunks[0 .. c.chunks.len - 1]) |x| if (x != .text) return c;
++    const out = try a.alloc(Chunk, c.chunks.len);
++    out[0] = .image;
++    @memcpy(out[1..], c.chunks[0 .. c.chunks.len - 1]);
++    return .{ .chunks = out };
++}
++
+ /// A call's arguments as the prompt writes them: JSON re-written by Python, anything else as a JSON string.
+ fn argsJson(a: Allocator, args: []const u8) Allocator.Error![]const u8 {
+     const opts: std.json.ParseOptions = .{ .parse_numbers = false, .duplicate_field_behavior = .use_last };
+@@ -342,6 +356,7 @@ const Encoder = struct {
+                     try e.text(k.text, true);
+                     if (k.closed) try e.special("[/THINK]");
+                 },
++                .image => try e.special("[IMG]"),
+             },
+         }
+     }
+diff --git a/zig/src/families/mistral5/chat_test.zig b/zig/src/families/mistral5/chat_test.zig
+index 4eeb337c7..0973f36c5 100644
+--- a/zig/src/families/mistral5/chat_test.zig
++++ b/zig/src/families/mistral5/chat_test.zig
+@@ -66,6 +66,24 @@ test "mistral5 chat: system, tools, a call, its result and settings spelled as m
+     );
+ }
+ 
++test "mistral5 chat: an image is one [IMG] placeholder, moved first after text alone as mistral-common moves it" {
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const lead = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
++    try testing.expectEqualStrings(lead ++ "[INST][IMG]What is it?[/INST]", try spelled(a,
++        \\{"messages":[{"role":"user","content":[{"type":"text","text":"What is it?"},{"type":"image_url","image_url":{"url":"x"}}]}]}
++    ));
++    try testing.expectEqualStrings(lead ++ "[INST]A[IMG]B[IMG][/INST]", try spelled(a,
++        \\{"messages":[{"role":"user","content":[{"type":"text","text":"A"},{"type":"image_url","image_url":{"url":"x"}},
++        \\{"type":"text","text":"B"},{"type":"image_url","image_url":{"url":"y"}}]}]}
++    ));
++    try testing.expectEqualStrings(lead ++ "[INST][IMG]A\n\nB[/INST]", try spelled(a,
++        \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]},{"role":"user","content":"A"},
++        \\{"role":"user","content":"B"}]}
++    ));
++}
++
+ test "mistral5 chat: refusals follow mistral-common's validator" {
+     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+     defer arena.deinit();
+@@ -79,7 +97,9 @@ test "mistral5 chat: refusals follow mistral-common's validator" {
+         ,
+         \\{"messages":[{"role":"user","content":"a"}],"reasoning_effort":"none"}
+         ,
+-        \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}
++        \\{"messages":[{"role":"system","content":[{"type":"image_url","image_url":{"url":"x"}}]},{"role":"user","content":"a"}]}
++        ,
++        \\{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"x"}}]}]}
+         ,
+     };
+     for (bad) |text| try testing.expectError(error.Refused, spelled(a, text));
+diff --git a/zig/src/families/mistral5/image.zig b/zig/src/families/mistral5/image.zig
+new file mode 100644
+index 000000000..88387a669
+--- /dev/null
++++ b/zig/src/families/mistral5/image.zig
+@@ -0,0 +1,160 @@
++//! Mistral 5's image input as mistral-common 1.13.1's ImageEncoder builds it: size rule, cv2 cubic resize, patches.
++const std = @import("std");
++const picture = @import("core").picture;
++const Allocator = std.mem.Allocator;
++
++pub const Error = picture.Error || error{ ImageTokensExceeded, UnsupportedMistral5Vision };
++pub const patch: u32 = 14;
++pub const merge: u32 = 2;
++/// Each resized side is a whole number of merged blocks: patch x merge pixels.
++pub const step: u32 = patch * merge;
++pub const max_side: u32 = 1540;
++pub const patch_width: u32 = 3 * patch * patch;
++/// tekken.json's [IMG], [IMG_BREAK] and [IMG_END].
++pub const img: u32 = 10;
++pub const img_break: u32 = 12;
++pub const img_end: u32 = 13;
++pub const mean = [3]f32{ 0.48145466, 0.4578275, 0.40821073 };
++pub const sd = [3]f32{ 0.26862954, 0.26130258, 0.27577711 };
++
++/// An image's merged-token grid: `w` [IMG] tokens a row, `h` rows.
++pub const Grid = struct { w: u32, h: u32 };
++
++/// Patches [gh * gw, 588] row-major, each (channel, y, x), on a gh x gw patch grid; `grid` its tokens.
++pub const Prepared = struct { pixels: []f32, gh: u32, gw: u32, grid: Grid, hash: u64 };
++
++/// `_image_to_num_tokens`: the longer side fit to 1540 (Python's round, half to even), then whole 28-pixel blocks.
++pub fn gridOf(width: usize, height: usize) Grid {
++    var w: f64 = @floatFromInt(width);
++    var h: f64 = @floatFromInt(height);
++    const ratio = @max(h / max_side, w / max_side);
++    if (ratio > 1) {
++        w = @max(roundEven(w / ratio), 1);
++        h = @max(roundEven(h / ratio), 1);
++    }
++    const wi: u32 = @intFromFloat(w);
++    const hi: u32 = @intFromFloat(h);
++    return .{ .w = (wi - 1) / step + 1, .h = (hi - 1) / step + 1 };
++}
++
++fn roundEven(x: f64) f64 {
++    const r = @round(x);
++    if (@abs(x - @trunc(x)) != 0.5) return r;
++    return 2 * @round(x / 2);
++}
++
++/// [IMG] x w then [IMG_BREAK], h rows, the last break [IMG_END]; `out` holds (w + 1) h ids.
++pub fn layout(g: Grid, out: []u32) void {
++    for (0..g.h) |r| {
++        const row = out[r * (g.w + 1) ..][0 .. g.w + 1];
++        @memset(row[0..g.w], img);
++        row[g.w] = if (r + 1 == g.h) img_end else img_break;
++    }
++}
++
++pub fn prepare(io: std.Io, gpa: Allocator, bytes: []const u8, max_tokens: u32) Error!Prepared {
++    var rgb = try picture.decode(io, gpa, bytes);
++    defer rgb.deinit(gpa);
++    return prepareRgb(gpa, rgb, picture.identity.ofBytes(0x6d355f76, bytes), max_tokens);
++}
++
++/// The image at mistral-common's own size; a token budget below it is refused rather than met by shrinking.
++pub fn prepareRgb(gpa: Allocator, rgb: picture.Rgb, bytes_hash: u64, max_tokens: u32) Error!Prepared {
++    const limits = picture.effectiveLimits();
++    if (rgb.width > limits.side or rgb.height > limits.side) return error.Oversized;
++    try limits.fits(rgb.width, rgb.height);
++    if (rgb.width == 0 or rgb.height == 0 or rgb.pixels.len != rgb.width * rgb.height * 3) return error.Invalid;
++    const g = gridOf(rgb.width, rgb.height);
++    if (@as(u64, g.w) * g.h > max_tokens) return error.ImageTokensExceeded;
++    const w = g.w * step;
++    const h = g.h * step;
++    const resized = try resizeCubic(gpa, rgb.pixels, rgb.width, rgb.height, w, h);
++    defer gpa.free(resized);
++    const gh = h / patch;
++    const gw = w / patch;
++    const out = try gpa.alloc(f32, @as(usize, gh) * gw * patch_width);
++    for (0..gh) |py| for (0..gw) |px| for (0..3) |ch| for (0..patch) |y| for (0..patch) |x| {
++        const v = resized[((py * patch + y) * w + px * patch + x) * 3 + ch];
++        out[(py * gw + px) * patch_width + (ch * patch + y) * patch + x] = normalized(v, ch);
++    };
++    return .{ .pixels = out, .gh = gh, .gw = gw, .grid = g, .hash = picture.identity.withGrid(bytes_hash, .{ gh, gw }) };
++}
++
++/// mistral-common's `normalize` in float32: v / 255, minus the mean, over the deviation.
++fn normalized(v: f32, ch: usize) f32 {
++    return (v / 255.0 - mean[ch]) / sd[ch];
++}
++
++/// One axis of OpenCV's resizeGeneric for INTER_CUBIC: four source indices (edges repeated) and float weights.
++const Taps = struct { at: [4]u32, w: [4]f32 };
++
++fn taps(gpa: Allocator, src: usize, dst: usize) Allocator.Error![]Taps {
++    const out = try gpa.alloc(Taps, dst);
++    const scale = 1.0 / (@as(f64, @floatFromInt(dst)) / @as(f64, @floatFromInt(src)));
++    for (out, 0..) |*t, d| {
++        const f: f32 = @floatCast((@as(f64, @floatFromInt(d)) + 0.5) * scale - 0.5);
++        const s = @floor(f);
++        t.w = cubic(f - s);
++        const base: i64 = @intFromFloat(s);
++        for (&t.at, 0..) |*a, k| a.* = @intCast(std.math.clamp(base + @as(i64, @intCast(k)) - 1, 0, @as(i64, @intCast(src - 1))));
++    }
++    return out;
++}
++
++/// OpenCV's interpolateCubic (A = -0.75), in float.
++fn cubic(x: f32) [4]f32 {
++    const a: f32 = -0.75;
++    const c0 = ((a * (x + 1) - 5 * a) * (x + 1) + 8 * a) * (x + 1) - 4 * a;
++    const c1 = ((a + 2) * x - (a + 3)) * x * x + 1;
++    const c2 = ((a + 2) * (1 - x) - (a + 3)) * (1 - x) * (1 - x) + 1;
++    return .{ c0, c1, c2, 1 - c0 - c1 - c2 };
++}
++
++/// cv2.resize(INTER_CUBIC) of RGB bytes read as float32: rows first (only those the columns read), then columns.
++pub fn resizeCubic(gpa: Allocator, rgb: []const u8, sw: usize, sh: usize, dw: usize, dh: usize) Allocator.Error![]f32 {
++    const xs = try taps(gpa, sw, dw);
++    defer gpa.free(xs);
++    const ys = try taps(gpa, sh, dh);
++    defer gpa.free(ys);
++    // source row -> its slot in `rows`, for the rows some output row reads
++    const slot = try gpa.alloc(u32, sh);
++    defer gpa.free(slot);
++    @memset(slot, std.math.maxInt(u32));
++    var used: u32 = 0;
++    for (ys) |t| for (t.at) |r| if (slot[r] == std.math.maxInt(u32)) {
++        slot[r] = used;
++        used += 1;
++    };
++    const rows = try gpa.alloc(f32, @as(usize, used) * dw * 3);
++    defer gpa.free(rows);
++    for (0..sh) |y| if (slot[y] != std.math.maxInt(u32)) {
++        const src = rgb[y * sw * 3 ..][0 .. sw * 3];
++        const dst = rows[@as(usize, slot[y]) * dw * 3 ..][0 .. dw * 3];
++        for (xs, 0..) |t, dx| for (0..3) |c| {
++            var v: f32 = 0;
++            for (t.at, t.w) |sx, wt| v += @as(f32, @floatFromInt(src[sx * 3 + c])) * wt;
++            dst[dx * 3 + c] = v;
++        };
++    };
++    const out = try gpa.alloc(f32, dw * dh * 3);
++    for (ys, 0..) |t, dy| {
++        const o = out[dy * dw * 3 ..][0 .. dw * 3];
++        @memset(o, 0);
++        for (t.at, t.w) |sy, wt| {
++            const r = rows[@as(usize, slot[sy]) * dw * 3 ..][0 .. dw * 3];
++            for (o, r) |*x, v| x.* += v * wt;
++        }
++    }
++    return out;
++}
++
++pub fn explain(err: anyerror) ?[]const u8 {
++    return switch (err) {
++        error.ImageTokensExceeded => "the image needs more tokens than its share of --vision-image-tokens at mistral-common's size",
++        else => picture.decoderProblem(err),
++    };
++}
++
++test {
++    _ = @import("image_test.zig");
++}
+diff --git a/zig/src/families/mistral5/image_test.zig b/zig/src/families/mistral5/image_test.zig
+new file mode 100644
+index 000000000..ed301c785
+--- /dev/null
++++ b/zig/src/families/mistral5/image_test.zig
+@@ -0,0 +1,115 @@
++//! Mistral 5's image input: the size rule and resize offline, then the recipe's goldens (pixels and chat prompt ids).
++const std = @import("std");
++const image = @import("image.zig");
++const chat = @import("chat.zig");
++const core = @import("core");
++const Tekken = core.tokenizer.mistral_tekken.Tekken;
++const Value = std.json.Value;
++const testing = std.testing;
++
++test "mistral5 image: the grid follows mistral-common's rule, Python's half-to-even round included" {
++    const cases = [_]struct { w: usize, h: usize, g: image.Grid }{
++        .{ .w = 100, .h = 30, .g = .{ .w = 4, .h = 2 } },
++        .{ .w = 28, .h = 28, .g = .{ .w = 1, .h = 1 } },
++        .{ .w = 29, .h = 1, .g = .{ .w = 2, .h = 1 } },
++        .{ .w = 3080, .h = 700, .g = .{ .w = 55, .h = 13 } },
++        .{ .w = 3080, .h = 113, .g = .{ .w = 55, .h = 2 } }, // 56.5 rounds to 56, not 57
++        .{ .w = 1700, .h = 210, .g = .{ .w = 55, .h = 7 } },
++        .{ .w = 20000, .h = 3, .g = .{ .w = 55, .h = 1 } },
++    };
++    for (cases) |c| try testing.expectEqual(c.g, image.gridOf(c.w, c.h));
++    var ids: [6]u32 = undefined;
++    image.layout(.{ .w = 2, .h = 2 }, &ids);
++    try testing.expectEqualSlices(u32, &.{ 10, 10, 12, 10, 10, 13 }, &ids);
++}
++
++test "mistral5 image: the cubic resize keeps a same-size image and a flat one" {
++    const a = testing.allocator;
++    var rgb: [5 * 4 * 3]u8 = undefined;
++    for (&rgb, 0..) |*v, i| v.* = @intCast((i * 37) % 256);
++    const same = try image.resizeCubic(a, &rgb, 5, 4, 5, 4);
++    defer a.free(same);
++    for (same, rgb) |x, v| try testing.expectApproxEqAbs(@as(f32, @floatFromInt(v)), x, 1e-3);
++    const flat: [3 * 2 * 3]u8 = @splat(77);
++    const up = try image.resizeCubic(a, &flat, 3, 2, 28, 56);
++    defer a.free(up);
++    for (up) |x| try testing.expectApproxEqAbs(@as(f32, 77), x, 1e-3);
++}
++
++/// The golden image's pixels [3, H, W] against ours in patches; the largest difference in 0-1 units.
++fn worst(p: image.Prepared, golden: []const f32) !f32 {
++    const w = p.gw * image.patch;
++    const h = p.gh * image.patch;
++    if (golden.len != 3 * @as(usize, w) * h) return error.GoldenShape;
++    var most: f32 = 0;
++    for (0..3) |ch| for (0..h) |y| for (0..w) |x| {
++        const at = ((y / image.patch) * p.gw + x / image.patch) * image.patch_width + (ch * image.patch + y % image.patch) * image.patch + x % image.patch;
++        most = @max(most, @abs(p.pixels[at] - golden[(ch * h + y) * w + x]) * image.sd[ch]);
++    };
++    return most;
++}
++
++fn goldenPixels(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]f32 {
++    var f = try core.safetensors.File.open(a, io, path);
++    defer f.close(io);
++    const t = f.get("pixels") orelse return error.GoldenShape;
++    const out = try a.alloc(f32, t.numel());
++    @memcpy(std.mem.sliceAsBytes(out), t.bytes);
++    return out;
++}
++
++fn prepared(a: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) !image.Prepared {
++    const path = try std.fs.path.join(a, &.{ dir, "..", "images", name });
++    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20));
++    return image.prepare(io, a, bytes, 1 << 20);
++}
++
++// TF_M5_SNAPSHOT names the checkpoint (its tekken.json), TF_M5_IMAGE_GOLDEN the recipe's results/g6/golden.
++test "mistral5 image: pixels within 1/255 and chat prompt ids equal mistral-common's for every golden case" {
++    const snap = testing.environ.getPosix("TF_M5_SNAPSHOT") orelse return error.SkipZigTest;
++    const dir = testing.environ.getPosix("TF_M5_IMAGE_GOLDEN") orelse return error.SkipZigTest;
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const io = testing.io;
++    var tk = try Tekken.load(io, a, snap);
++    defer tk.deinit();
++    const doc_path = try std.fs.path.join(a, &.{ dir, "cases.json" });
++    const doc = try std.json.parseFromSliceLeaky(Value, a, try std.Io.Dir.cwd().readFileAlloc(io, doc_path, a, .limited(16 << 20)), .{});
++    const settings: chat.Settings = .{ .efforts = &.{ "low", "high", "max" }, .default_effort = "high", .json_schema = true };
++    for (doc.object.get("cases").?.array.items) |c| {
++        const name = c.object.get("image").?.string;
++        const p = try prepared(a, io, dir, name);
++        const st = try std.fmt.allocPrint(a, "{s}/{s}.safetensors", .{ dir, name[0 .. name.len - 4] });
++        const most = try worst(p, try goldenPixels(a, io, st));
++        std.debug.print("{s}: {d}x{d} tokens, largest pixel difference {e}\n", .{ c.object.get("name").?.string, p.grid.w, p.grid.h, most });
++        try testing.expect(most <= 1.0 / 255.0);
++        const request = try std.fmt.allocPrint(a,
++            \\[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:,"}}}},{{"type":"text","text":{f}}}]}}]
++        , .{std.json.fmt(c.object.get("question").?.string, .{})});
++        var why: []const u8 = "";
++        const pieces = try chat.render(a, try std.json.parseFromSliceLeaky(Value, a, request, .{}), .{ .settings = settings }, &why);
++        var ids: std.ArrayList(u32) = .empty;
++        for (pieces) |pc| {
++            if (pc.special and std.mem.eql(u8, pc.text, "[IMG]")) {
++                const rows = try ids.addManyAsSlice(a, (p.grid.w + 1) * p.grid.h);
++                image.layout(p.grid, rows);
++            } else if (pc.special) try ids.append(a, tk.specialId(pc.text).?) else try ids.appendSlice(a, try tk.encode(pc.text, false));
++        }
++        const want = c.object.get("ids").?.array.items;
++        try testing.expectEqual(want.len, ids.items.len);
++        for (want, ids.items) |w, got| try testing.expectEqual(@as(u32, @intCast(w.integer)), got);
++    }
++    for (doc.object.get("pixels_only").?.array.items) |c| {
++        const name = c.object.get("image").?.string;
++        const p = try prepared(a, io, dir, name);
++        const most = try worst(p, try goldenPixels(a, io, try std.fmt.allocPrint(a, "{s}/{s}.safetensors", .{ dir, name[0 .. name.len - 4] })));
++        std.debug.print("{s}: {d}x{d} tokens, largest pixel difference {e}\n", .{ name, p.grid.w, p.grid.h, most });
++        try testing.expect(most <= 1.0 / 255.0);
++        const want = c.object.get("tokens").?.array.items;
++        const ids = try a.alloc(u32, (p.grid.w + 1) * p.grid.h);
++        image.layout(p.grid, ids);
++        try testing.expectEqual(want.len, ids.len);
++        for (want, ids) |w, got| try testing.expectEqual(@as(u32, @intCast(w.integer)), got);
++    }
++}
+diff --git a/zig/src/families/mistral5/mistral5.zig b/zig/src/families/mistral5/mistral5.zig
+index a6d84b07a..2dcd899b4 100644
+--- a/zig/src/families/mistral5/mistral5.zig
++++ b/zig/src/families/mistral5/mistral5.zig
+@@ -2,6 +2,8 @@
+ pub const config = @import("config.zig");
+ pub const weights = @import("weights.zig");
+ pub const info = @import("info.zig");
++/// mistral-common's image input: size rule, resize, patches and the [IMG] row layout.
++pub const image = @import("image.zig");
+ /// The Metal forward and its lane backend, for the native server (zig/src/native/mistral5.zig).
+ pub const metal_model = @import("metal_model.zig");
+ pub const metal_forward = @import("metal_forward.zig");
+@@ -11,6 +13,7 @@ pub const fixture = @import("config_test.zig").fixture;
+ 
+ test {
+     _ = info;
++    _ = image;
+     _ = @import("config_test.zig");
+     _ = @import("weights_test.zig");
+ }

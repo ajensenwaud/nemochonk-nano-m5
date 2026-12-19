@@ -1,0 +1,275 @@
+From 1b8143ed3bccd4d0c18a567dd3509f7141e68cff Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:17:17 +1100
+Subject: [PATCH 23/47] mistral5: per-stage GPU time for profiles
+
+- Forward.prof: each stage on its own command buffer, GPU time by stage name
+- tf-mistral5-run --profile N prints ms a token by stage
+---
+ zig/src/families/mistral5/metal_forward.zig | 134 +++++++++++++++-----
+ 1 file changed, 99 insertions(+), 35 deletions(-)
+
+diff --git a/zig/src/families/mistral5/metal_forward.zig b/zig/src/families/mistral5/metal_forward.zig
+index 069fad2fd..1781bd5af 100644
+--- a/zig/src/families/mistral5/metal_forward.zig
++++ b/zig/src/families/mistral5/metal_forward.zig
+@@ -118,12 +118,37 @@ fn bytes(b: Buf, c: *const config.Config, capacity: usize, xrot_k: usize) usize
+ /// One call's results, valid until the next call.
+ pub const Out = struct { logits: []const f32, ids: []const u32 };
+ 
++/// GPU seconds by stage, summed over calls. Each stage gets its own command buffer, so its launch cost is in it.
++pub const Profile = struct {
++    names: [max_stages][]const u8 = undefined,
++    seconds: [max_stages]f64 = @splat(0),
++    n: usize = 0,
++
++    pub const max_stages = 32;
++
++    fn add(p: *Profile, name: []const u8, s: f64) void {
++        for (p.names[0..p.n], 0..) |x, i| if (std.mem.eql(u8, x, name)) {
++            p.seconds[i] += s;
++            return;
++        };
++        if (p.n == max_stages) return;
++        p.names[p.n] = name;
++        p.seconds[p.n] = s;
++        p.n += 1;
++    }
++};
++
+ pub const Forward = struct {
+     m: *const model.Model,
+     st: *State,
+     bufs: [buf_count]mtl.Buffer,
+     /// The widest TFP6 input `xrot` holds; 0 without a pack.
+     xrot_k: u32,
++    /// Per-stage GPU time when set: every stage waits on its own command buffer (slow; profiles only).
++    prof: ?*Profile = null,
++    /// The call's command buffer and encoder; a profiled stage swaps them.
++    cb: mtl.CommandBuffer = undefined,
++    enc: mtl.ComputeEncoder = undefined,
+ 
+     pub fn init(m: *const model.Model, st: *State) !Forward {
+         const xrot_k: u32 = if (m.pack) |p| p.max_k else 0;
+@@ -159,16 +184,16 @@ pub const Forward = struct {
+         try f.fits(rows);
+         @memcpy(f.host(u32, .ids)[0..rows], ids);
+         const m = f.m;
+-        const cb = m.queue.commandBuffer();
+-        const enc = cb.compute(.serial);
++        f.begin();
+         {
+-            errdefer enc.end();
+-            moe.useWeights(enc, m.shards);
+-            glue.encodeEmbed(&m.p.glue, enc, try m.ref(m.w.embed), f.ref(.ids), f.ref(.s), rows);
+-            try f.encodeRange(enc, rows, 0, m.w.sublayers.len);
+-            try f.encodeHead(enc, rows);
++            errdefer f.enc.end();
++            glue.encodeEmbed(&m.p.glue, f.enc, try m.ref(m.w.embed), f.ref(.ids), f.ref(.s), rows);
++            _ = try f.stage("embed");
++            try f.encodeRange(rows, 0, m.w.sublayers.len);
++            try f.encodeHead(f.enc, rows);
++            _ = try f.stage("head");
+         }
+-        try finish(cb, enc);
++        try finish(f.cb, f.enc);
+         f.st.pos += rows;
+         return f.results(rows);
+     }
+@@ -176,13 +201,12 @@ pub const Forward = struct {
+     /// The head alone (section 9) over the streams already in S, for tests.
+     pub fn head(f: *Forward, rows: u32) !Out {
+         try f.fits(rows);
+-        const cb = f.m.queue.commandBuffer();
+-        const enc = cb.compute(.serial);
++        f.begin();
+         {
+-            errdefer enc.end();
+-            try f.encodeHead(enc, rows);
++            errdefer f.enc.end();
++            try f.encodeHead(f.enc, rows);
+         }
+-        try finish(cb, enc);
++        try finish(f.cb, f.enc);
+         return f.results(rows);
+     }
+ 
+@@ -206,14 +230,34 @@ pub const Forward = struct {
+     /// Sublayers [from, to) over the streams already in S at the stream's position; no head, the position kept.
+     pub fn part(f: *Forward, rows: u32, from: usize, to: usize) !void {
+         try f.fits(rows);
+-        const cb = f.m.queue.commandBuffer();
+-        const enc = cb.compute(.serial);
++        f.begin();
+         {
+-            errdefer enc.end();
+-            moe.useWeights(enc, f.m.shards);
+-            try f.encodeRange(enc, rows, from, to);
++            errdefer f.enc.end();
++            try f.encodeRange(rows, from, to);
++        }
++        try finish(f.cb, f.enc);
++    }
++
++    fn begin(f: *Forward) void {
++        f.cb = f.m.queue.commandBuffer();
++        f.enc = f.cb.compute(.serial);
++        moe.useWeights(f.enc, f.m.shards);
++    }
++
++    /// Ends a profiled stage: its command buffer runs alone, its GPU time goes to `name`; returns the next encoder.
++    fn stage(f: *Forward, name: []const u8) !mtl.ComputeEncoder {
++        const p = f.prof orelse return f.enc;
++        f.enc.end();
++        f.cb.commit();
++        f.cb.wait();
++        const failed = f.cb.failure();
++        p.add(name, f.cb.gpuSeconds());
++        f.begin();
++        if (failed) |why| {
++            std.log.err("mistral5 metal: command buffer failed: {s}", .{why});
++            return error.Mistral5GpuFailed;
+         }
+-        try finish(cb, enc);
++        return f.enc;
+     }
+ 
+     fn fits(f: *const Forward, rows: u32) !void {
+@@ -232,7 +276,7 @@ pub const Forward = struct {
+     }
+ 
+     /// MODEL_SPEC section 3 over sublayers [from, to), the GDP and MQA block counters taken from those before.
+-    fn encodeRange(f: *Forward, enc: mtl.ComputeEncoder, rows: u32, from: usize, to: usize) !void {
++    fn encodeRange(f: *Forward, rows: u32, from: usize, to: usize) !void {
+         const subs = f.m.w.sublayers;
+         var gi: usize = 0;
+         var ai: usize = 0;
+@@ -244,30 +288,38 @@ pub const Forward = struct {
+         for (subs[from..to], from..) |*s, i| switch (s.part) {
+             .gdp, .attention => {
+                 // B1, then B2 from the same S when an MoE follows (shortcut MoE).
+-                try f.read(enc, s.link.read, s.norm, .x, rows);
++                try f.read(f.enc, s.link.read, s.norm, .x, rows);
+                 if (i + 1 < subs.len and subs[i + 1].part == .moe) {
+                     const e = &subs[i + 1].part.moe;
+-                    try f.read(enc, e.shortcut.?, e.pre_norm, .xs, rows);
++                    try f.read(f.enc, e.shortcut.?, e.pre_norm, .xs, rows);
+                 }
++                _ = try f.stage("read");
+                 switch (s.part) {
+-                    .gdp => |*g| try f.gdpMixer(enc, g, gi, rows),
+-                    .attention => |*a| try f.mqaMixer(enc, a, ai, rows),
++                    .gdp => |*g| try f.gdpMixer(g, gi, rows),
++                    .attention => |*a| try f.mqaMixer(a, ai, rows),
+                     else => unreachable,
+                 }
+                 gi += @intFromBool(s.part == .gdp);
+                 ai += @intFromBool(s.part == .attention);
+-                try f.write(enc, s.link, false, rows);
++                try f.write(f.enc, s.link, false, rows);
++                _ = try f.stage("write");
+             },
+             .moe => |*e| {
+-                try f.read(enc, s.link.read, s.norm, .xf, rows);
+-                try f.routed(enc, e, @intCast(i), rows);
+-                try f.ffn(enc, e.shared_up, e.shared_down, f.m.config.moe.hidden, .u_shared, rows);
+-                try f.write(enc, s.link, true, rows);
++                try f.read(f.enc, s.link.read, s.norm, .xf, rows);
++                _ = try f.stage("read");
++                try f.routed(e, @intCast(i), rows);
++                try f.ffn(f.enc, e.shared_up, e.shared_down, f.m.config.moe.hidden, .u_shared, rows);
++                _ = try f.stage("moe.shared");
++                try f.write(f.enc, s.link, true, rows);
++                _ = try f.stage("write");
+             },
+             .dense => |*d| {
+-                try f.read(enc, s.link.read, s.norm, .xf, rows);
+-                try f.ffn(enc, d.up, d.down, f.m.config.hidden_dim, .u, rows);
+-                try f.write(enc, s.link, false, rows);
++                try f.read(f.enc, s.link.read, s.norm, .xf, rows);
++                _ = try f.stage("read");
++                try f.ffn(f.enc, d.up, d.down, f.m.config.hidden_dim, .u, rows);
++                _ = try f.stage("dense.ffn");
++                try f.write(f.enc, s.link, false, rows);
++                _ = try f.stage("write");
+             },
+         };
+     }
+@@ -304,13 +356,15 @@ pub const Forward = struct {
+     }
+ 
+     /// Section 4: G1, G2 into one projection row, G3-G8 by the GDP kernels, G9 into u.
+-    fn gdpMixer(f: *Forward, enc: mtl.ComputeEncoder, g: *const weights.Gdp, gi: usize, rows: u32) !void {
++    fn gdpMixer(f: *Forward, g: *const weights.Gdp, gi: usize, rows: u32) !void {
+         const m = f.m;
++        var enc = f.enc;
+         const p = &m.p.gdp;
+         const parts = [_]struct { weights.Linear, usize }{
+             .{ g.q, 0 }, .{ g.k, gdp_k }, .{ g.v, gdp_v }, .{ g.gate, gdp_gate }, .{ g.decay, gdp_decay }, .{ g.beta, gdp_beta },
+         };
+         for (parts) |pt| try f.linear(enc, .x, pt[0], .proj, pt[1], gdp_ld, rows, D);
++        enc = try f.stage("gdp.proj");
+         const proj = f.ref(.proj);
+         const at = struct {
+             fn col(r: Ref, c: usize) gdp.At {
+@@ -330,12 +384,15 @@ pub const Forward = struct {
+         gdp.encodeRecur(p, enc, as(gdp.At, f.ref(.conv)), gb[0], gb[1], as(gdp.At, f.st.recAt(gi)), as(gdp.At, f.ref(.o)), rows);
+         const o_norm = as(gdp.At, try m.ref(g.out_norm));
+         gdp.encodeGatedNorm(p, enc, as(gdp.At, f.ref(.o)), at(proj, gdp_gate), gdp_ld, o_norm, as(gdp.At, f.ref(.y)), rows);
++        enc = try f.stage("gdp.core");
+         try f.linear(enc, .y, g.out, .u, 0, D, rows, gdp.out_width);
++        _ = try f.stage("gdp.out");
+     }
+ 
+     /// Section 5: A1 and the indexer's projections by matvec; norms, cache, scores, top-k and A4 by the MQA kernels.
+-    fn mqaMixer(f: *Forward, enc: mtl.ComputeEncoder, a: *const weights.Attention, ai: usize, rows: u32) !void {
++    fn mqaMixer(f: *Forward, a: *const weights.Attention, ai: usize, rows: u32) !void {
+         const m = f.m;
++        var enc = f.enc;
+         const p = &m.p.mqa;
+         const ix = &a.indexer;
+         const R5 = mqa.Ref;
+@@ -349,6 +406,7 @@ pub const Forward = struct {
+         try f.linear(enc, .x, ix.weights, .kiw, mqa.idx_dim, kiw_ld, rows, D);
+         const kn = .{ as(R5, try m.ref(ix.k_norm)), as(R5, try m.ref(ix.k_norm_bias)) };
+         mqa.encodeLayerNorm(p, enc, as(R5, f.ref(.kiw)), kiw_ld, kn[0], kn[1], as(R5, f.ref(.ki)), rows, mqa.idx_dim);
++        enc = try f.stage("mqa.proj");
+         const qkv = f.ref(.qkv);
+         const k: R5 = .{ .buf = qkv.buf, .off = mqa_q * 2 };
+         const v: R5 = .{ .buf = qkv.buf, .off = (mqa_q + mqa.head_dim) * 2 };
+@@ -362,12 +420,15 @@ pub const Forward = struct {
+         mqa.encodeTopK(p, enc, as(R5, f.ref(.scores)), as(R5, f.ref(.idx)), as(R5, f.ref(.count)), pos, rows);
+         const sel = .{ as(R5, f.ref(.idx)), as(R5, f.ref(.count)) };
+         mqa.encodeAttend(p, enc, as(R5, qkv), mqa_ld, kc, vc, sel[0], sel[1], as(R5, f.ref(.o)), rows);
++        enc = try f.stage("mqa.core");
+         try f.linear(enc, .o, a.out, .u, 0, D, rows, mqa_q);
++        _ = try f.stage("mqa.out");
+     }
+ 
+     /// Section 8, E1-E8, from xs into u; the shared expert (E9) is the caller's.
+-    fn routed(f: *Forward, enc: mtl.ComputeEncoder, e: *const weights.Moe, at: u32, rows: u32) !void {
++    fn routed(f: *Forward, e: *const weights.Moe, at: u32, rows: u32) !void {
+         const m = f.m;
++        var enc = f.enc;
+         const p = &m.p.moe;
+         const M = moe.Ref;
+         const logits = as(M, f.ref(.router));
+@@ -375,6 +436,7 @@ pub const Forward = struct {
+         const picks = .{ as(M, f.ref(.pick_ids)), as(M, f.ref(.pick_w)) };
+         moe.encodeSelect(p, enc, logits, as(M, try m.ref(e.bias)), picks[0], picks[1], rows, m.config.moe.routed_scale);
+         try f.linear(enc, .xs, e.down, .r, 0, moe.latent, rows, D);
++        enc = try f.stage("moe.route");
+         if (e.tfp6) |i| {
+             f.packedExperts(enc, m.packedExperts(i), picks[0], rows);
+             moe.encodeCombine(p, enc, as(M, f.ref(.ey)), picks[1], as(M, f.ref(.routed)), rows);
+@@ -390,8 +452,10 @@ pub const Forward = struct {
+                 .out = as(M, f.ref(.routed)),
+             }, rows, m.config.clamp);
+         }
++        enc = try f.stage("moe.experts");
+         glue.encodeRmsNorm(&m.p.glue, enc, f.ref(.routed), try m.ref(e.latent_norm), f.ref(.rn), rows, moe.latent, m.config.norm_eps);
+         try f.linear(enc, .rn, e.up, .u, 0, D, rows, moe.latent);
++        _ = try f.stage("moe.up");
+     }
+ 
+     /// E5 from the pack's TFP6 experts: act = relu(c tanh(r W1_e^T / c))^2 (bf16), ey = act W2_e^T (f32), a row a pick.

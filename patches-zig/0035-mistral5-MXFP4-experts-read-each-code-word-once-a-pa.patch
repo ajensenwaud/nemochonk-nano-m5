@@ -1,0 +1,198 @@
+From a530b40eee4e703b99ef83987f352d13ad9185ba Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 04:24:55 +1100
+Subject: [PATCH 35/47] mistral5: MXFP4 experts read each code word once a pair
+
+- Up: a pair's latent stays in registers (lanes keep the same 3 code words of every unit); 4 units' words and
+  scales loaded before their sums; 64 units a threadgroup
+- Down: a pair's 16 activations a step serve 4 units' code words
+- Same fp32 sums in the same order: bit for bit with the previous build (MTP fixture test and drafts unchanged on
+  the source; same ids on 6 prompts x 256 on emx; window test bit for bit)
+- Bench, emx, 28 layers, 1 row: experts 3.63 -> 2.26 ms (up 2.27 -> 1.17, down 1.39 -> 1.06); 4 rows 14.9 -> 8.1 ms
+- Plain step, emx paris x128, warm, ABBA x4: 13.6 -> 12.7 ms; 4-row window 27.5-32 -> 22-26 ms
+---
+ zig/kernels/metal/mistral5/moe.metal          | 89 ++++++++++---------
+ .../families/mistral5/metal_forward_moe.zig   |  2 +-
+ zig/src/families/mistral5/metal_moe.zig       |  2 +-
+ .../mistral5/metal_moe_bench_test.zig         |  9 +-
+ 4 files changed, 57 insertions(+), 45 deletions(-)
+
+diff --git a/zig/kernels/metal/mistral5/moe.metal b/zig/kernels/metal/mistral5/moe.metal
+index baddd4a64..f4d5172a5 100644
+--- a/zig/kernels/metal/mistral5/moe.metal
++++ b/zig/kernels/metal/mistral5/moe.metal
+@@ -10,7 +10,7 @@ constant constexpr uint LAT = 768;
+ constant constexpr uint HID = 4096;
+ constant constexpr uint MAXR = 16;
+ // Output rows one simdgroup computes in the up and down kernels; 8 simdgroups a threadgroup.
+-constant constexpr uint UP_NPS = 4;
++constant constexpr uint UP_NPS = 8;
+ constant constexpr uint DN_NPS = 4;
+ 
+ // The rows of a call and one float parameter (the route scale or the activation clamp).
+@@ -133,28 +133,38 @@ inline bool m5_members(const device uint* ids, uint p, uint pairs, thread uint (
+   uint q[MAXR], count;
+   if (!m5_members(ids, g.y, p.rows * TOPK, q, count)) return;
+   const m5_expert x = table[ids[g.y]];
+-  // Group x owns hidden units 8 UP_NPS x on; lanes take 4 code bytes (8 columns in one scale block) a step.
+-  for (uint j = 0; j < UP_NPS; j++) {
+-    const uint n = (g.x * 8 + sg) * UP_NPS + j;
+-    const device ushort* codes = (const device ushort*)(x.w1 + size_t(n) * (LAT / 2));
+-    const device uchar* scales = x.w1s + size_t(n) * (LAT / 32);
+-    float acc[MAXR] = {};
+-    for (uint c = lane; c < LAT / 8; c += 32) {
+-      float4 wlo, whi;
+-      m5_fp4_word(m5_word(codes + 2 * c), wlo, whi);
+-      const uchar e = scales[c / 4];
+-      for (uint m = 0; m < MAXR; m++) {
+-        if (m >= count) break;
+-        const device bfloat4* xr = (const device bfloat4*)(r + size_t(q[m] / TOPK) * LAT + 8 * c);
+-        acc[m] = m5_scaled(dot(float4(xr[0]), wlo) + dot(float4(xr[1]), whi), e, acc[m]);
+-      }
++  // Units 8 UP_NPS x on; lanes take the same 3 code words of every unit, so a pair's latent stays in registers.
++  for (uint m = 0; m < count; m++) {
++    const device bfloat4* xr = (const device bfloat4*)(r + size_t(q[m] / TOPK) * LAT);
++    float4 xa[3][2];
++    for (uint i = 0; i < 3; i++) {
++      xa[i][0] = float4(xr[2 * (lane + 32 * i)]);
++      xa[i][1] = float4(xr[2 * (lane + 32 * i) + 1]);
+     }
+-    for (uint m = 0; m < MAXR; m++) {
+-      if (m >= count) break;
+-      const float h = simd_sum(acc[m]);
+-      if (lane == 0) {
+-        const float a = max(p.f * metal::precise::tanh(h / p.f), 0.0f);
+-        act[size_t(q[m]) * HID + n] = static_cast<bfloat>(a * a);
++    for (uint j0 = 0; j0 < UP_NPS; j0 += 4) {
++      const uint n0 = (g.x * 8 + sg) * UP_NPS + j0;
++      uint w[4][3];
++      uchar e[4][3];
++      for (uint j = 0; j < 4; j++) {
++        const device ushort* codes = (const device ushort*)(x.w1 + size_t(n0 + j) * (LAT / 2));
++        const device uchar* scales = x.w1s + size_t(n0 + j) * (LAT / 32);
++        for (uint i = 0; i < 3; i++) {
++          w[j][i] = m5_word(codes + 2 * (lane + 32 * i));
++          e[j][i] = scales[(lane + 32 * i) / 4];
++        }
++      }
++      for (uint j = 0; j < 4; j++) {
++        float acc = 0.0f;
++        for (uint i = 0; i < 3; i++) {
++          float4 wlo, whi;
++          m5_fp4_word(w[j][i], wlo, whi);
++          acc = m5_scaled(dot(xa[i][0], wlo) + dot(xa[i][1], whi), e[j][i], acc);
++        }
++        const float h = simd_sum(acc);
++        if (lane == 0) {
++          const float a = max(p.f * metal::precise::tanh(h / p.f), 0.0f);
++          act[size_t(q[m]) * HID + n0 + j] = static_cast<bfloat>(a * a);
++        }
+       }
+     }
+   }
+@@ -168,28 +178,25 @@ inline bool m5_members(const device uint* ids, uint p, uint pairs, thread uint (
+   uint q[MAXR], count;
+   if (!m5_members(ids, g.y, p.rows * TOPK, q, count)) return;
+   const m5_expert x = table[ids[g.y]];
+-  // Lanes take 8 code bytes (16 columns in one scale block) a step.
+-  for (uint j = 0; j < DN_NPS; j++) {
+-    const uint n = (g.x * 8 + sg) * DN_NPS + j;
+-    const device ushort* codes = (const device ushort*)(x.w2 + size_t(n) * (HID / 2));
+-    const device uchar* scales = x.w2s + size_t(n) * (HID / 32);
+-    float acc[MAXR] = {};
++  // Lanes take 8 code bytes (16 columns in one scale block) a step; a pair's 16 activations serve DN_NPS rows.
++  const uint n0 = (g.x * 8 + sg) * DN_NPS;
++  for (uint m = 0; m < count; m++) {
++    const device bfloat4* a = (const device bfloat4*)(act + size_t(q[m]) * HID);
++    float acc[DN_NPS] = {};
+     for (uint c = lane; c < HID / 16; c += 32) {
+-      float4 w0, w1, w2, w3;
+-      m5_fp4_word(m5_word(codes + 4 * c), w0, w1);
+-      m5_fp4_word(m5_word(codes + 4 * c + 2), w2, w3);
+-      const uchar e = scales[c / 2];
+-      for (uint m = 0; m < MAXR; m++) {
+-        if (m >= count) break;
+-        const device bfloat4* a = (const device bfloat4*)(act + size_t(q[m]) * HID + 16 * c);
+-        const float part = dot(float4(a[0]), w0) + dot(float4(a[1]), w1) + dot(float4(a[2]), w2) + dot(float4(a[3]), w3);
+-        acc[m] = m5_scaled(part, e, acc[m]);
++      const float4 a0 = float4(a[4 * c]), a1 = float4(a[4 * c + 1]), a2 = float4(a[4 * c + 2]), a3 = float4(a[4 * c + 3]);
++      for (uint j = 0; j < DN_NPS; j++) {
++        const device ushort* codes = (const device ushort*)(x.w2 + size_t(n0 + j) * (HID / 2));
++        float4 w0, w1, w2, w3;
++        m5_fp4_word(m5_word(codes + 4 * c), w0, w1);
++        m5_fp4_word(m5_word(codes + 4 * c + 2), w2, w3);
++        const uchar e = x.w2s[size_t(n0 + j) * (HID / 32) + c / 2];
++        acc[j] = m5_scaled(dot(a0, w0) + dot(a1, w1) + dot(a2, w2) + dot(a3, w3), e, acc[j]);
+       }
+     }
+-    for (uint m = 0; m < MAXR; m++) {
+-      if (m >= count) break;
+-      const float s = simd_sum(acc[m]);
+-      if (lane == 0) y[size_t(q[m]) * LAT + n] = s;
++    for (uint j = 0; j < DN_NPS; j++) {
++      const float s = simd_sum(acc[j]);
++      if (lane == 0) y[size_t(q[m]) * LAT + n0 + j] = s;
+     }
+   }
+ }
+diff --git a/zig/src/families/mistral5/metal_forward_moe.zig b/zig/src/families/mistral5/metal_forward_moe.zig
+index b60d8b874..b9c894b62 100644
+--- a/zig/src/families/mistral5/metal_forward_moe.zig
++++ b/zig/src/families/mistral5/metal_forward_moe.zig
+@@ -93,7 +93,7 @@ pub fn experts(f: *Forward, enc: mtl.ComputeEncoder, e: *const weights.Moe, tabl
+     }
+ }
+ 
+-fn expertPhase(f: *Forward, enc: mtl.ComputeEncoder, ph: moe.Phase, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32) !void {
++pub fn expertPhase(f: *Forward, enc: mtl.ComputeEncoder, ph: moe.Phase, e: *const weights.Moe, table: ?mtl.Buffer, rows: u32) !void {
+     const m = f.m;
+     const M = moe.Ref;
+     const ids = f.ref(.pick_ids);
+diff --git a/zig/src/families/mistral5/metal_moe.zig b/zig/src/families/mistral5/metal_moe.zig
+index 3ba8957ec..d770ee051 100644
+--- a/zig/src/families/mistral5/metal_moe.zig
++++ b/zig/src/families/mistral5/metal_moe.zig
+@@ -21,7 +21,7 @@ pub const w2_bytes = latent * hidden / 2;
+ pub const w2_scale_bytes = latent * hidden / 32;
+ 
+ // Must match 8 UP_NPS and 8 DN_NPS in moe.metal: output rows a threadgroup of the up and down kernels computes.
+-const up_rows = 32;
++const up_rows = 64;
+ const down_rows = 32;
+ 
+ /// Whether params.json's `moe` (and the model width) is the geometry these kernels are built for.
+diff --git a/zig/src/families/mistral5/metal_moe_bench_test.zig b/zig/src/families/mistral5/metal_moe_bench_test.zig
+index d6259424b..89e52245f 100644
+--- a/zig/src/families/mistral5/metal_moe_bench_test.zig
++++ b/zig/src/families/mistral5/metal_moe_bench_test.zig
+@@ -5,9 +5,10 @@ const model = @import("metal_model.zig");
+ const forward = @import("metal_forward.zig");
+ const state = @import("metal_state.zig");
+ const moe = @import("metal_moe.zig");
++const moe_block = @import("metal_forward_moe.zig");
+ 
+ const testing = std.testing;
+-const Part = enum { router, latent, experts };
++const Part = enum { router, latent, experts, up, down };
+ 
+ fn bf16(v: f32) u16 {
+     return @truncate(@as(u32, @bitCast(v)) >> 16);
+@@ -25,6 +26,8 @@ fn time(f: *forward.Forward, part: Part, rows: u32) !f64 {
+                 .router => moe.encodeRouter(&m.p.moe, f.enc, model.as(moe.Ref, f.ref(.xs)), model.as(moe.Ref, try m.ref(e.router.weight)), model.as(moe.Ref, f.ref(.router)), rows),
+                 .latent => try f.linear(f.enc, .xs, e.down, .r, 0, moe.latent, rows, 3072),
+                 .experts => try f.experts(f.enc, e, m.tables[i], rows),
++                .up => try moe_block.expertPhase(f, f.enc, .up, e, m.tables[i], rows),
++                .down => try moe_block.expertPhase(f, f.enc, .down, e, m.tables[i], rows),
+             }
+             f.enc.barrier();
+         };
+@@ -65,6 +68,8 @@ test "mistral5 moe bench: router, latent down and routed experts over every laye
+         const r = try time(&f, .router, rows);
+         const l = try time(&f, .latent, rows);
+         const x = try time(&f, .experts, rows);
+-        std.debug.print("rows {d}: router {d:.3} ms, latent down {d:.3} ms, experts {d:.3} ms a call\n", .{ rows, r, l, x });
++        const up = try time(&f, .up, rows);
++        const dn = try time(&f, .down, rows);
++        std.debug.print("rows {d}: router {d:.3} ms, latent down {d:.3} ms, experts {d:.3} ms (up {d:.3}, down {d:.3})\n", .{ rows, r, l, x, up, dn });
+     }
+ }

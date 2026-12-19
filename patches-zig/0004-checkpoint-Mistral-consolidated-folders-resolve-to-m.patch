@@ -1,0 +1,106 @@
+From 2b32fe4f80d31becd3bf740c5a686c00978ac256 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 16:42:11 +1100
+Subject: [PATCH 04/47] checkpoint: Mistral consolidated folders resolve to
+ mistral5
+
+- params.json with hybrid_layer_pattern and gdp beside consolidated.safetensors.index.json
+- One check in checkpoint_config; info (hub) and serve (main) call it when config.json is absent
+- A config.json naming mistral5 (a future pack) resolves as before
+---
+ zig/src/cli/hub.zig                |  6 +++--
+ zig/src/core/checkpoint_config.zig | 35 ++++++++++++++++++++++++++++++
+ zig/src/server/main.zig            |  2 +-
+ 3 files changed, 40 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/cli/hub.zig b/zig/src/cli/hub.zig
+index 92afe50e3..ded8e5e8f 100644
+--- a/zig/src/cli/hub.zig
++++ b/zig/src/cli/hub.zig
+@@ -30,6 +30,7 @@ const titles = [_]struct { model_type: []const u8, title: []const u8 }{
+     .{ .model_type = "lfm2_moe", .title = "LFM2.5-24B-A2B" },
+     .{ .model_type = "unlimited-ocr", .title = "Unlimited-OCR-2" },
+     .{ .model_type = "mistral_contrastive", .title = "Mistral Multimodal Embed 1B" },
++    .{ .model_type = "mistral5", .title = "NemoChonk-Nano (Mistral 5)" },
+ };
+ 
+ fn displayTitle(model_type: []const u8) []const u8 {
+@@ -191,9 +192,10 @@ pub fn configInt(a: Allocator, io: std.Io, dir: []const u8, key: []const u8) ?u6
+     return if (v == .integer and v.integer >= 0) @intCast(v.integer) else null;
+ }
+ 
+-/// config.json's model_type in `a`, "unknown" when unreadable.
++/// config.json's model_type in `a` (params.json's for a Mistral consolidated checkpoint), "unknown" when unreadable.
+ pub fn modelType(a: Allocator, io: std.Io, dir: []const u8) []const u8 {
+-    const text = @import("checkpoint_config").optional(a, io, dir) orelse return "unknown";
++    const config = @import("checkpoint_config");
++    const text = config.optional(a, io, dir) orelse return config.paramsModelType(a, io, dir) orelse "unknown";
+     var parsed = std.json.parseFromSlice(std.json.Value, a, text, .{}) catch return "unknown";
+     defer parsed.deinit();
+     if (parsed.value != .object) return "unknown";
+diff --git a/zig/src/core/checkpoint_config.zig b/zig/src/core/checkpoint_config.zig
+index 84d450b43..d76011fd4 100644
+--- a/zig/src/core/checkpoint_config.zig
++++ b/zig/src/core/checkpoint_config.zig
+@@ -39,6 +39,24 @@ pub fn canonicalModelType(model_type: []const u8) []const u8 {
+     return model_type;
+ }
+ 
++/// The model_type of a Mistral consolidated checkpoint with no config.json, or null for any other folder.
++pub fn paramsModelType(a: std.mem.Allocator, io: std.Io, dir: []const u8) ?[]const u8 {
++    const listed = std.fs.path.join(a, &.{ dir, "consolidated.safetensors.index.json" }) catch return null;
++    defer a.free(listed);
++    std.Io.Dir.cwd().access(io, listed, .{}) catch return null;
++    const path = std.fs.path.join(a, &.{ dir, "params.json" }) catch return null;
++    defer a.free(path);
++    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return null;
++    defer a.free(bytes);
++    const parsed = std.json.parseFromSlice(std.json.Value, a, bytes, .{}) catch return null;
++    defer parsed.deinit();
++    if (parsed.value != .object) return null;
++    const pattern = parsed.value.object.get("hybrid_layer_pattern") orelse return null;
++    const gdp = parsed.value.object.get("gdp") orelse return null;
++    // Mistral 5: a hybrid pattern with Gated Delta Product mixers
++    return if (pattern == .string and gdp == .object) "mistral5" else null;
++}
++
+ /// Metadata callers that intentionally have an optional label still use the same file path and bound.
+ pub fn optional(a: std.mem.Allocator, io: std.Io, dir: []const u8) ?[]u8 {
+     var problem: []const u8 = "";
+@@ -64,6 +82,23 @@ test "qwen4_moe: the official names map to qwen4_exp's and every other model_typ
+     }
+ }
+ 
++test "params.json: a hybrid pattern and gdp beside the consolidated index read as mistral5" {
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const io = std.testing.io;
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
++    const gpa = std.testing.allocator;
++    const params = "{\"dim\":8,\"hybrid_layer_pattern\":\"M*E-\",\"gdp\":{\"num_householder\":3}}";
++    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = params });
++    try std.testing.expect(paramsModelType(gpa, io, dir) == null); // no index: not a consolidated checkpoint
++    try tmp.dir.writeFile(io, .{ .sub_path = "consolidated.safetensors.index.json", .data = "{\"weight_map\":{}}" });
++    try std.testing.expectEqualStrings("mistral5", paramsModelType(gpa, io, dir).?);
++    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = "{\"dim\":8,\"hybrid_layer_pattern\":\"M*E-\"}" });
++    try std.testing.expect(paramsModelType(gpa, io, dir) == null); // a Mistral checkpoint without GDP
++}
++
+ test "issue 934: the shared config bound includes exactly 64 MiB" {
+     var tmp = std.testing.tmpDir(.{});
+     defer tmp.cleanup();
+diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
+index 7c07b625c..1d1088aaf 100644
+--- a/zig/src/server/main.zig
++++ b/zig/src/server/main.zig
+@@ -368,7 +368,7 @@ fn fail(message: []const u8) u8 {
+ 
+ fn modelType(a: std.mem.Allocator, io: std.Io, dir: []const u8, problem: *[]const u8) ![]const u8 {
+     const bytes = (try @import("checkpoint_config").read(a, io, dir, problem)) orelse
+-        return if (@import("zonos_request").release.present(io, dir)) "zonos3" else "unknown"; // a release without config.json
++        return if (@import("zonos_request").release.present(io, dir)) "zonos3" else @import("checkpoint_config").paramsModelType(a, io, dir) orelse "unknown";
+     const doc = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return "unknown";
+     if (doc != .object) return "unknown";
+     const t = doc.object.get("model_type") orelse return "unknown";

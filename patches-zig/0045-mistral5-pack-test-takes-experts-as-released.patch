@@ -1,0 +1,39 @@
+From 485f0a6bb6a4bf5ae95bf23afa3915537210ab97 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 07:57:48 +1100
+Subject: [PATCH 45/47] mistral5: pack test takes experts as released
+
+- A pack may keep the checkpoint's MXFP4 experts; the test asked for TFP6 ones
+---
+ zig/src/families/mistral5/metal_tfq_test.zig | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/mistral5/metal_tfq_test.zig b/zig/src/families/mistral5/metal_tfq_test.zig
+index 3af60f272..afc519dc8 100644
+--- a/zig/src/families/mistral5/metal_tfq_test.zig
++++ b/zig/src/families/mistral5/metal_tfq_test.zig
+@@ -363,7 +363,7 @@ test "mistral5 tfq: a pack's own TFP6 shards against the host reference" {
+     try loadsAsPack(a, dir);
+ }
+ 
+-/// The loader's view of a full-size pack: every projection the forward runs is TFP6, and every MoE's experts.
++/// The loader's view of a full-size pack: every projection the forward runs is TFP6; experts TFP6 or MXFP4 as released.
+ fn loadsAsPack(a: std.mem.Allocator, dir: []const u8) !void {
+     var why: []const u8 = "";
+     errdefer std.debug.print("{s}\n", .{why});
+@@ -379,8 +379,13 @@ fn loadsAsPack(a: std.mem.Allocator, dir: []const u8) !void {
+     for (w.sublayers) |sl| try testing.expect(switch (sl.part) {
+         .gdp => |g| g.q.tfp6 != null and g.k.tfp6 != null and g.v.tfp6 != null and g.gate.tfp6 != null and g.out.tfp6 != null,
+         .attention => |x| x.q.tfp6 != null and x.out.tfp6 != null and x.indexer.q.tfp6 != null and x.indexer.k.tfp6 != null,
+-        .moe => |e| e.tfp6 != null and e.experts.len == 0 and e.up.tfp6 != null and e.down.tfp6 != null and e.shared_up.tfp6 != null,
++        .moe => |e| expertsOne(e) and e.up.tfp6 != null and e.down.tfp6 != null and e.shared_up.tfp6 != null,
+         .dense => |d| d.up.tfp6 != null and d.down.tfp6 != null,
+     });
+-    try testing.expect(w.mtp.?.moe.tfp6 != null);
++    try testing.expect(expertsOne(w.mtp.?.moe));
++}
++
++/// A MoE's routed experts come from exactly one place: the pack's TFP6 shard or the MXFP4 tensors.
++fn expertsOne(e: weights.Moe) bool {
++    return (e.tfp6 != null) != (e.experts.len != 0);
+ }

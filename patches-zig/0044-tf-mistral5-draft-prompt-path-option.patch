@@ -1,0 +1,123 @@
+From f1d88074c9f22a3397f1c7a54db896dde38a6cd9 Mon Sep 17 00:00:00 2001
+From: Anders <5827908+ajensenwaud@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 06:47:01 +1100
+Subject: [PATCH 44/47] tf-mistral5-draft: prompt path option
+
+- --prompt N prefills on the prompt path (head absorbing every row) and decodes with its kernels; --context sets the capacity
+- greedy vs the old path, 64 new tokens, release pack: fib, fibseq, 8K and 64K equal 64/64; paris parts at new token 10 (a known near-tie)
+- acceptance d1/d2/d3 at 64K: 0.86/0.55/0.36 prompt path, 0.83/0.57/0.26 old path; plain decode 39.6 against 31.7 tok/s
+---
+ zig/tools/mistral5_draft.zig | 40 +++++++++++++++++++++++++++++++-----
+ 1 file changed, 35 insertions(+), 5 deletions(-)
+
+diff --git a/zig/tools/mistral5_draft.zig b/zig/tools/mistral5_draft.zig
+index e687fb585..619606f0b 100644
+--- a/zig/tools/mistral5_draft.zig
++++ b/zig/tools/mistral5_draft.zig
+@@ -4,10 +4,11 @@ const m5 = @import("mistral5_metal");
+ 
+ const usage =
+     \\usage: tf-mistral5-draft <snapshot> --ref drafts_<prompt>.json [--ref ...] [--new 256] [--reps 3] [--depth 3]
+-    \\                         [--json out.json] [--profile]
++    \\                         [--json out.json] [--profile] [--prompt rows] [--context 4096]
+     \\  each prompt decodes plain (one token a call) and drafted (a window of the pending token and the head's
+     \\  drafts, the kept prefix, then the head's next drafts), --reps times each; ids must be equal
+     \\  --profile: one more run of each with every stage on its own command buffer; GPU ms a token by stage
++    \\  --prompt: prompt chunks of that many rows on the prompt path (tf-mistral5-run's), its decode kernels too
+     \\
+ ;
+ 
+@@ -23,6 +24,8 @@ const Args = struct {
+     json: ?[]const u8 = null,
+     profile: bool = false,
+     costs: bool = false,
++    prompt: u32 = 0,
++    context: u32 = 4096,
+ };
+ 
+ /// One drafted run's rounds: rounds with every draft offered, and how many of those kept drafts 1..j.
+@@ -48,6 +51,9 @@ const Rig = struct {
+     f: m5.forward.Forward,
+     h: m5.mtp.Head,
+     io: std.Io,
++    wide: ?*m5.prompt.Prompt = null,
++    /// The prefill's last call row holding the prompt's last row (row 0 after a prompt chunk).
++    last_row: usize = 0,
+ };
+ 
+ pub fn main(init: std.process.Init) !void {
+@@ -63,12 +69,22 @@ pub fn main(init: std.process.Init) !void {
+         return e;
+     };
+     defer m.close();
+-    var r: Rig = .{ .m = m, .st = try m5.state.State.init(m.device, &m.config, 4096), .f = undefined, .h = undefined, .io = io };
++    var r: Rig = .{ .m = m, .st = try m5.state.State.init(m.device, &m.config, args.context), .f = undefined, .h = undefined, .io = io };
+     defer r.st.deinit();
+     r.f = try m5.forward.Forward.init(m, &r.st);
+     defer r.f.deinit();
+     r.h = try m5.mtp.Head.init(&r.f);
+     defer r.h.deinit();
++    var kernels: ?m5.prompt.Kernels = null;
++    defer if (kernels) |*k| k.deinit();
++    var wide: m5.prompt.Prompt = undefined;
++    if (args.prompt > 0) {
++        kernels = try m5.prompt.Kernels.load(m) orelse return error.NoTensorUnits;
++        wide = try m5.prompt.Prompt.init(m, &kernels.?, args.prompt, args.context, 256 << 20);
++        r.wide = &wide;
++        r.f.long = wide.long();
++    }
++    defer if (r.wide) |p| p.deinit();
+ 
+     var out: std.Io.Writer.Allocating = .init(a);
+     const w = &out.writer;
+@@ -130,8 +146,18 @@ fn prefill(r: *Rig, ids: []const u32, head: bool) !u32 {
+     var at: usize = 0;
+     var next: u32 = 0;
+     while (at < ids.len) {
++        if (r.wide) |p| if (ids.len - at > m5.forward.max_rows) {
++            const n = @min(p.chunk, ids.len - at);
++            const known = if (at + n == ids.len) n - 1 else n;
++            try p.step(&r.f, ids[at..][0..n], ids[at + 1 ..][0..known], if (head) &r.h else null, .last);
++            next = r.f.host(u32, .out_ids)[0];
++            r.last_row = 0;
++            at += n;
++            continue;
++        };
+         const n = @min(m5.forward.max_rows, ids.len - at);
+         next = (try r.f.step(ids[at..][0..n])).ids[n - 1];
++        r.last_row = n - 1;
+         if (head) try r.h.draft(r.f.ref(.head_y), ids[at + 1 ..][0..if (at + n == ids.len) n - 1 else n], &.{}, null);
+         at += n;
+     }
+@@ -162,9 +188,9 @@ fn runDrafted(r: *Rig, ids: []const u32, out: []u32, depth: u32, s: *Stats) !f64
+     r.f.prof = s.head_prof;
+     const t0 = now(r.io);
+     var drafts: [max_depth]u32 = undefined;
+-    // the prompt's last row: the last call's row (len - 1) % 16
++    // the prompt's last row in the last call's rows
+     var y = r.f.ref(.head_y);
+-    y.off += @as(usize, (ids.len - 1) % m5.forward.max_rows) * D * 2;
++    y.off += r.last_row * D * 2;
+     try r.h.draft(y, out[0..1], drafts[0..depth], null);
+     r.f.prof = s.window_prof;
+     var n: usize = 1;
+@@ -291,6 +317,10 @@ fn parse(a: std.mem.Allocator, argv: []const [:0]const u8) !Args {
+             out.reps = try std.fmt.parseInt(u32, v, 10);
+         } else if (std.mem.eql(u8, k, "--depth")) {
+             out.depth = try std.fmt.parseInt(u32, v, 10);
++        } else if (std.mem.eql(u8, k, "--prompt")) {
++            out.prompt = try std.fmt.parseInt(u32, v, 10);
++        } else if (std.mem.eql(u8, k, "--context")) {
++            out.context = try std.fmt.parseInt(u32, v, 10);
+         } else if (std.mem.eql(u8, k, "--json")) {
+             out.json = v;
+         } else return error.Usage;
+@@ -302,7 +332,7 @@ fn parse(a: std.mem.Allocator, argv: []const [:0]const u8) !Args {
+ 
+ /// prompt_ids of a tools/ref dump.
+ fn promptIds(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]u32 {
+-    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 << 20));
+     const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
+     const list = (doc.object.get("prompt_ids") orelse return error.NoPromptIds).array.items;
+     const out = try a.alloc(u32, list.len);
