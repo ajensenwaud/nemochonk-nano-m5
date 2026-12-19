@@ -32,7 +32,9 @@ for x in files:
     print(x["path"], lfs.get("oid", "-"), f"{ep}/{repo}/resolve/{rev}/{x['path']}", lfs.get("size", x.get("size", 0)))
 EOF
 
-fsize() { [ -f "$1" ] && stat -c %s "$1" || echo 0; }
+fsize() { [ -f "$1" ] && wc -c < "$1" | tr -d ' ' || echo 0; }   # wc, not stat: GNU and BSD stat differ
+# sha256 of a file with sha256sum (Linux) or shasum (macOS)
+sha256() { if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
 # One byte range [a, b] into its own file, resumed by asking for the bytes it lacks.
 # Never curl --retry with -C -: its internal retry resumes from a stale offset and corrupts the file.
@@ -70,14 +72,14 @@ fetch() {
   if [ "$(fsize "$path.part")" -ne "$size" ]; then
     echo "BAD size $path ($(fsize "$path.part") of $size)"; rm -f "$path.part"; return 1
   fi
-  if [ "$oid" != "-" ] && [ "$(sha256sum "$path.part" | cut -d' ' -f1)" != "$oid" ]; then
+  if [ "$oid" != "-" ] && [ "$(sha256 "$path.part")" != "$oid" ]; then
     echo "BAD sha256 $path"; rm -f "$path.part"; return 1
   fi
   mv "$path.part" "$path"; echo "ok $path"
 }
-export -f fsize seg fetch
+export -f fsize sha256 seg fetch
 xargs -P "$JOBS" -L 1 bash -c 'fetch "$@"' _ < .list || true
-n=$(wc -l < .list); have=0
+n=$(wc -l < .list | tr -d " "); have=0
 while read -r p _; do [ -f "$p" ] && have=$((have + 1)); done < .list
-echo "DONE $have/$n files $(date -Is)"
+echo "DONE $have/$n files $(date +%FT%T%z)"
 [ "$have" -eq "$n" ]
